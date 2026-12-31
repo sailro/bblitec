@@ -1315,6 +1315,7 @@ class GeneratedSourceWriter {
 namespace bbl {
 ${lowerThinInstanceApi(context, features)}
 }
+#include <bblite/detail/thin_instance_api_impl.inl>
 `,
         }));
         emitReached("upstream/src/thin_instance_sync.cpp", () => ({
@@ -2463,6 +2464,7 @@ ${lowerThinInstanceSync(context)}
         for (const [path, source] of renderLoweredSourceUnits(
             relativeSource,
             lowered.source,
+            lowered.whole,
         )) {
             this.tree.write(path, source);
             if (path.endsWith(".cpp")) units.push(path);
@@ -2700,9 +2702,7 @@ ${lowerThinInstanceSync(context)}
             () =>
                 new AnimationLowerer(context).lowerGroupOperations({
                     additive: features.includes("animation:gltf-additive"),
-                    groupTime: features.includes("animation:gltf-group-time"),
                     groupSpeed: features.includes("animation:gltf-group-speed"),
-                    groupMask: features.includes("animation:gltf-group-mask"),
                 }),
             generated,
         );
@@ -4714,19 +4714,9 @@ function postProcessShadersHeader(
 #include <cstddef>
 #include <cstdint>
 
-namespace bbl::upstream {
+#include <bblite/units/post_process_shader_types.hpp>
 
-struct PostProcessShaderInfo {
-    /** The block's size, rounded by the pin's own align16. */
-    std::uint32_t uniform_byte_length = 0;
-    /** The binding the pin's own getUniformBinding gives it. */
-    std::uint32_t uniform_binding = 0;
-    /**
-     * The deployed module this pass loads, shared with every other pass whose
-     * composed text came out identical.
-     */
-    std::uint32_t module_index = 0;
-};
+namespace bbl::upstream {
 
 ${cpp.table("PostProcessShaderInfo", "post_process_shader_infos", shaders.length, rows)}
 

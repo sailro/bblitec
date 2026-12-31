@@ -800,17 +800,9 @@ export function pinnedGizmoGeometry(
     context: LoweringContext,
     reached: ReachedDisplayGizmos,
 ): string {
-    const carriers = [
+    return [
         ...(reached.light
-            ? [
-                  `struct GizmoHemisphereGeometry {
-    std::string name;
-    bbl::js::F32Array positions;
-    bbl::js::F32Array normals;
-    bbl::js::U32Array indices;
-    bbl::js::F32Array uvs;
-};`,
-              ]
+            ? [lowerHemisphere(context), lowerLineDefinitions(context)]
             : []),
         ...(reached.camera
             ? [
@@ -820,22 +812,11 @@ ${CYLINDER_MEMBERS.map((member) => `    double ${member};`).join("\n")}
     Vec3d scaling{1.0, 1.0, 1.0};
     std::array<double, 4> rotation{0.0, 0.0, 0.0, 1.0};
 };`,
+                  lowerFrustumEdge(context),
+                  lowerFrustum(context),
               ]
             : []),
-    ];
-    if (carriers.length === 0) return "";
-    const bodies = [
-        ...(reached.light
-            ? [lowerHemisphere(context), lowerLineDefinitions(context)]
-            : []),
-        ...(reached.camera
-            ? [lowerFrustumEdge(context), lowerFrustum(context)]
-            : []),
-    ];
-    return `${carriers.join("\n")}
-
-${bodies.join("\n\n")}
-`;
+    ].join("\n\n");
 }
 
 function block(context: LoweringContext, node: ts.Node): ts.Block {

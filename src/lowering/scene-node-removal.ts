@@ -124,18 +124,6 @@ export function lowerSceneNodeRemoval(context: LoweringContext): string {
     }
     return `// ${context.provenance(module, "removeFromScene, removeChildren")}
 namespace {
-void detach_scene_node_parent(Engine& engine, const SceneNodeHandle& node) {
-    std::visit([&](const auto& concrete) {
-        using Handle = std::decay_t<decltype(concrete)>;
-        if constexpr (std::is_same_v<Handle, TransformNodeHandle>) {
-            set_transform_node_parent(engine, concrete, {});
-        } else if constexpr (std::is_same_v<Handle, AssetHandle>) {
-            set_transform_node_parent(engine, engine.assets.at(concrete.value).root_node, {});
-        } else {
-            throw std::runtime_error("Mesh parent detachment belongs to mesh removal.");
-        }
-    }, node);
-}
 void remove_scene_node_children(Scene& scene, const SceneNodeHandle& node) {
 ${lowerPinnedStatements(childBody, children.declaration.body!.statements)}
 }

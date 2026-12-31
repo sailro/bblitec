@@ -523,6 +523,7 @@ test("PBR material group timing, later additions and rebuild inputs agree with s
         file,
         `#include <bblite/runtime.hpp>
 #include <bblite/js_data.hpp>
+#include <bblite/units/pbr_material_groups.hpp>
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include <iostream>
@@ -650,6 +651,7 @@ test("standalone shader and PBR groups link their source rebuild transaction wit
         file,
         `#include <bblite/runtime.hpp>
 #include <bblite/js_data.hpp>
+#include <bblite/units/pbr_material_groups.hpp>
 #include <cassert>
 ${meshFeaturesNamespace(new LoweringContext())}
 namespace bbl {

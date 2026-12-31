@@ -62,12 +62,13 @@ test("bone visibility stores and eager-bake calls follow the complete source set
         file,
         `#include <bblite/runtime.hpp>
 #include <bblite/js_data.hpp>
+#include <bblite/units/gltf_animation.hpp>
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include "pinned_world_transform.hpp"
 using namespace bbl;
+using namespace bbl::gltf_detail;
 using Json=nlohmann::json;
-using Matrix=std::array<float,16>;
 void gltf_animation_compose(std::vector<float>& out,double offset,double px,double py,double pz,double rx,double ry,double rz,double rw,double sx,double sy,double sz){
     const auto matrix=bbl::upstream::compose_trs({px,py,pz},{rx,ry,rz,rw},{sx,sy,sz});
     std::copy(matrix.begin(),matrix.end(),out.begin()+static_cast<std::size_t>(offset));

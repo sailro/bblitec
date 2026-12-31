@@ -50,8 +50,9 @@ export function worldAabbLaneBindings(
  * `src/mesh/mesh-world-bounds.ts` lowered whole for a translation unit that
  * frames or sizes a scene: `emptyWorldAabb`, `addRange` and
  * `expandWorldAabbForMesh`, in JavaScript-number width over the pin's
- * Float32Array boxes and world matrix. `WorldAabbMesh` carries the `Mesh`
- * members the expansion reads; each caller fills it from its native record.
+ * Float32Array boxes and world matrix. `WorldAabbMesh`
+ * (`bblite/units/world_bounds.hpp`, which every such unit includes) carries
+ * the `Mesh` members the expansion reads.
  * Emitted into an anonymous namespace by every unit that needs it;
  * `emptyAccumulator` adds `emptyWorldAabb` for a unit that seeds its own.
  *
@@ -295,41 +296,6 @@ export function lowerWorldAabbHelpers(
 // ${context.provenance(thinInstanceBoundsModule, "expandThinInstanceWorldBounds")}
 // The accumulator's keys (${lanes.join(", ")}) are lanes of one array.
 using WorldAabb = std::array<double, ${lanes.length}>;
-
-// The Mesh members expandWorldAabbForMesh reads: its object-local
-// Float32Array box, absent for a mesh without bounds, its world matrix, and
-// for a mesh carrying the thin-instance hook its instance matrices and count.
-struct WorldAabbMesh {
-    std::optional<std::array<float, 3>> bound_min;
-    std::optional<std::array<float, 3>> bound_max;
-    std::array<float, 16> world_matrix{};
-    bool thin_instance_world_bounds = false;
-    js::NumericArrayView instance_matrices;
-    double instance_count = 0.0;
-};
-
-// The hook's inputs off one native record: its flag, and the instance
-// retained Float32Array or Float64Array, with no CPU narrowing or copy.
-void read_thin_instance_world_bounds(WorldAabbMesh& target, const MeshRecord& mesh) {
-    target.thin_instance_world_bounds = mesh.thin_instance_world_bounds;
-    if (!target.thin_instance_world_bounds) return;
-    if (!mesh.thin_instances) throw std::runtime_error("Thin-instance world bounds require a pool.");
-    target.instance_matrices = thin_instance_matrix_values(*mesh.thin_instances);
-    target.instance_count = mesh.thin_instances->count;
-}
-
-// One native record as those members: its object-local bounds and its world.
-WorldAabbMesh world_aabb_mesh(const Engine& engine, const MeshRecord& mesh) {
-    WorldAabbMesh result{};
-    const MeshLocalBounds bounds = mesh_local_bounds(engine, mesh);
-    if (bounds.minimum)
-        result.bound_min = std::array<float, 3>{bounds.minimum->x, bounds.minimum->y, bounds.minimum->z};
-    if (bounds.maximum)
-        result.bound_max = std::array<float, 3>{bounds.maximum->x, bounds.maximum->y, bounds.maximum->z};
-    result.world_matrix = upstream::mesh_world_matrix(engine, mesh);
-    read_thin_instance_world_bounds(result, mesh);
-    return result;
-}
 
 void expand_thin_instance_world_bounds(WorldAabb& bounds, const WorldAabbMesh& mesh) {
 ${thinInstanceBounds}

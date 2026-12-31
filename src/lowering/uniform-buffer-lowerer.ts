@@ -392,14 +392,6 @@ export function lowerUniformBuffer(context: LoweringContext): LoweredSource {
         source: `#include <bblite/pal_uniform_buffer.hpp>
 namespace bbl {
 ${bufferAlignmentCpp(context, "uniform_buffer_align")}
-static void register_uniform_buffer(const std::shared_ptr<Engine>& engine,const std::shared_ptr<UniformBuffer>& buffer) {
-    auto registry=engine->uniform_buffers.lock();
-    if(!registry){registry=std::make_shared<UniformBufferRegistry>();registry->engine=engine;engine->uniform_buffers=registry;engine->native_resource_owners.push_back(registry);}
-    registry->buffers.insert(buffer);buffer->registry=registry;
-}
-static void remove_uniform_registry(const std::shared_ptr<UniformBufferRegistry>& registry) {
-    if(auto engine=registry->engine.lock()){engine->uniform_buffers.reset();std::erase(engine->native_resource_owners,registry);}
-}
 ${operation(context, "_getUniformBufferHandle")}
 ${operation(context, "updateUniformBuffer")}
 ${operation(context, "disposeUniformBuffer")}

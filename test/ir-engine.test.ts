@@ -31,6 +31,7 @@ import {
     runNativeFixtureCompiler,
     pinnedVec3HeaderFlag,
 } from "./native-fixture.js";
+import { nodeRun } from "./language-construct-programs.js";
 import { assertLines, engineProgram, lowered, staged } from "./ir-fixture.js";
 import {
     DEFAULT_UPSTREAM_EMIT_OPTIONS,
@@ -2616,9 +2617,17 @@ test("passes a node material's textures under the binding names the call keys th
         );
 });
 
-test("composes a node material's block selection, its factory absorbed by generation", () => {
-    const { cpp, manifest } = compileIrSource(
-        `import { addToScene, createArcRotateCamera, createEngine, createNodeMaterialBlockLoader, createPlane, createSceneContext, nodeFragmentOutputBlock, nodeInputBlock, nodeTransformBlock, nodeVertexOutputBlock, parseNodeMaterialFromSnippet, registerScene, startEngine } from "babylon-lite";
+for (const [form, held, blockLoader] of [
+    ["its factory", "", "createBlockLoader()"],
+    [
+        "the local holding it",
+        "const blockLoader = createBlockLoader();",
+        "blockLoader",
+    ],
+] as const)
+    test(`composes a node material's block selection, ${form} absorbed by generation`, () => {
+        const { cpp, manifest } = compileIrSource(
+            `import { addToScene, createArcRotateCamera, createEngine, createNodeMaterialBlockLoader, createPlane, createSceneContext, nodeFragmentOutputBlock, nodeInputBlock, nodeTransformBlock, nodeVertexOutputBlock, parseNodeMaterialFromSnippet, registerScene, startEngine } from "babylon-lite";
 function createBlockLoader() {
     return createNodeMaterialBlockLoader([nodeFragmentOutputBlock, nodeInputBlock, nodeTransformBlock, nodeVertexOutputBlock]);
 }
@@ -2626,7 +2635,8 @@ async function main(): Promise<void> {
     const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
     const scene = createSceneContext(engine);
     scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
-    const material = await parseNodeMaterialFromSnippet(engine, "", { json: ${JSON.stringify(JSON.stringify({ blocks: [] }))}, blockLoader: createBlockLoader() });
+    ${held}
+    const material = await parseNodeMaterialFromSnippet(engine, "", { json: ${JSON.stringify(JSON.stringify({ blocks: [] }))}, blockLoader: ${blockLoader} });
     const plane = createPlane(engine, { width: 2, height: 2 });
     plane.material = material;
     addToScene(scene, plane);
@@ -2635,21 +2645,21 @@ async function main(): Promise<void> {
 }
 main().catch(console.error);
 `,
-        { fileName: "node-block-loader.ts" },
-    );
-    assert.doesNotMatch(cpp, /createBlockLoader/);
-    assert.match(cpp, /bbl::create_node_material\(\w+, 0u, \{\}\)/);
-    const [material] = manifest.nodeMaterials ?? [];
-    assert.deepEqual(
-        material?.blockEmitters?.map((emitter) => emitter.className),
-        [
-            "FragmentOutputBlock",
-            "InputBlock",
-            "TransformBlock",
-            "VertexOutputBlock",
-        ],
-    );
-});
+            { fileName: "node-block-loader.ts" },
+        );
+        assert.doesNotMatch(cpp, /createBlockLoader|blockLoader|make_array/);
+        assert.match(cpp, /bbl::create_node_material\(\w+, 0u, \{\}\)/);
+        const [material] = manifest.nodeMaterials ?? [];
+        assert.deepEqual(
+            material?.blockEmitters?.map((emitter) => emitter.className),
+            [
+                "FragmentOutputBlock",
+                "InputBlock",
+                "TransformBlock",
+                "VertexOutputBlock",
+            ],
+        );
+    });
 
 test("passes a node material the textures record a loading helper returns", () => {
     const { cpp, manifest } = compileIrSource(
@@ -2882,6 +2892,476 @@ test("refuses a run-time read of a compressed graph generation decoded", () => {
             ),
         /A value generation consumed is read at run time/,
     );
+});
+
+/** A program of generation-held values: `functions` at the module, `body` in its `main`. */
+const generationHeldSource = (functions: string, body: string): string => {
+    const names = [
+        "addBillboardSystemToScene",
+        "addToScene",
+        "animateParticleSystem",
+        "buildNodeParticleSet",
+        "createAnimationManager",
+        "createArcRotateCamera",
+        "createBox",
+        "createCsgFromMesh",
+        "createEngine",
+        "createMeshFromCsg",
+        "createNodeMaterialBlockLoader",
+        "createParticleBillboard",
+        "createPropertyAnimationClip",
+        "createPropertyAnimationGroup",
+        "createSceneContext",
+        "createSpriteRenderer",
+        "nodeInputBlock",
+        "onBeforeRender",
+        "parseNodeMaterialFromSnippet",
+        "parseNodeParticleSource",
+        "registerNodeParticleSet2D",
+        "registerScene",
+        "startEngine",
+        "startParticleSystem",
+    ];
+    return `import { ${names.join(", ")} } from "babylon-lite";
+type Engine = Awaited<ReturnType<typeof createEngine>>;
+type Scene = ReturnType<typeof createSceneContext>;
+type Particles = Awaited<ReturnType<typeof buildNodeParticleSet>>;
+type System = Particles["systems"][number];
+type Binding = ReturnType<typeof registerNodeParticleSet2D>;
+type Solid = ReturnType<typeof createCsgFromMesh>;
+const GRAPH = { customType: "BABYLON.NodeParticleSystemSet", blocks: [] };
+${functions}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    ${body}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+};
+const BUILT_SET = `const set = await buildNodeParticleSet(engine, scene, parseNodeParticleSource(GRAPH), { emitter: { x: 0, y: 1, z: 0 } });
+    const system = set.systems[0]!;`;
+const SHOWN_SYSTEM =
+    "addBillboardSystemToScene(scene, createParticleBillboard(system));";
+
+for (const [held, functions, body, spelled] of [
+    [
+        "a node-particle system",
+        `function warm(system: System): void {
+    startParticleSystem(system);
+    animateParticleSystem(system, 1);
+}`,
+        `${BUILT_SET}
+    warm(system);
+    ${SHOWN_SYSTEM}`,
+        /create_node_particle_billboard\(\w+, 0, 0\)/,
+    ],
+    [
+        "a node-particle set, through a second function",
+        `function first(system: System): void { startParticleSystem(system); }
+function warm(set: Particles): void { first(set.systems[0]!); }`,
+        `${BUILT_SET}
+    warm(set);
+    ${SHOWN_SYSTEM}`,
+        /create_node_particle_billboard\(\w+, 0, 0\)/,
+    ],
+    [
+        "a CSG solid",
+        `function put(engine: Engine, scene: Scene, solid: Solid): void {
+    addToScene(scene, createMeshFromCsg(engine, solid));
+}`,
+        "put(engine, scene, createCsgFromMesh(createBox(engine, 1)));",
+        /void \w+put\([^]*?\) \{\s+bbl::add_to_scene\([^]*?read_baked_mesh/,
+    ],
+    [
+        "a property animation clip",
+        `function play(box: ReturnType<typeof createBox>, clip: ReturnType<typeof createPropertyAnimationClip>): void {
+    createPropertyAnimationGroup(createAnimationManager(), box, clip, { loop: true });
+}`,
+        `const box = createBox(engine, 1);
+    addToScene(scene, box);
+    play(box, createPropertyAnimationClip("slide", [{ path: "position.x", keys: [{ frame: 0, value: 0 }, { frame: 60, value: 2 }] }]));`,
+        /create_property_animation_clip\("slide"/,
+    ],
+    [
+        "a node material's block loader",
+        `async function load(engine: Engine, blockLoader: ReturnType<typeof createNodeMaterialBlockLoader>) {
+    return await parseNodeMaterialFromSnippet(engine, "", { json: '{"blocks":[]}', blockLoader });
+}`,
+        `const loader = createNodeMaterialBlockLoader([nodeInputBlock]);
+    const box = createBox(engine, 1);
+    box.material = await load(engine, loader);
+    addToScene(scene, box);`,
+        /create_node_material\(/,
+    ],
+    [
+        "a live pure-2D binding, in a frame callback",
+        `function move(binding: Binding, x: number): void {
+    binding.bridges[0]!.originPx[0] = x;
+}`,
+        `${BUILT_SET}
+    const binding = registerNodeParticleSet2D(createSpriteRenderer(engine, { layers: [] }), set, { pixelsPerUnit: 190 });
+    let x = 0;
+    onBeforeRender(scene, () => move(binding, ++x));`,
+        /void \w+move\([^]*?\) \{\s+bbl::upstream::set_node_particle_2d_origin\(0, 0, 0, \w+_x\);/,
+    ],
+] as const)
+    test(`runs a function called once with ${held}, which generation holds`, () => {
+        const { cpp } = compileIrSource(generationHeldSource(functions, body), {
+            fileName: "generation-held-argument.ts",
+        });
+        assert.match(cpp, spelled);
+    });
+
+for (const [where, build] of [
+    [
+        "a declaration",
+        `const solid = cut(engine, scene);
+    addToScene(scene, createMeshFromCsg(engine, solid));`,
+    ],
+    [
+        "an engine operation's argument",
+        "addToScene(scene, createMeshFromCsg(engine, cut(engine, scene)));",
+    ],
+    ["a function's argument", "put(engine, scene, cut(engine, scene));"],
+] as const)
+    test(`runs what else a function returning a value generation holds does, called as ${where}`, () => {
+        const source = (extra: string) =>
+            generationHeldSource(
+                `function cut(engine: Engine, scene: Scene): Solid {
+    ${extra}
+    return createCsgFromMesh(createBox(engine, 1));
+}
+function put(engine: Engine, scene: Scene, solid: Solid): void {
+    addToScene(scene, createMeshFromCsg(engine, solid));
+}`,
+                build,
+            );
+        const compile = (extra: string) =>
+            compileIrSource(source(extra), {
+                fileName: "generation-held-result.ts",
+            }).cpp;
+        const cpp = compile("addToScene(scene, createBox(engine, 3));");
+        assert.match(cpp, /BoxOptions\{3\.0f, 3\.0f, 3\.0f\}/);
+        // The box is added before the solid's mesh, whose call comes after.
+        assert.match(
+            cpp,
+            /_main\(\) \{[^]*?(?:_cut\([^]*?read_baked_mesh|_put\([^\n]*_cut\()/,
+        );
+        // A function doing nothing else goes with its value.
+        assert.doesNotMatch(compile(""), /_cut\(/);
+    });
+
+test("evaluates what a statement holds before a helper call moved before it, as Node does", (t) => {
+    /** Each form, and whether the call is moved: what runs code before it keeps it in place. */
+    const forms: readonly (readonly [expression: string, moved: boolean])[] = [
+        ["[total, made({ n: 3 }).n]", true],
+        ["[total + 1, made({ n: 3 }).n]", true],
+        ["[-total, made({ n: 3 }).n]", true],
+        ["[`t${total}`, made({ n: 3 }).n]", true],
+        ["[total > 1 ? 1 : 0, made({ n: 3 }).n]", true],
+        ["[total && 5, made({ n: 3 }).n]", true],
+        ["[none ?? total, made({ n: 3 }).n]", true],
+        ["[table[total % 3], made({ n: 3 }).n]", true],
+        ["[[5, 6, 7][total % 3], made({ n: 3 }).n]", true],
+        ["{ a: total * 2, b: made({ n: 3 }).n }", true],
+        ["[[total], made({ n: 3 }).n]", true],
+        ["[{ x: held.total + 1 }, made({ n: 3 }).n]", true],
+        ["[{ ...held }, made({ n: 3 }).n]", true],
+        ["[held.list.length, made({ n: 3 }).n]", true],
+        ["[Box.count, made({ n: 3 }).n]", true],
+        ["[Box.count + 1, made({ n: 3 }).n]", true],
+        ["[box.read(), made({ n: 3 }).n]", false],
+        ["[Math.max(total, 0), made({ n: 3 }).n]", false],
+        ["[held.list.includes(1), made({ n: 3 }).n]", false],
+        ["[typeof held.list[0], made({ n: 3 }).n]", true],
+        ["[0 in held.list, made({ n: 3 }).n]", true],
+        ["[held.list.slice(), made({ n: 3 }).n]", false],
+        ["[held.list.join(), made({ n: 3 }).n]", false],
+        ["[held?.total, made({ n: 3 }).n]", true],
+        ["[...listed(), made({ n: 3 })]", false],
+        ["spread(listed())", false],
+        ["[...held.list, made({ n: 3 }).n]", false],
+        ["String.fromCharCode(64 + total, made({ n: 65 }).n)", true],
+        ["held.list.concat(made({ n: 3 }).n)", true],
+        ["[total, made({ n: 3 }).n, total, made({ n: 4 }).n, total]", true],
+    ];
+    const lengthVec3 =
+        "const lengthVec3 = ({ x, y, z }: { x: number; y: number; z: number }) => Math.hypot(x, y, z);";
+    const program = (imported: string) => `${imported}
+let total = 1;
+const none: number | undefined = undefined;
+const table = [5, 6, 7];
+const held = { list: [1], total: 1 };
+class Box { static count = 1; own = 1; read(): number { return this.own; } }
+const box = new Box();
+function made(props: { n: number }): { n: number } {
+    const result = { n: 0 };
+    console.log("helper", total);
+    Object.assign(result, props);
+    total++;
+    held.total++;
+    held.list = [];
+    table[2] = 60;
+    Box.count++;
+    box.own++;
+    return result;
+}
+function* listed(): Generator<{ n: number }> {
+    console.log("listed", total);
+    yield { n: total };
+}
+function spread(iterable: Iterable<{ n: number }>): unknown {
+    return [...iterable, made({ n: 3 })];
+}
+${forms.map(([form], index) => `function form${index}(): unknown { return ${form.startsWith("{") ? `(${form})` : form}; }`).join("\n")}
+${forms.map((_, index) => `held.list = [1]; console.log(${index}, JSON.stringify(form${index}()));`).join("\n")}
+console.log(lengthVec3({ x: 3, y: 4, z: 0 }));
+`;
+    const { cpp, manifest } = compileIrSource(
+        program('import { lengthVec3 } from "babylon-lite";'),
+        { fileName: "helper-call-order.ts" },
+    );
+    for (const [index, [form, moved]] of forms.entries()) {
+        const body = new RegExp(`_form${index}\\(\\) \\{([^]*?)\\n\\}`).exec(
+            cpp,
+        )?.[1];
+        assert.ok(body, form);
+        assert.equal(body.includes('"helper"'), moved, `${form}\n${body}`);
+    }
+    const tools = optionalNativeFixtureTools(false);
+    if (!tools) return t.skip("no native tools");
+    const expected = nodeRun(program(lengthVec3));
+    assert.equal(expected.uncaught, undefined);
+    runGeneratedProgram(tools, "ir-engine-native/helper-call-order", cpp, {
+        expectedOutput: expected.stdout,
+        flags: [
+            ...irRuntimeMacroFlags(manifest.features),
+            ...OBSERVE_CONSOLE_FLAGS,
+            pinnedVec3HeaderFlag(),
+        ],
+    });
+});
+
+test("refuses a function's run-time use of a value only generation holds", () => {
+    const refuses = (functions: string, body: string, message: RegExp) =>
+        assert.throws(
+            () =>
+                compileIrSource(generationHeldSource(functions, body), {
+                    fileName: "generation-held-read.ts",
+                }),
+            message,
+        );
+    const consumed = /A value generation consumed is read at run time\./;
+    refuses(
+        "function log(system: unknown): void { console.log(system); }",
+        `${BUILT_SET}
+    log(system);`,
+        consumed,
+    );
+    refuses(
+        "function cut(engine: Engine): Solid { return createCsgFromMesh(createBox(engine, 1)); }",
+        "console.log(cut(engine));",
+        consumed,
+    );
+});
+
+/** A solid's cut that logs, and a function adding one to the scene that logs. */
+const CUT_AND_PUT = `function cut(engine: Engine, name = "cut"): Solid { console.log(name); return createCsgFromMesh(createBox(engine, 1)); }
+function put(engine: Engine, scene: Scene, solid: Solid, n = 0): void { console.log("put", n); addToScene(scene, createMeshFromCsg(engine, solid)); }
+function same(value: Solid): Solid { console.log("same"); return value; }`;
+const EITHER_BOX = `function either(engine: Engine, big: boolean): Solid {
+    const one = createCsgFromMesh(createBox(engine, 1));
+    const three = createCsgFromMesh(createBox(engine, 3));`;
+
+// The run carries a value only generation holds: what makes it, tests it or
+// stands for it runs as JavaScript runs it.
+for (const [form, functions, body, ...spelled] of [
+    [
+        "returned from another function",
+        'function outer(engine: Engine): Solid { console.log("outer"); return cut(engine, "inner"); }',
+        "put(engine, scene, outer(engine));",
+        /_outer\([^]*?"outer"[^]*?return f\d+_cut\([^\n]*"inner"/,
+        /_put\([^\n]*_outer\(/,
+    ],
+    [
+        "passed through a function",
+        "",
+        "put(engine, scene, same(cut(engine)));",
+        /_put\([^\n]*_same\([^\n]*_cut\(/,
+    ],
+    [
+        "in an object",
+        'function three(): number { console.log("three"); return 3; }',
+        "const o = { solid: cut(engine), n: three() }; put(engine, scene, o.solid, o.n);",
+        /f0_solid = f\d+_cut\([^\n]*f1_n = [^\n]*_three\(/,
+        /_put\([^\n]*f0_solid[^\n]*f1_n/,
+    ],
+    [
+        "in an object a function returns",
+        'function make(engine: Engine) { console.log("make"); return { solid: cut(engine), n: 2 }; }',
+        "addToScene(scene, createMeshFromCsg(engine, make(engine).solid));",
+        /_main\(\) \{[^]*?_make[^]*?read_baked_mesh/,
+    ],
+    [
+        "in a list",
+        "",
+        'for (const each of [cut(engine, "a"), cut(engine, "b")]) put(engine, scene, each);',
+        /_cut\([^\n]*"a"[^\n]*_cut\([^\n]*"b"[^]*?_put\(/,
+    ],
+    [
+        "in a map",
+        "",
+        'const solids = new Map<string, Solid>(); solids.set("a", cut(engine)); put(engine, scene, solids.get("a")!);',
+        /"a"[^\n]*_cut\([^\n]*\n[^\n]*_put\(/,
+    ],
+    [
+        "in a list twice, the same object",
+        "",
+        "const solid = cut(engine); const solids = [solid, solid]; console.log(new Set(solids).size); put(engine, scene, solid);",
+        /(\w+_solid) = f\d+_cut\([^\n]*\n[^\n]*make_array\(\{\1, \1\}\)/,
+    ],
+    [
+        "in a field",
+        "class Box { solid: Solid | undefined; }",
+        "const box = new Box(); box.solid = cut(engine); console.log(typeof box.solid);",
+        /_solid = f\d+_cut\([^\n]*\n[^\n]*type_of\(/,
+    ],
+    [
+        "dropped",
+        "",
+        'void cut(engine, "alone");',
+        /_main\(\) \{[^]*?_cut\([^\n]*"alone"/,
+    ],
+    [
+        "else another, by ??",
+        'function may(engine: Engine, scene: Scene, solid?: Solid): void { put(engine, scene, solid ?? cut(engine, "own")); }',
+        'may(engine, scene, cut(engine, "given")); may(engine, scene);',
+        /is_nullish\((\w+)\) \? bbl::ir::Value\(\1\) : [^\n]*_cut\([^\n]*"own"/,
+        /_may\([^\n]*_cut\([^\n]*"given"[^\n]*\n[^\n]*_may\([^\n]*Value\(\)\)/,
+    ],
+    [
+        "else a parameter's default",
+        'function may(engine: Engine, scene: Scene, solid = cut(engine, "own")): void { put(engine, scene, solid); }',
+        'may(engine, scene, cut(engine, "given")); may(engine, scene);',
+        /has_value\(\) \?[^\n]*_cut\([^\n]*"own"/,
+        /_may\([^\n]*present<[^\n]*_cut\([^\n]*"given"[^\n]*\n[^\n]*_may\([^\n]*nullopt/,
+    ],
+    [
+        "of the branch a parameter settles",
+        'function may(engine: Engine, scene: Scene, big: boolean): void { put(engine, scene, big ? cut(engine, "a") : cut(engine, "b")); }',
+        "may(engine, scene, true); may(engine, scene, false);",
+        /\(\w+_big \? [^\n]*_cut\([^\n]*"a"[^\n]* : [^\n]*_cut\([^\n]*"b"/,
+    ],
+    [
+        "tested, or absent",
+        'function may(engine: Engine, scene: Scene, solid: Solid | null): void { if (!solid) { console.log("none"); return; } addToScene(scene, createMeshFromCsg(engine, solid)); }',
+        "may(engine, scene, cut(engine)); may(engine, scene, null);",
+        /if \(![^\n]*_solid\)\) \{[^]*?"none"[^]*?return;[^]*?read_baked_mesh/,
+        // What the function returns, and so the test reads, is an object.
+        /_cut\([^]*?return bbl::ir::make_array\(\{\}\);/,
+    ],
+    [
+        "tested by ?:",
+        'function may(solid?: Solid): void { console.log(solid ? "some" : "none"); }',
+        "may(cut(engine)); may();",
+        /truthy\(\w+_solid\) \? [^\n]*"some"[^\n]*"none"/,
+    ],
+    [
+        "tested where a callback passes none",
+        'function may(solid?: Solid): void { if (solid) console.log("some"); else console.log("none"); }',
+        "may(cut(engine)); onBeforeRender(scene, () => { may(); });",
+        /if \([^\n]*_solid\)\) \{[^]*?"some"[^]*?else[^]*?"none"/,
+    ],
+    [
+        "from either of two returns of one value",
+        `${EITHER_BOX}
+    if (big) { console.log("big"); return one; }
+    addToScene(createSceneContext(engine), createMeshFromCsg(engine, three));
+    return one;
+}`,
+        "put(engine, scene, either(engine, performance.now() > 5));",
+        /_put\([^\n]*_either\(/,
+    ],
+] as const)
+    test(`carries a value only generation holds ${form}`, () => {
+        const { cpp } = compileIrSource(
+            generationHeldSource(`${CUT_AND_PUT}\n${functions}`, body),
+            { fileName: "generation-held-carried.ts" },
+        );
+        for (const each of spelled) assert.match(cpp, each);
+    });
+
+test("refuses what the run alone knows of a value only generation holds", () => {
+    const several =
+        /A function returning one of several values only generation holds, which the run chooses, is not reached yet\./;
+    const consumed = /A value generation consumed is read at run time\./;
+    const either = "put(engine, scene, either(engine, performance.now() > 5));";
+    for (const [functions, body, message] of [
+        [
+            `function either(engine: Engine, big: boolean): Solid {
+    if (big) { console.log("big"); return createCsgFromMesh(createBox(engine, 3)); }
+    return createCsgFromMesh(createBox(engine, 1));
+}`,
+            either,
+            several,
+        ],
+        [`${EITHER_BOX} if (big) return three; return one; }`, either, several],
+        [
+            `${EITHER_BOX} for (let i = 0; i < 9; i++) { if (big) return three; } return one; }`,
+            either,
+            several,
+        ],
+        [
+            `${EITHER_BOX} try { if (big) throw new Error("big"); return one; } catch { return three; } }`,
+            either,
+            several,
+        ],
+        [
+            `${EITHER_BOX} return big ? three : one; }`,
+            either,
+            /carries no generation-known plan/,
+        ],
+        [
+            "function either(engine: Engine, big: boolean): Solid | null { if (big) return null; return createCsgFromMesh(createBox(engine, 1)); }",
+            either.replace("))", "))!"),
+            several,
+        ],
+        [
+            "function sized(engine: Engine, size: number): Solid { return createCsgFromMesh(createBox(engine, size)); }",
+            "put(engine, scene, sized(engine, 1)); put(engine, scene, sized(engine, 3));",
+            /spelled differently on them/,
+        ],
+        [
+            "function kind(value: unknown): void { console.log(typeof value); }",
+            "kind(cut(engine));",
+            consumed,
+        ],
+        ["", "const o = { solid: cut(engine) }; console.log(o);", consumed],
+        [
+            "",
+            "const o = { solid: cut(engine) }; console.log(typeof o.solid);",
+            consumed,
+        ],
+        ["", "console.log(JSON.stringify([cut(engine)]));", consumed],
+        // The scene's log runs first: the cut cannot move before it.
+        [
+            "",
+            'addToScene((console.log("scene"), scene), createMeshFromCsg(engine, cut(engine)));',
+            consumed,
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(
+                    generationHeldSource(`${CUT_AND_PUT}\n${functions}`, body),
+                    { fileName: "generation-held-refused.ts" },
+                ),
+            message,
+        );
 });
 
 /**
@@ -8652,7 +9132,7 @@ test("a mesh's skeleton and vat are tested for presence, their other members ref
 `),
         { fileName: "attach-records.ts" },
     );
-    assert.match(cpp, /\.has_vat \? bbl::ir::box_engine\(bbl::ir::MeshVat\{/);
+    assert.match(cpp, /\.vat \? bbl::ir::box_engine\(bbl::ir::MeshVat\{/);
     buildIrNative(
         t,
         "ir-engine-native/attach-records",
@@ -9029,9 +9509,10 @@ async function main(): Promise<void> {
     onPhysicsCollision(world, (info) => {
         console.log(info.type, info.impulse);
     });
-    onPhysicsTrigger(world, (info) => {
+    const detach = onPhysicsTrigger(world, (info) => {
         if (info.type === "ENTERED") console.log("entered");
     });
+    canvas.addEventListener("click", () => detach());
     await registerScene(scene);
     await startEngine(engine);
 }
@@ -9046,7 +9527,7 @@ main().catch(console.error);
     // A trigger's record is its type alone (`PHYSICS_EVENT_INFO`).
     assert.match(
         cpp,
-        /bbl::upstream::on_physics_trigger\(\w+, bbl::ir::native_event_callback<bbl::upstream::PhysicsTriggerInfo>\(bbl::js::make_closure\(.+\), \[\]\(const bbl::upstream::PhysicsTriggerInfo& record\) \{ return bbl::ir::make_object\(bbl::ir::literal_shape<"type">\(\), \{bbl::ir::box\(std::string\(bbl::upstream::physics_trigger_type_name\(record\.type\)\)\)\}\)/,
+        /bbl::ir::callback_value\(bbl::upstream::on_physics_trigger\(\w+, bbl::ir::native_event_callback<bbl::upstream::PhysicsTriggerInfo>\(bbl::js::make_closure\(.+\), \[\]\(const bbl::upstream::PhysicsTriggerInfo& record\) \{ return bbl::ir::make_object\(bbl::ir::literal_shape<"type">\(\), \{bbl::ir::box\(std::string\(bbl::upstream::physics_trigger_type_name\(record\.type\)\)\)\}\)/,
     );
     assert.ok(manifest.features.includes("physics:trigger"));
 });
@@ -12836,6 +13317,7 @@ main().catch(console.error);
 test("composes one built set's system into another's as a step the bake replays before the 2D registration", () => {
     const source = (
         pushed: string,
+        warmUp = "startParticleSystem(b);\n    animateParticleSystem(b, 1);",
     ) => `import { animateParticleSystem, buildNodeParticleSet, createEngine, createSceneContext, createSpriteRenderer, parseNodeParticleSource, registerNodeParticleSet2DWithBlendModes, registerSpriteRenderer, startEngine, startParticleSystem } from "babylon-lite";
 const GRAPH = { customType: "BABYLON.NodeParticleSystemSet", blocks: [] };
 async function main(): Promise<void> {
@@ -12847,8 +13329,7 @@ async function main(): Promise<void> {
     const b = second.systems[0]!;
     startParticleSystem(a);
     animateParticleSystem(a, 1);
-    startParticleSystem(b);
-    animateParticleSystem(b, 1);
+    ${warmUp}
     first.systems.push(${pushed});
     const renderer = createSpriteRenderer(engine, { layers: [] });
     registerNodeParticleSet2DWithBlendModes(renderer, first, { autoStart: false, invertY: false });
@@ -12864,6 +13345,14 @@ main().catch(console.error);
     assert.deepEqual(
         nodeParticles?.steps.filter((step) => step.op === "push-system"),
         [{ op: "push-system", set: 0, fromSet: 1, fromSystem: 0 }],
+    );
+    assert.equal(nodeParticles?.sprite2d[0]?.live, undefined);
+    // A pushed system the scene never stepped is the renderer's to animate.
+    assert.equal(
+        compileIrSource(source("b", ""), {
+            fileName: "node-particles-push-live.ts",
+        }).nodeParticles?.sprite2d[0]?.live,
+        true,
     );
     assert.throws(
         () =>
@@ -12919,6 +13408,33 @@ main().catch(console.error);
             (each) => each.id === "deterministic-seeded-random",
         ),
         true,
+    );
+});
+
+test("moves a frozen pure-2D binding's bridge at run time, and keeps no bridge a scene leaves alone", () => {
+    const compile = (frame: string) =>
+        compileIrSource(
+            generationHeldSource(
+                "",
+                `${BUILT_SET}
+    startParticleSystem(system);
+    animateParticleSystem(system, 1);
+    const binding = registerNodeParticleSet2D(createSpriteRenderer(engine, { layers: [] }), set, { autoStart: false, pixelsPerUnit: 190 });
+    let x = 0;
+    onBeforeRender(scene, () => { x++; ${frame} });`,
+            ),
+            { fileName: "node-particles-frozen-bridge.ts" },
+        );
+    const moved = compile("binding.bridges[0]!.originPx[1] = x;");
+    assert.match(
+        moved.cpp,
+        /bbl::upstream::set_node_particle_2d_origin\(0, 0, 1, /,
+    );
+    assert.equal(moved.nodeParticles?.sprite2d[0]?.live, undefined);
+    assert.equal(moved.nodeParticles?.sprite2d[0]?.bridges, true);
+    assert.equal(
+        compile("console.log(x);").nodeParticles?.sprite2d[0]?.bridges,
+        undefined,
     );
 });
 

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { unitNativeSources } from "./unit-native-sources.js";
 import ts from "typescript";
 import { LoweringContext } from "../src/lowering/context.js";
 import { pinnedMatrixHeader } from "../src/lowering/pinned-matrix.js";
@@ -112,19 +113,20 @@ test("derives the thin-instance TRS terms from the pinned writers", () => {
     const plan = new RendererLowerer(new LoweringContext()).lowerRenderPlan({
         gpuInstancing: true,
     });
+    const source = plan.source + unitNativeSources(plan.source);
     // The composition lives once, in the always-emitted world-transform
     // header; the render plan's mesh, transform-node, thin-instance and
     // eye-relative worlds all call it there.
     assert.match(
-        plan.source,
+        source,
         /std::array<float, 16> mesh_local_matrix\(const MeshRecord& mesh\) \{\n {4}return mesh_node_local\(mesh\);/,
     );
-    assert.match(plan.source, /transform_node_world_view\(engine, node\)/);
+    assert.match(source, /transform_node_world_view\(engine, node\)/);
     assert.match(
-        plan.source,
+        source,
         /const std::array<double, 16> local = mesh_node_local_f64\(mesh\);/,
     );
-    assert.doesNotMatch(plan.source, /const double cx = std::cos/);
+    assert.doesNotMatch(source, /const double cx = std::cos/);
     const header = pinnedWorldTransformHeader(new LoweringContext());
     // eulerXYZToQuatTuple's four products, printed from the pinned tuple through
     // the shared translator (double operands, explicit parenthesization).
@@ -258,7 +260,7 @@ test("anchors the draw-list rules to the pinned bucket fork", () => {
         /case RenderMaterialKind::pbr:\s*return reverse_winding;\s*case RenderMaterialKind::standard:\s*return false;\s*case RenderMaterialKind::shader:\s*return false;\s*case RenderMaterialKind::node:\s*return false;/,
     );
     assert.match(
-        plan.source,
+        unitNativeSources(plan.source),
         /render_pipeline_clockwise\(item\.material_kind, item\.reverse_winding\)/,
     );
 });
@@ -308,7 +310,7 @@ test("adopts pinned defaults and transports explicit render order", () => {
     // The invented pipeline grouping is gone. The generated plan carries
     // the source's default, optional override, and stable ordering rule.
     assert.ok(!plan.source.includes("pipeline_order("));
-    assert.match(plan.source, /pin-adopted\(opaque-order\)/);
+    assert.match(unitNativeSources(plan.source), /pin-adopted\(opaque-order\)/);
     assert.match(
         plan.source,
         /bound\.order = mesh\.has_render_order\s*\? mesh\.render_order\s*:\s*default_render_order\(bound\)/,

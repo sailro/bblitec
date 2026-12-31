@@ -388,7 +388,7 @@ function lowerBufferHelpers(context: LoweringContext): string {
                             input,
                             "Unrepresented compute buffer limit.",
                         );
-                    return `js::or_number(${native},${l.expression(node.right)})`;
+                    return `js::number_or(${native},${l.expression(node.right)})`;
                 }
             }
             return baseExpression?.(node, l);

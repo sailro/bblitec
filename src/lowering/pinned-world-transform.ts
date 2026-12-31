@@ -31,6 +31,7 @@ export function pinnedWorldTransformHeader(context: LoweringContext): string {
 // ${context.provenance("src/scene/world-matrix-state.ts", "composeTrsLocalMatrix")}
 
 #include <bblite/runtime.hpp>
+#include <bblite/units/world_transform_lanes.hpp>
 
 #include <algorithm>
 #include <array>
@@ -81,26 +82,6 @@ template <typename Record>
 
 ${pinnedTrsComposition(context)}
 
-// The lanes src/scene/world-matrix-state.ts composeTrsLocalMatrix reads off
-// a SceneNode, for a transform that is not a record's own: an imported
-// clone root's outer position and rotation, a .babylon node's TRS.
-struct TrsLanes {
-    Vec3 rotation{};
-    Vec3 scaling{1.0f, 1.0f, 1.0f};
-    Vec3d position{};
-    bool has_rotation_quaternion = false;
-    Vec4 rotation_quaternion{0.0f, 0.0f, 0.0f, 1.0f};
-};
-
-// Observable imported-root values remain JavaScript numbers until matrix storage.
-struct TrsLanes64 {
-    Vec3d rotation{};
-    Vec3d scaling{1, 1, 1};
-    Vec3d position{};
-    bool has_rotation_quaternion = false;
-    Vec4d rotation_quaternion{0, 0, 0, 1};
-};
-
 // src/scene/world-matrix-state.ts composeTrsLocalMatrix, translated whole
 // over whichever record carries the lanes -- a mesh, a transform node or
 // TrsLanes: the pin composes in JavaScript-number width and stores once
@@ -114,17 +95,6 @@ std::array<double, 16> trs_local_matrix(const Record& mesh) {
         {mesh.position.x, mesh.position.y, mesh.position.z}, rotation_quaternion_of(mesh),
         {mesh.scaling.x, mesh.scaling.y, mesh.scaling.z});
     return local;
-}
-
-// The allocateMat4() Float32Array store: the composition narrowed once,
-// which is what every GPU consumer reads.
-inline std::array<float, 16> narrow_mat4(
-    const std::array<double, 16>& local) {
-    std::array<float, 16> world{};
-    for (std::size_t cell = 0; cell < 16; ++cell) {
-        world[cell] = static_cast<float>(local[cell]);
-    }
-    return world;
 }
 
 // One record's local matrix as the pin stores it. Every mesh world goes
@@ -180,18 +150,6 @@ inline std::array<double, 16> light_world_matrix_f64(const LightRecord& light) {
     std::array<double, 16> world{};
     mat4_multiply_into_f64(world, 0, light.parent_world_matrix(), 0, local, 0);
     return world;
-}
-
-inline bool outer_transform_is_identity(const MeshRecord& mesh) {
-    const auto& position = mesh.outer_position;
-    const auto& scale = mesh.outer_scaling;
-    const auto& rotation = mesh.outer_rotation;
-    const auto& quaternion = mesh.outer_rotation_quaternion;
-    return position.x == 0 && position.y == 0 && position.z == 0 &&
-        scale.x == 1 && scale.y == 1 && scale.z == 1 &&
-        (mesh.outer_has_rotation_quaternion
-            ? quaternion.x == 0 && quaternion.y == 0 && quaternion.z == 0 && quaternion.w == 1
-            : rotation.x == 0 && rotation.y == 0 && rotation.z == 0);
 }
 
 inline std::array<double, 16> outer_transform_local(const MeshRecord& mesh) {

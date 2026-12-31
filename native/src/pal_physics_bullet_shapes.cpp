@@ -527,6 +527,9 @@ void physics_shape_set_material(PhysicsShapeHandle shape, const PhysicsShapeMate
     // The source ignores that result; the children keep their own materials.
     if (entry.shape->isCompound())
         return;
+    if (!native_accepts(
+            std::array{material.static_friction, material.dynamic_friction, material.restitution}))
+        return;
     // Bullet carries one friction per body, where the pin's material array
     // separates static from dynamic. No reached call passes a differing
     // pair -- `setPhysicsShapeMaterial` writes the same value into both --

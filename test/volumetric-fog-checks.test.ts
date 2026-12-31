@@ -12,11 +12,9 @@ import {
     buildsUnderConditions,
 } from "../src/compiler-node-flags.js";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
+import { optionalNativeFixtureTools } from "./native-fixture.js";
 import {
-    optionalNativeFixtureTools,
-    runGeneratedProgram,
-} from "./native-fixture.js";
-import {
+    runFogProgram,
     CAMERA,
     cppNumber,
     fogSource,
@@ -1247,7 +1245,7 @@ for (const variant of VARIANTS)
         async () => {
             assert.ok(nativeTools);
             const frames = await pinFrames(variant);
-            const output = runGeneratedProgram(
+            const output = runFogProgram(
                 nativeTools,
                 `volumetric-fog-${variant.name.replaceAll(" ", "-")}`,
                 nativeProgram(variant, frames),

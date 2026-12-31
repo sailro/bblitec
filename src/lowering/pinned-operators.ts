@@ -14,7 +14,7 @@
  * What is deliberately *not* here is `||`. Its meaning depends on what the
  * pinned expression is doing with it: a boolean guard lowers to C++'s `||`,
  * while JavaScript's numeric `||` — an extent of zero falling through to the
- * next — needs `bbl::js::or_number`. Each caller knows which it is reading.
+ * next — needs `bbl::js::number_or`. Each caller knows which it is reading.
  */
 import ts from "typescript";
 

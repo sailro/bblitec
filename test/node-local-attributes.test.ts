@@ -13,6 +13,7 @@ import {
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
+import { nativeUnitSource } from "./unit-native-sources.js";
 
 const lowerer = new GltfLowerer(new LoweringContext());
 const tools = optionalNativeFixtureTools(false);
@@ -39,7 +40,7 @@ test("the glTF loader stores each primitive's source lanes untransformed", () =>
         );
     }
     assert.match(
-        source,
+        nativeUnitSource("units/gltf_document.hpp"),
         /inline Vec3 read_packed_vec3\(const std::uint8_t\* base, std::size_t index\) noexcept \{\s*float v\[3\];\s*std::memcpy\(v, base \+ index \* sizeof\(v\), sizeof\(v\)\);\s*return Vec3\{v\[0\], v\[1\], v\[2\]\};\s*\}/,
     );
     assert.doesNotMatch(

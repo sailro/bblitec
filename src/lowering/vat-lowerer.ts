@@ -65,49 +65,19 @@ export class VatLowerer {
 #include <bblite/runtime.hpp>
 #include <bblite/js_data.hpp>
 #include <bblite/js_json.hpp>
+#include <bblite/units/vat.hpp>
 ${(bake?.includes ?? []).map((path) => `#include <${path}>\n`).join("")}
 #include <algorithm>
 ${options.prepared ? "#include <array>\n" : ""}#include <cmath>
 ${options.prepared ? "#include <compare>\n#include <cstring>\n#include <iterator>\n" : ""}#include <stdexcept>
 ${options.prepared ? "#include <unordered_map>\n" : ""}
 namespace bbl {
+using namespace vat_detail;
 namespace {
 
 constexpr double kVatDefaultFrameRate = ${this.context.doubleLiteral(
                 defaultFrameRate,
             )};
-
-MeshRecord& vat_mesh(Engine& engine, MeshHandle mesh) {
-    return ${recordAt("engine.meshes", "mesh")};
-}
-
-${
-    options.baked || options.prepared
-        ? `// A new bake's handle is its slot in the engine's list.
-VatBake vat_store_bake(Engine& engine, VatBakeRecord bake) {
-    engine.vat_bakes.push_back(std::move(bake));
-    return VatBake{
-        static_cast<std::uint32_t>(engine.vat_bakes.size() - 1)};
-}
-
-`
-        : ""
-}VatData& vat_data(Engine& engine, VatHandle handle) {
-    MeshRecord& record = vat_mesh(engine, handle.mesh);
-    if (!record.has_vat) {
-        throw std::runtime_error("VatHandle names a mesh with no VAT.");
-    }
-    return record.vat;
-}
-
-const VatClipRow* vat_clip(
-    const VatBakeRecord& bake,
-    const std::string& name) {
-    for (const VatClipRow& clip : bake.clips) {
-        if (clip.name == name) return &clip;
-    }
-    return nullptr;
-}
 
 } // namespace
 
@@ -123,15 +93,14 @@ ${bake?.source ?? ""}VatHandle attach_vat(
     if (!record.skinned) {
         throw std::runtime_error("#${pinnedErrorCode(this.context, attach)}");
     }
-    record.has_vat = true;
-    record.vat = VatData{};
-    record.vat.bake = baked.value;
+    record.vat = std::make_shared<VatData>();
+    record.vat->bake = baked.value;
     // mesh.skeleton = null: baked, so no live skinning and no per-frame
     // palette upload. The pose pass skips the record from here.
     record.skinned = false;
     record.skeleton_attached = false;
     record.bone_matrices.clear();
-    const VatHandle handle{mesh};
+    const VatHandle handle{record.vat};
     const VatBakeRecord& bake = ${recordAt("engine.vat_bakes", "baked")};
     // \`clip ?? Object.keys(baked.clips)[0] ?? ""\`: the first name in
     // property order, an array index before the other names.
@@ -149,16 +118,6 @@ ${bake?.source ?? ""}VatHandle attach_vat(
 
 ${this.lowerHandlePlay(options.time ?? false)}
 ${this.lowerHandleUpdate()}${options.instances ? this.lowerSetInstances() : ""}${options.time ? this.lowerSetTime() : ""}${options.instanceStorage ? this.lowerSetInstanceStorage() : ""}${options.prepared ? this.lowerPrepared() : ""}
-VatClipRow vat_clip_row(
-    Engine& engine,
-    VatBake baked,
-    const std::string& clip) {
-    if (baked.value >= engine.vat_bakes.size()) return VatClipRow{};
-    const VatClipRow* row =
-        vat_clip(${recordAt("engine.vat_bakes", "baked")}, clip);
-    return row ? *row : VatClipRow{};
-}
-
 void seek_vat(Engine& engine, double seconds) {
     // The frozen pose scene 218 renders under ?seekTime: the clip is
     // played at the exact baked frame round(t * 60) with fps 0, so the row
@@ -169,12 +128,12 @@ void seek_vat(Engine& engine, double seconds) {
         seconds * kVatDefaultFrameRate);
     for (std::size_t mesh = 0; mesh < engine.meshes.size(); ++mesh) {
         MeshRecord& record = engine.meshes[mesh];
-        if (!record.has_vat) continue;
-        record.vat.settings[2] = static_cast<float>(frame);
-        record.vat.settings[3] = 0.0f;
-        record.vat.time = 0.0;
-        record.vat.settings[4] = 0.0f;
-        record.vat.settings_version += 1;${
+        if (!record.vat) continue;
+        record.vat->settings[2] = static_cast<float>(frame);
+        record.vat->settings[3] = 0.0f;
+        record.vat->time = 0.0;
+        record.vat->settings[4] = 0.0f;
+        record.vat->settings_version += 1;${
             options.instances
                 ? `
         // The per-instance arm of the same freeze: each instance's own
@@ -185,15 +144,15 @@ void seek_vat(Engine& engine, double seconds) {
         // offset -- so only A's offset moves.
         for (
             std::size_t texel = 0;
-            texel * 4u + 7u < record.vat.instance_params.size();
+            texel * 4u + 7u < record.vat->instance_params.size();
             texel += 2u) {
-            record.vat.instance_params[texel * 4u + 2u] =
+            record.vat->instance_params[texel * 4u + 2u] =
                 static_cast<float>(frame);
-            record.vat.instance_params[texel * 4u + 3u] = 0.0f;
-            record.vat.instance_params[texel * 4u + 7u] = 0.0f;
+            record.vat->instance_params[texel * 4u + 3u] = 0.0f;
+            record.vat->instance_params[texel * 4u + 7u] = 0.0f;
         }
-        if (!record.vat.instance_params.empty()) {
-            record.vat.instance_version += 1;
+        if (!record.vat->instance_params.empty()) {
+            record.vat->instance_version += 1;
         }`
                 : ""
         }
@@ -201,6 +160,7 @@ void seek_vat(Engine& engine, double seconds) {
 }
 
 } // namespace bbl
+#include <bblite/detail/vat_impl.inl>
 `,
         };
     }
@@ -256,85 +216,6 @@ void seek_vat(Engine& engine, double seconds) {
 namespace {
 ${lowerPreparedVatValidation(this.context)}
 
-// A payload's floats read from its bytes: a view of a fetched bundle holds
-// bytes and no float objects, so each element is loaded by value. Random
-// access lets the texel vector allocate once and fill without a zero pass.
-struct VatFloatBits {
-    using iterator_category = std::random_access_iterator_tag;
-    using value_type = float;
-    using difference_type = std::ptrdiff_t;
-    using pointer = const float*;
-    using reference = float;
-    static constexpr difference_type stride = sizeof(float);
-    const std::uint8_t* at = nullptr;
-    float operator*() const {
-        float value;
-        std::memcpy(&value, at, sizeof(value));
-        return value;
-    }
-    VatFloatBits& operator+=(difference_type count) {
-        at += count * stride;
-        return *this;
-    }
-    VatFloatBits& operator++() { return *this += 1; }
-    VatFloatBits operator++(int) {
-        const VatFloatBits before = *this;
-        ++*this;
-        return before;
-    }
-    VatFloatBits& operator-=(difference_type count) { return *this += -count; }
-    VatFloatBits& operator--() { return *this -= 1; }
-    VatFloatBits operator--(int) {
-        const VatFloatBits before = *this;
-        --*this;
-        return before;
-    }
-    VatFloatBits operator+(difference_type count) const {
-        VatFloatBits moved = *this;
-        return moved += count;
-    }
-    [[maybe_unused]] friend VatFloatBits operator+(
-        difference_type count,
-        const VatFloatBits& from) {
-        return from + count;
-    }
-    VatFloatBits operator-(difference_type count) const {
-        VatFloatBits moved = *this;
-        return moved -= count;
-    }
-    difference_type operator-(const VatFloatBits& other) const {
-        return (at - other.at) / stride;
-    }
-    float operator[](difference_type index) const { return *(*this + index); }
-    // Orders by address, and declares the matching equality.
-    auto operator<=>(const VatFloatBits&) const = default;
-};
-
-// Where sharing looks for a payload's equal: its width and length, then a
-// bounded sample of its bytes (both ends and evenly spaced interior words),
-// so the cost does not grow with the payload. Equal payloads always agree;
-// the caller settles the rest by comparing bytes.
-std::uint64_t vat_payload_key(
-    std::uint32_t width,
-    std::span<const std::uint8_t> bytes) {
-    constexpr std::size_t edge = 256u;
-    constexpr std::size_t samples = 64u;
-    const std::array<std::uint64_t, 2> shape{width, bytes.size()};
-    const std::uint64_t seed =
-        hash_bytes(shape.data(), sizeof(shape));
-    if (bytes.size() <= edge * 2u + samples * sizeof(std::uint64_t))
-        return hash_bytes(bytes.data(), bytes.size(), seed);
-    std::array<std::uint64_t, samples> interior{};
-    const std::size_t step =
-        (bytes.size() - edge * 2u - sizeof(std::uint64_t)) / samples;
-    for (std::size_t sample = 0; sample < samples; ++sample) {
-        std::memcpy(&interior[sample], bytes.data() + edge + sample * step,
-            sizeof(std::uint64_t));
-    }
-    return hash_bytes(bytes.data() + bytes.size() - edge, edge,
-        hash_bytes(interior.data(), sizeof(interior),
-            hash_bytes(bytes.data(), edge, seed)));
-}
 } // namespace
 
 js::Array<VatBake> create_vat_bakes(
@@ -534,7 +415,7 @@ void vat_play(
     const std::string& clip,
     std::optional<double> offset,
     std::optional<double> fps) {
-    VatData& vat = vat_data(engine, handle);
+    VatData& vat = vat_data(handle);
     if (vat.bake >= engine.vat_bakes.size()) return;
     const VatBakeRecord& bake = engine.vat_bakes[vat.bake];
 ${body}
@@ -565,10 +446,10 @@ ${body}
         });
         return `// ${this.context.provenance(VAT_MODULE, "attachVat.update")}
 void vat_update(
-    Engine& engine,
+    Engine& /*engine*/,
     VatHandle handle,
     double delta_seconds) {
-    VatData& vat = vat_data(engine, handle);
+    VatData& vat = vat_data(handle);
 ${body}
 }
 `;
@@ -592,7 +473,7 @@ ${body}
                     {
                         cpp: "record.vat",
                         type: "opaque",
-                        absentCpp: "!record.has_vat",
+                        absentCpp: "!record.vat",
                     },
                 ],
             ]),
@@ -612,7 +493,7 @@ ${body}
                                         {
                                             cpp: "record.vat",
                                             type: "opaque",
-                                            absentCpp: "!record.has_vat",
+                                            absentCpp: "!record.vat",
                                         },
                                     ],
                                 ],
@@ -679,8 +560,8 @@ ${body}
                         }
                         return [
                             `${indent}const std::size_t lane = static_cast<std::size_t>(${offsetCpp}) / sizeof(float);`,
-                            `${indent}record.vat.settings.at(lane) = ${sourceCpp}[0];`,
-                            `${indent}record.vat.settings_version += 1;`,
+                            `${indent}record.vat->settings.at(lane) = ${sourceCpp}[0];`,
+                            `${indent}record.vat->settings_version += 1;`,
                         ];
                     }
                 }
@@ -730,7 +611,7 @@ ${body}
                     {
                         cpp: "record.vat",
                         type: "opaque",
-                        absentCpp: "!record.has_vat",
+                        absentCpp: "!record.vat",
                     },
                 ],
                 [
@@ -788,7 +669,7 @@ ${body}
                                     {
                                         cpp: "record.vat",
                                         type: "opaque",
-                                        absentCpp: "!record.has_vat",
+                                        absentCpp: "!record.vat",
                                     },
                                 ],
                             ],
@@ -814,7 +695,7 @@ ${body}
                         sameSource(expr.right, "buffer")
                     ) {
                         return [
-                            `${indent}record.vat.instance_storage = buffer;`,
+                            `${indent}record.vat->instance_storage = buffer;`,
                         ];
                     }
                 }
@@ -898,10 +779,10 @@ ${texelCount}
 
 // ${this.context.provenance(VAT_MODULE, "attachVat.setInstances")}
 void vat_set_instances(
-    Engine& engine,
+    Engine& /*engine*/,
     VatHandle handle,
     const std::vector<float>& params) {
-    VatData& vat = vat_data(engine, handle);
+    VatData& vat = vat_data(handle);
 ${expand}
 }
 `;

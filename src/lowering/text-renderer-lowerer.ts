@@ -18,21 +18,13 @@ export class TextRendererLowerer {
         );
         return `#pragma once
 #include <bblite/text_renderer.hpp>
+#include <bblite/units/text_renderer.hpp>
 #include <bblite/upstream_text_gpu.hpp>
 #include <stdexcept>
 ${includes}
 namespace bbl {
 ${declarations}
 ${definitions}
-/** A source write to one component of \`layer.positionPx\`. */
-inline void text_write_position_px(TextLayerState& layer, int axis, double value) {
-    if (axis == 0)
-        layer.position_px.x = value;
-    else if (axis == 1)
-        layer.position_px.y = value;
-    else
-        throw std::out_of_range("Text layer position component");
-}
 } // namespace bbl
 `;
     }

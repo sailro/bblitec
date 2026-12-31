@@ -354,13 +354,6 @@ ${nonNull("getLastNonNullVector", "tube_last_non_null")}
 
 ${normalVector}
 
-struct TubePath3D {
-    std::vector<Vec3d> tangents;
-    std::vector<Vec3d> normals;
-    std::vector<Vec3d> binormals;
-    std::vector<double> distances;
-};
-
 // ${this.context.provenance(PATH_MODULE, "computePath3D")}
 TubePath3D tube_compute_path(const std::vector<Vec3d>& curve) {
 ${body}
@@ -708,6 +701,7 @@ ${body}
             )}
 #include <bblite/js_data.hpp>
 #include <bblite/runtime.hpp>
+#include <bblite/units/mesh_tube.hpp>
 ${pinnedVec3Include}
 #include <cmath>
 #include <cstdint>

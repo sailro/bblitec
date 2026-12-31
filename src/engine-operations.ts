@@ -973,7 +973,7 @@ type PhysicsShapeQueryName = "shapeProximity" | "shapeCast";
 
 /**
  * `shapeProximity(world, query)` and `shapeCast(world, query)`: the generated
- * query (`lowerPhysicsQueries`) over the query record's fields, each spelled
+ * query (`assertPhysicsQueries`) over the query record's fields, each spelled
  * natively (the shape, a point a `bbl::Vec3d`, the rotation four lanes, a
  * scalar a double), triggers missed and no body excluded where the record
  * names neither. Its result's scalar is the proximity's `distance` or the
@@ -8521,7 +8521,7 @@ export const ENGINE_OPERATIONS = operations({
     },
     /**
      * Its handler takes each `PhysicsTriggerInfo` (`PHYSICS_EVENT_INFO`);
-     * the disposer the pin returns is not reached.
+     * its result is the pin's disposer.
      */
     onPhysicsTrigger: {
         features: ["physics:trigger"],
@@ -8539,7 +8539,11 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 2,
         spellNoEngine: ([world, callback]) =>
-            `bbl::upstream::on_physics_trigger(${world}, ${callback})`,
+            detachFunctionCpp(
+                `bbl::upstream::on_physics_trigger(${world}, ${callback})`,
+            ),
+        value: true,
+        detach: true,
         synchronous: true,
     },
     onPhysicsAfterStep: {

@@ -15,7 +15,6 @@ import { sameSource, soleBindingName } from "../compiler/syntax.js";
 const modulePath = "src/physics/havok.ts";
 
 export function lowerPhysicsContainer(context: LoweringContext): {
-    header: string;
     helpers: string;
     source: string;
 } {
@@ -238,13 +237,6 @@ export function lowerPhysicsContainer(context: LoweringContext): {
         },
     );
     return {
-        header: `
-PhysicsShape create_physics_container_shape(PhysicsWorldHandle world);
-void add_physics_shape_child(PhysicsWorldHandle world, PhysicsShape container, PhysicsShape child,
-    js::Nullable<Vec3d> translation = {}, js::Nullable<Vec4d> rotation = {}, js::Nullable<Vec3d> scale = {});
-void add_physics_shape_child_from_parent(PhysicsWorldHandle world, PhysicsShape container,
-    PhysicsNodeRef parent, PhysicsShape child, PhysicsNodeRef node);
-`,
         helpers: `
 ${lowerMat4DecomposeFull(context)}
 ${fromParent}
@@ -254,10 +246,6 @@ ${fromParent}
 void add_physics_shape_child([[maybe_unused]] PhysicsWorldHandle world, PhysicsShape container, PhysicsShape child,
     js::Nullable<Vec3d> translation, js::Nullable<Vec4d> rotation, js::Nullable<Vec3d> scale) {
 ${direct}
-}
-PhysicsShape create_physics_container_shape(PhysicsWorldHandle world) {
-    static_cast<void>(physics_world_record(world));
-    return PhysicsShape{pal::physics_shape_create_container()};
 }
 void add_physics_shape_child_from_parent(PhysicsWorldHandle world, PhysicsShape container,
     PhysicsNodeRef parent, PhysicsShape child, PhysicsNodeRef node) {

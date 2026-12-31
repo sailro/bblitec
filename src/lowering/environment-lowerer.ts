@@ -3,10 +3,7 @@ import { imageSkyboxLoader } from "../pinned-background-factories.js";
 import { LoweredSource, LoweringContext } from "./context.js";
 import { assertEnvironmentTextureIdentity } from "./scene-uniform-identity.js";
 import { assertAsyncSceneBuilder } from "./scene-deferred.js";
-import {
-    COLOR_CHANNEL_HELPERS_CPP,
-    lowerShPrescaleCpp,
-} from "./gltf-lowerer.js";
+import { lowerShPrescaleCpp } from "./gltf-lowerer.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import { pinnedHeader } from "./pinned-header.js";
 import {
@@ -203,21 +200,8 @@ inline constexpr EnvironmentDefaults environment_defaults{};
 
 namespace bbl {
 
-void load_image_skybox(
-    Scene& scene,
-    std::array<std::string, 6> face_paths,
-    double size) {
-    auto background = std::make_shared<SceneBackground>();
-    for (std::size_t face = 0; face < face_paths.size(); ++face) {
-        background->image_skybox_faces[face].bytes =
-            pal::read_binary_file(face_paths[face]);
-    }
-    background->image_skybox_size = size;
-    background->has_image_skybox = true;
-    push_image_skybox(scene, background);
-}
-
 } // namespace bbl
+#include <bblite/detail/image_skybox_impl.inl>
 `,
         };
     }
@@ -245,21 +229,8 @@ void load_image_skybox(
             modulePath,
             symbolName,
             header: pinnedHeader(
-                [
-                    "<bblite/runtime.hpp>",
-                    "",
-                    "<array>",
-                    "<cstdint>",
-                    "<vector>",
-                ],
+                ["<bblite/units/env_parse.hpp>", "", "<cstdint>", "<vector>"],
                 `
-struct ParsedEnvironment {
-    std::array<Color3, 9> spherical_harmonics{};
-    std::uint32_t width = 0;
-    std::uint32_t mip_count = 0;
-    std::vector<TextureData> faces;
-};
-
 ParsedEnvironment parse_env_file(const std::vector<std::uint8_t>& bytes);
 `,
             ),
@@ -269,6 +240,7 @@ ParsedEnvironment parse_env_file(const std::vector<std::uint8_t>& bytes);
                 "src/loader-env/load-env.ts#polynomialToPreScaledHarmonics",
             )}
 #include <bblite/upstream/env_parse.hpp>
+#include <bblite/units/env_parse.hpp>
 #include <bblite/js_data.hpp>
 #include <nlohmann/json.hpp>
 
@@ -278,20 +250,10 @@ ParsedEnvironment parse_env_file(const std::vector<std::uint8_t>& bytes);
 #include <string_view>
 
 namespace bbl::upstream {
+using namespace env_parse_detail;
 namespace {
 
-${COLOR_CHANNEL_HELPERS_CPP}
-
 ${prescale}
-
-std::uint32_t mip_level_count(std::uint32_t width) {
-    std::uint32_t count = 1;
-    while (width > 1) {
-        width >>= 1;
-        ++count;
-    }
-    return count;
-}
 
 } // namespace
 
@@ -459,7 +421,9 @@ ParsedEnvironment parse_env_file(const std::vector<std::uint8_t>& bytes) {
 #include <bblite/little_endian.hpp>
 #include <bblite/pal.hpp>
 #include <bblite/runtime.hpp>
+#include <bblite/units/world_bounds.hpp>
 ${options.loadEnvironment ? "#include <bblite/upstream/env_parse.hpp>\n" : ""}#include <bblite/upstream/environment_defaults.hpp>
+#include <bblite/units/environment.hpp>
 #include <bblite/upstream/renderer_plan.hpp>
 
 #include <algorithm>
@@ -474,6 +438,8 @@ ${options.loadEnvironment ? "#include <bblite/upstream/env_parse.hpp>\n" : ""}#i
 namespace bbl {
 
 namespace {
+
+using namespace world_bounds_detail;
 
 ${lowerWorldAabbHelpers(this.context, { emptyAccumulator: true })}
 
@@ -1093,12 +1059,7 @@ ${spec.background}}
                 },
             },
         );
-        return `struct SceneSize {
-    double ground_size;
-    double skybox_size;
-    std::array<double, 3> root_position;
-};
-${body}`;
+        return `${body}`;
     }
 
     private extractConstants(): EnvironmentConstants {

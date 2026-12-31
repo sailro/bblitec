@@ -4,7 +4,6 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { LoweringContext } from "../src/lowering/context.js";
-import { GltfLowerer } from "../src/lowering/gltf/loader.js";
 import { lowerGltfAnimationNodeRest } from "../src/lowering/gltf/animation-node-rest.js";
 import { lowerGltfParserJson } from "../src/lowering/gltf/parser-json.js";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
@@ -14,7 +13,6 @@ import {
 } from "../src/typescript-transpile.js";
 import { doctoredContext } from "./doctored-store.js";
 import {
-    cppFunction,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
@@ -154,17 +152,16 @@ test("native animation rest nodes follow the complete pinned parser and changed 
         join(output, "cases.json"),
         JSON.stringify({ input: { nodes: inputNodes }, parents, expected }),
     );
-    const loader = new GltfLowerer(contexts[0]!).lowerLoaderAdapter().source;
     const file = join(output, "check.cpp"),
         executable = join(output, "check.exe");
     writeFileSync(
         file,
         `#include <bblite/ts_runtime.hpp>
+        #include <bblite/units/gltf_animation.hpp>
         #include <cassert>
         #include <fstream>
         namespace bbl {
-            using JsonArray = ts::JsonValue::Array;
-            ${["ts::JsonValue required(", "std::optional<ts::JsonValue> optional(", "std::vector<double> double_array("].map((signature) => cppFunction(loader, signature)).join("\n")}
+            using namespace gltf_detail;
             ${lowerGltfParserJson(contexts[0]!)}
             ${contexts.map((context, index) => `namespace variant${index} { ${lowerGltfAnimationNodeRest(context)} }`).join("\n")}
         }

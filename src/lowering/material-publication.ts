@@ -522,10 +522,6 @@ SourceMaterialOutputs capture_material_outputs(Scene& scene, const std::vector<M
     for (const auto mesh : meshes) outputs.push_back(capture_material_output(scene, mesh));
     return outputs;
 }
-void append_material_outputs(Scene& scene, const SourceMaterialOutputs& outputs) {
-    scene.state->material_outputs.insert(scene.state->material_outputs.end(), outputs.begin(), outputs.end());
-    for (const auto& output : outputs) scene.material_family_mask |= bbl::material_family_bit(${recordAt("scene.engine->materials", "output->material")});
-}
 // ${context.provenance(source, "processMaterialSwaps")}
 void publish_single_material_output(Scene& scene, MeshHandle mesh, const std::shared_ptr<SourceMaterialGroupState>& group) {
 ${single}
@@ -656,17 +652,4 @@ function shaderMaterialGuard(context: LoweringContext): string {
         bindings,
     )(check.expression.left)!;
     return `    if (${inactive}) {\n        return false;\n    }`;
-}
-
-/** Native module/GPU construction resolves synchronously; its continuation runs after submission. */
-export function materialPublicationTransport(): string {
-    return `// Host continuation queue: unlike setTimeout, jobs added by jobs drain at this checkpoint.
-void drain_material_continuations(Engine& engine) {
-    while (!engine.material_continuations.empty()) {
-        auto jobs = std::move(engine.material_continuations);
-        engine.material_continuations.clear();
-        for (auto& job : jobs) job();
-    }
-}
-`;
 }

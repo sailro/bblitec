@@ -298,7 +298,6 @@ ${normal.declaration
     .flatMap((statement) => normalLowerer.statement(statement, "    "))
     .join("\n")}
 }
-struct DragStep { Vec3d delta; double distance = 0.0; };
 // ${context.provenance(POINTER, "handlePointerMove")}
 DragStep drag_step(const Vec3d& hit, const Vec3d& last, const Vec3d& start,
     const Vec3d& axis, bool axis_mode) {
@@ -327,9 +326,6 @@ Vec3d drag_axis(Engine& engine, const EditGizmoRecord& drag) {
     return drag.use_local_coordinates && drag.attached_node.value < engine.meshes.size()
         ? transform_direction_by_world(upstream::mesh_world_matrix(engine, ${recordAt("engine.meshes", "drag.attached_node")}), drag.local_axis)
         : drag.local_axis;
-}
-Vec3d drag_anchor(const Engine& engine, const EditGizmoRecord& drag) {
-    return ${recordAt("engine.transform_nodes", "drag.root")}.position;
 }
 Vec3d drag_plane(PointerDragDispatcher& state, const EditGizmoRecord& drag, const Vec3d& hit) {
     Engine& engine = *state.engine;
@@ -362,28 +358,6 @@ std::optional<Vec3d> drag_pointer_hit(PointerDragDispatcher& state, const Platfo
     const auto& origin = info.ray->origin;
     const auto& direction = info.ray->direction;
     return drag_ray_plane({origin[0], origin[1], origin[2]}, {direction[0], direction[1], direction[2]}, state.plane_point, state.plane_normal);
-}
-PointerDragHandle drag_pick(PointerDragDispatcher& state, const PickingInfo& info) {
-    if (!info.hit || info.picked_kind != PickedNodeKind::mesh) return {};
-    for (const auto drag : state.drags) {
-        if (pointer_drag_has_collider(*state.engine, drag, picked_mesh(info))) return drag;
-    }
-    return {};
-}
-void drag_clear_hover(PointerDragDispatcher& state) {
-    if (state.hovered.value < state.engine->edit_gizmos.size()) {
-        ${recordAt("state.engine->edit_gizmos", "state.hovered")}.hovering = false;
-        pointer_drag_hover(*state.engine, state.hovered, false);
-    }
-    state.hovered = {};
-}
-void drag_end(PointerDragDispatcher& state) {
-    if (state.active.value < state.engine->edit_gizmos.size()) {
-        ${recordAt("state.engine->edit_gizmos", "state.active")}.dragging = false;
-        pointer_drag_hover(*state.engine, state.active, false);
-    }
-    state.active = {};
-    state.pick_pending = false;
 }
 // ${context.provenance(POINTER, "installDispatcher", "handlePointerDown/Move/Up and handleHoverMove")}
 void drag_event(PointerDragDispatcher& state, unsigned event_kind, const PlatformMouseEvent& event) {
@@ -456,13 +430,6 @@ ${
 }
 } // namespace
 
-void pointer_drag_hover(Engine& engine, PointerDragHandle handle, bool hovered) {
-    if (handle.value >= engine.edit_gizmos.size()) return;
-    const auto& drag = ${recordAt("engine.edit_gizmos", "handle")};
-    for (const auto mesh : drag.visible_meshes) {
-        ${recordAt("engine.meshes", "mesh")}.material = hovered ? drag.hover_material : drag.colored_material;
-    }
-}
 void initialize_pointer_gizmo(Engine& engine, UtilityLayerHandle layer, EditGizmoHandle handle, MaterialHandle material, bool plane) {
     auto& drag = ${recordAt("engine.edit_gizmos", "handle")};
     drag.plane_drag = plane;
@@ -509,27 +476,6 @@ js::Callback<void(js::BaseEventRef)> pointer_drag_listener(const std::shared_ptr
     return [weak = std::weak_ptr<PointerDragDispatcher>(state), kind](js::BaseEventRef event) {
         if (auto live = weak.lock()) drag_event(*live, kind, event.as<PlatformMouseEvent>());
     };
-}
-void set_pointer_drag_cleanup(const std::shared_ptr<PointerDragDispatcher>& state, js::Callback<void()> cleanup) {
-    state->cleanup = std::move(cleanup);
-}
-js::Callback<void()> register_pointer_drag(const std::shared_ptr<PointerDragDispatcher>& state, PointerDragHandle drag) {
-    state->drags.push_back(drag);
-    return js::make_closure(std::tuple{state, drag}, [](auto& captures) {
-        const auto& state = std::get<0>(captures);
-        const auto drag = std::get<1>(captures);
-        auto& drags = state->drags;
-        const auto found = std::find_if(drags.begin(), drags.end(), [drag](auto item) { return item.value == drag.value; });
-        if (found == drags.end()) return;
-        drags.erase(found);
-        if (state->active.value == drag.value) drag_end(*state);
-        if (state->hovered.value == drag.value) drag_clear_hover(*state);
-        if (drags.empty()) {
-            auto cleanup = std::move(state->cleanup);
-            if (cleanup) cleanup();
-            dispose_picker(*state->engine, state->picker);
-        }
-    });
 }
 `;
 }

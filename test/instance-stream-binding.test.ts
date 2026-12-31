@@ -20,6 +20,7 @@ import {
     sceneBackendSource,
     sharedGpuSource,
 } from "./native-fixture.js";
+import { nativeUnitSource } from "./unit-native-sources.js";
 
 test("PBR feature keys and both backend stream bindings agree with pinned instance colors", async (t) => {
     const tools = optionalNativeFixtureTools(),
@@ -89,7 +90,7 @@ test("PBR feature keys and both backend stream bindings agree with pinned instan
             new LoweringContext(),
             "Pinned instance feature constants",
         ) +
-            `\nnamespace bbl::upstream {\n${pinnedInstanceAttributesCpp(new LoweringContext())}${materialShadowReceiverCpp(new LoweringContext())}\nstruct NodeVariantAttribute {std::string_view name; unsigned location;};\nstruct NodeVariantEntry {std::size_t first_attribute; std::size_t attribute_count; bool uses_instance_index;};\nconstexpr std::array<NodeVariantAttribute, ${nodeGraph.attributes.length + 1}> node_variant_attributes{{{"position",0},${nodeGraph.attributes.map(({ name, location }) => `{"${name}",${location}}`).join(",")}}};\nconstexpr NodeVariantEntry node_plain{0,1,false};\nconstexpr NodeVariantEntry node_instanced{1,${nodeGraph.attributes.length},${nodeGraph.usesInstanceIndex}};\n}\n`,
+            `\nnamespace bbl::upstream {\n${cppRecord(nativeUnitSource("units/renderer_plan_types.hpp"), "struct PinnedInstanceAttribute {")}\n${pinnedInstanceAttributesCpp(new LoweringContext())}${materialShadowReceiverCpp(new LoweringContext())}\nstruct NodeVariantAttribute {std::string_view name; unsigned location;};\nstruct NodeVariantEntry {std::size_t first_attribute; std::size_t attribute_count; bool uses_instance_index;};\nconstexpr std::array<NodeVariantAttribute, ${nodeGraph.attributes.length + 1}> node_variant_attributes{{{"position",0},${nodeGraph.attributes.map(({ name, location }) => `{"${name}",${location}}`).join(",")}}};\nconstexpr NodeVariantEntry node_plain{0,1,false};\nconstexpr NodeVariantEntry node_instanced{1,${nodeGraph.attributes.length},${nodeGraph.usesInstanceIndex}};\n}\n`,
     );
     writeFileSync(
         join(output, "bindings.hpp"),

@@ -58,12 +58,10 @@ import {
 } from "./navigation-build-plan.js";
 import { navigationDebugGeometryDefinition } from "./navigation-library.js";
 import {
-    navigationSourceQueryDeclarations,
     navigationMeshMergeDefinition,
     navigationSourceQueryDefinitions,
 } from "./navigation-source-queries.js";
 import {
-    navigationMeshQueryDeclarations,
     navigationMeshQueryDefinitions,
     navigationSearchBoxes,
 } from "./navigation-mesh-queries.js";
@@ -395,74 +393,8 @@ export class NavigationLowerer {
         // build has no cache for it to act on, so a scene that did
         // not ask for one carries neither the entry points nor the
         // PAL half behind them.
-        const obstacleDeclarations = tileCache
-            ? `bbl::pal::NavObstacleHandle add_box_obstacle(
-    bbl::pal::NavigationHandle plugin,
-    Vec3d position,
-    Vec3d half_extents,
-    double angle);
-bbl::pal::NavObstacleHandle add_cylinder_obstacle(
-    bbl::pal::NavigationHandle plugin,
-    Vec3d position,
-    double radius,
-    double height);
-void remove_obstacle(
-    bbl::pal::NavigationHandle plugin,
-    bbl::pal::NavObstacleHandle obstacle);
-void update_nav_mesh_obstacles(bbl::pal::NavigationHandle plugin);`
-            : "";
         const obstacleDefinitions = tileCache
-            ? `bbl::pal::NavObstacleHandle add_box_obstacle(
-    bbl::pal::NavigationHandle plugin,
-    Vec3d position,
-    Vec3d half_extents,
-    double angle) {
-    // A refused add is null upstream, and every reached use of the handle
-    // is a later removeObstacle, so the refusal surfaces here rather than
-    // as a remove that silently names nothing.
-    const std::optional<bbl::pal::NavObstacleHandle> added =
-        bbl::pal::navigation_add_box_obstacle(
-            plugin,
-            nav_vec3(position),
-            nav_vec3(half_extents),
-            static_cast<float>(angle));
-    if (!added) {
-        throw std::runtime_error(
-            "addBoxObstacle failed: the tile cache holds no room for "
-            "another obstacle.");
-    }
-    return *added;
-}
-
-bbl::pal::NavObstacleHandle add_cylinder_obstacle(
-    bbl::pal::NavigationHandle plugin,
-    Vec3d position,
-    double radius,
-    double height) {
-    const std::optional<bbl::pal::NavObstacleHandle> added =
-        bbl::pal::navigation_add_cylinder_obstacle(
-            plugin,
-            nav_vec3(position),
-            static_cast<float>(radius),
-            static_cast<float>(height));
-    if (!added) {
-        throw std::runtime_error(
-            "addCylinderObstacle failed: the tile cache holds no room for "
-            "another obstacle.");
-    }
-    return *added;
-}
-
-void remove_obstacle(
-    bbl::pal::NavigationHandle plugin,
-    bbl::pal::NavObstacleHandle obstacle) {
-    bbl::pal::navigation_remove_obstacle(plugin, obstacle);
-}
-
-void update_nav_mesh_obstacles(bbl::pal::NavigationHandle plugin) {
-    bbl::pal::navigation_update_obstacles(plugin);
-}
-`
+            ? "#include <bblite/detail/navigation_obstacles_impl.inl>\n"
             : "";
 
         return {
@@ -474,6 +406,7 @@ void update_nav_mesh_obstacles(bbl::pal::NavigationHandle plugin) {
                     "<bblite/pal_navigation.hpp>",
                     "<bblite/pinned_records.hpp>",
                     "<bblite/runtime.hpp>",
+                    "<bblite/units/navigation_api.hpp>",
                     "",
                     "<cmath>",
                     "<cstdint>",
@@ -481,44 +414,16 @@ void update_nav_mesh_obstacles(bbl::pal::NavigationHandle plugin) {
                     "<vector>",
                 ],
                 `
-bbl::pal::NavigationHandle create_navigation_plugin();
-${
-    sceneMeshes
-        ? `void create_nav_mesh(
-    Engine& engine,
-    bbl::pal::NavigationHandle plugin,
-    const std::vector<MeshHandle>& meshes,
-    const bbl::pal::NavMeshBuildParams& params);
-`
-        : ""
-}${obstacleDeclarations}
-${navigationSourceQueryDeclarations}
 ${navigationQueryNodesDeclaration()}
 ${navigationSearchBoxes(this.context)}
 ${navigationBuildPlanDeclarations(arms)}
-bbl::pal::NavDebugGeometry create_debug_nav_mesh_geometry(
-    bbl::pal::NavigationHandle plugin);
-${navigationMeshQueryDeclarations}
-void update_nav_crowd(
-    bbl::pal::NavCrowdHandle crowd,
-    double delta_seconds);
-bbl::pal::NavCrowdHandle create_nav_crowd(
-    bbl::pal::NavigationHandle plugin,
-    double max_agents,
-    double max_agent_radius);
-double add_agent(
-    bbl::pal::NavCrowdHandle crowd,
-    Vec3d position,
-    const bbl::pal::NavAgentParams& params);
-Vec3d get_agent_position(
-    bbl::pal::NavCrowdHandle crowd,
-    double index);
 `,
             ),
             source: `// ${this.context.provenance(modulePath, symbolName, "createNavigationPluginAsync, createDebugNavMeshGeometry, raycast")}
 #include <${featureMacroInclude("BBLITE_HAS_NAV_CROWD")}>
 #include <bblite/upstream/navigation.hpp>
 #include <bblite/mesh_cpu_streams.hpp>
+#include <bblite/units/navigation.hpp>
 ${
     sceneMeshes
         ? `// The merge composes each caster's own world through the one emitted
@@ -536,10 +441,6 @@ ${
 #include <utility>
 
 namespace bbl::upstream {
-
-bbl::pal::NavigationHandle create_navigation_plugin() {
-    return bbl::pal::navigation_create_plugin();
-}
 
 static void create_nav_mesh_from_merged(bbl::pal::NavigationHandle plugin,
     const bbl::pal::NavMeshGeometry& merged, const bbl::pal::NavMeshBuildParams& params) {
@@ -569,69 +470,14 @@ void create_nav_mesh(
 `
         : ""
 }
-/** A double the port carries, at the float width the seam takes. */
-bbl::pal::NavVec3 nav_vec3(Vec3d value) {
-    return bbl::pal::NavVec3{
-        static_cast<float>(value.x),
-        static_cast<float>(value.y),
-        static_cast<float>(value.z)};
-}
-
-${obstacleDefinitions}
 
 ${navigationDebugGeometryDefinition(this.context)}
 
 ${navigationMeshQueryDefinitions(this.context)}
 
-#if BBLITE_HAS_NAV_CROWD
-bbl::pal::NavCrowdHandle create_nav_crowd(
-    bbl::pal::NavigationHandle plugin,
-    double max_agents,
-    double max_agent_radius) {
-    return bbl::pal::navigation_create_crowd(
-        plugin,
-        static_cast<int>(max_agents),
-        static_cast<float>(max_agent_radius));
-}
-
-double add_agent(
-    bbl::pal::NavCrowdHandle crowd,
-    Vec3d position,
-    const bbl::pal::NavAgentParams& params) {
-    return static_cast<double>(bbl::pal::navigation_add_agent(
-        crowd,
-        static_cast<float>(position.x),
-        static_cast<float>(position.y),
-        static_cast<float>(position.z),
-        params));
-}
-
-// updateNavCrowd: one dtCrowd step at the delta the scene passes.
-void update_nav_crowd(
-    bbl::pal::NavCrowdHandle crowd,
-    double delta_seconds) {
-    bbl::pal::navigation_update_crowd(
-        crowd,
-        static_cast<float>(delta_seconds));
-}
-
-// getAgentPosition: the pin reads through an optional chain and answers
-// {0, 0, 0} when the crowd holds no agent at that index.
-Vec3d get_agent_position(
-    bbl::pal::NavCrowdHandle crowd,
-    double index) {
-    const std::optional<bbl::pal::NavVec3> position =
-        bbl::pal::navigation_agent_position(
-            crowd, static_cast<int>(index));
-    if (!position) {
-        return Vec3d{0.0, 0.0, 0.0};
-    }
-    return Vec3d{position->x, position->y, position->z};
-}
-#endif
-
 } // namespace bbl::upstream
-`,
+#include <bblite/detail/navigation_impl.inl>
+${obstacleDefinitions}`,
         };
     }
 }

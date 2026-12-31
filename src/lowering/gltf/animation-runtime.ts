@@ -109,11 +109,7 @@ export function gltfAnimationRuntimeTypesCpp(
     options: GltfLoaderOptions,
 ): string {
     return `
-struct GltfAnimationMask {
-    std::vector<std::string> names;
-    double mode=0;
-    bool disabled=false;
-};
+struct GltfAnimationPointerRuntime;
 struct AnimationClip {
     std::string name;
     double time=0,duration=0,frame_rate=0,speed_ratio=0,weight=0;
@@ -127,7 +123,6 @@ struct AnimationClip {
 ${options.animationMask ? "    GltfAnimationControllerMaskCache<GltfAnimationMask> mask_cache;" : ""}
     std::vector<std::optional<std::string>> target_names;
 };
-struct GltfAnimationPointerRuntime;
 struct AnimationRuntime {
     GltfAnimationObjectRows<GltfAnimationPoseSkeleton> source_skeletons;
     GltfAnimationObjectRows<GltfAnimationPoseMorph> source_morphs;
@@ -147,43 +142,6 @@ ${options.gltfCameras ? "    std::vector<AnimatedCameraBinding> camera_nodes;" :
     std::function<void(GltfAnimationPoseSkeleton&,const GltfAnimationFloats&,double)> upload_bones;
     std::function<void()> publish_pose;
 };
-struct GltfAnimationOverrideRows {
-    const std::vector<BoneOverride>* values=nullptr;
-    struct Iterator {
-        const std::vector<BoneOverride>* values;std::size_t index;
-        void advance(){while(values&&index<values->size()&&values->at(index).mask==0)++index;}
-        auto operator*()const{return std::pair<std::size_t,const BoneOverride&>{index,values->at(index)};}
-        Iterator& operator++(){++index;advance();return *this;}
-        bool operator!=(const Iterator& other)const{return index!=other.index;}
-    };
-    auto begin()const{Iterator it{values,0};it.advance();return it;}
-    auto end()const{return Iterator{values,values?values->size():0};}
-    std::size_t size()const{return values?static_cast<std::size_t>(std::count_if(values->begin(),values->end(),[](const auto& value){return value.mask!=0;})):0;}
-};
-GltfAnimationOverrideRows gltf_animation_override_rows(const Engine& engine,std::size_t asset_index){
-    return {asset_index<engine.assets.size()?&engine.assets[asset_index].bone_overrides:nullptr};
-}
-`;
-}
-
-export function gltfAnimationMatrixTransportCpp(): string {
-    return `
-void gltf_animation_compose(GltfAnimationFloats& out,double offset,
-    double tx,double ty,double tz,double rx,double ry,double rz,double rw,double sx,double sy,double sz) {
-    const auto matrix=upstream::compose_trs({tx,ty,tz},{rx,ry,rz,rw},{sx,sy,sz});
-    std::copy(matrix.begin(),matrix.end(),out.begin()+static_cast<std::size_t>(offset));
-}
-void gltf_animation_multiply(GltfAnimationFloats& out,double offset,
-    const GltfAnimationFloats& left,double left_offset,const GltfAnimationFloats& right,double right_offset) {
-    Matrix matrix{};
-    upstream::mat4_multiply_into(matrix,0,left,static_cast<std::int64_t>(left_offset),right,static_cast<std::int64_t>(right_offset));
-    std::copy(matrix.begin(),matrix.end(),out.begin()+static_cast<std::size_t>(offset));
-}
-Matrix gltf_animation_matrix(const GltfAnimationFloats& values,std::size_t index) {
-    Matrix result{};
-    for(std::size_t lane=0;lane<result.size();++lane)result[lane]=values.at(index*16+lane);
-    return result;
-}
 `;
 }
 
@@ -260,7 +218,7 @@ ${cameraRefresh}
             MeshRecord* found=current_mesh_record(engine,binding.mesh);
             if(!found||found->retired)return;
             auto& mesh=*found;
-${options.vat ? `            if(mesh.has_vat)return;` : ""}
+${options.vat ? `            if(mesh.vat)return;` : ""}
             publish_gltf_deformation(mesh,${nodeTransforms ? "" : "gltf_rooted_world(animation_runtime->nodes.at(binding.node).world),\n                "}binding.initial_joint_matrices,binding.skin<animation_runtime->skins.size(),binding.morph_default_weights);
         };
         animation_runtime->publish_pose=[animation_runtime=animation_runtime.get(),${nodeTransforms ? "" : "refresh_live_worlds,"}publish_mesh]() {
@@ -441,7 +399,7 @@ ${options.boneControl ? "            skeleton->override_asset=animation_runtime-
 ${
     options.vat
         ? `        const auto skeleton_binding=[animation_runtime,&engine](MeshHandle mesh)->std::pair<GltfAnimationPoseSkeleton*,AnimatedMeshBinding*> {
-            if(${recordAt("engine.meshes", "mesh")}.has_vat)return {};
+            if(${recordAt("engine.meshes", "mesh")}.vat)return {};
             for(const auto& skeleton:animation_runtime->source_skeletons.entries)
                 for(const auto index:skeleton->meshes) {
                     auto& binding=animation_runtime->meshes.at(index);
@@ -483,15 +441,13 @@ ${
         : ""
 }
         }
-        asset.clone_mesh_animation=[animation_runtime,&engine](MeshHandle source,MeshHandle clone) {
+${
+    options.nodeTransforms
+        ? `        // A clone of a posed mesh names its skeleton and morph targets.
+        asset.clone_mesh_animation=[animation_runtime](MeshHandle source,MeshHandle clone) {
             const auto found=std::find_if(animation_runtime->meshes.begin(),animation_runtime->meshes.end(),
                 [&](const auto& binding){return binding.mesh==source;});
             if(found==animation_runtime->meshes.end())return;
-            if(found->skin==std::numeric_limits<std::size_t>::max()) {
-                if(!engine.geometries.at(${recordAt("engine.meshes", "source")}.geometry).morph_positions.empty())
-                    throw std::runtime_error("Cloning an animated morph hierarchy requires shared morph weights with an independent node world.");
-                return;
-            }
             const auto source_index=static_cast<std::size_t>(found-animation_runtime->meshes.begin());
             auto binding=*found;binding.mesh=clone;
             const auto index=animation_runtime->meshes.size();
@@ -501,6 +457,8 @@ ${
             for(const auto& morph:animation_runtime->source_morphs.entries)
                 if(std::find(morph->meshes.begin(),morph->meshes.end(),source_index)!=morph->meshes.end())
                     morph->meshes.push_back(index);
-        };
+        };`
+        : ""
+}
 `;
 }

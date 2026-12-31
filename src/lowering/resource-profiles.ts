@@ -27,13 +27,7 @@ export function gltfContainerProfilesCpp(
                 `        {asset_path(${JSON.stringify(profile.output)}), ${profile.materials}u, ${profile.meshes}u},`,
         )
         .join("\n");
-    return `struct GltfContainerProfile {
-    std::string path;
-    std::uint32_t materials;
-    std::uint32_t meshes;
-};
-
-const GltfContainerProfile& gltf_container_profile(const std::string& path) {
+    return `const GltfContainerProfile& gltf_container_profile(const std::string& path) {
     static const std::vector<GltfContainerProfile> profiles{
 ${rows}
     };
@@ -63,9 +57,3 @@ export function meshCompositionRowsCpp(table: MeshProfileTable): string {
     engine.mesh_composition_rows.row_count = ${table.rowCount}u;
 `;
 }
-
-/** The profile announcement a runtime creation site makes before its factory stores the mesh. */
-export const meshProfileBeginCpp = `void begin_scene_mesh_profile(Engine& engine, std::uint32_t profile) {
-    store_next_mesh_with_profile(engine, profile);
-}
-`;

@@ -19,7 +19,13 @@ int main() {
                                                u::PhysicsMotionType::STATIC, false);
     int collisions = 0, triggers = 0;
     u::on_physics_collision(handle, [&](const u::PhysicsCollisionInfo&) { ++collisions; });
-    u::on_physics_trigger(handle, [&](const u::PhysicsTriggerInfo&) { ++triggers; });
+    const auto detach =
+        u::on_physics_trigger(handle, [&](const u::PhysicsTriggerInfo&) { ++triggers; });
+    int detached = 0;
+    const auto other =
+        u::on_physics_trigger(handle, [&](const u::PhysicsTriggerInfo&) { ++detached; });
+    other();
+    other(); // The pin's disposer looks its drain up, so a second call removes nothing.
     p::PhysicsCollisionEvent contact{};
     contact.collider_identity = first.handle.value;
     contact.collided_against_identity = second.handle.value;
@@ -31,5 +37,8 @@ int main() {
     // world gets its regions reads neither.
     u::enable_havok_floating_origin(handle, 100);
     u::physics_dispatch_after_step(world, 1.0 / 60);
-    assert(collisions == 1 && triggers == 1);
+    assert(collisions == 1 && triggers == 1 && detached == 0);
+    assert(world.after_step.size() == 2);
+    detach();
+    assert(world.after_step.size() == 1);
 }

@@ -13,6 +13,7 @@ import {
     cppFunction,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
+    pinnedTransformHeadersFlag,
 } from "./native-fixture.js";
 import { doctoredContext } from "./doctored-store.js";
 
@@ -156,7 +157,6 @@ test("Babylon material hydration copies pinned RGB, defaults and retained aliase
         ),
     ).replace("apply_babylon_material_properties(", "apply_changed_guard(");
     const helpers = [
-        "bool babylon_json_truthy(",
         "std::array<double, 3> babylon_scene_ambient(",
         "void apply_babylon_material_properties(",
         "template <typename LoadTexture>",
@@ -193,6 +193,7 @@ test("Babylon material hydration copies pinned RGB, defaults and retained aliase
     writeFileSync(
         source,
         `#include <bblite/runtime.hpp>
+#include <bblite/units/babylon_loader.hpp>
 #include <bblite/js_data.hpp>
 #include <bblite/pal_texture_texels.hpp>
 #include <nlohmann/json.hpp>
@@ -200,7 +201,7 @@ test("Babylon material hydration copies pinned RGB, defaults and retained aliase
 #include <fstream>
 #include <cstdio>
 namespace bbl {
-using Json = nlohmann::json;
+using namespace babylon_detail;
 namespace pal {
 std::vector<std::uint8_t> read_binary_file(const std::string&) { throw std::runtime_error("unexpected texture read"); }
 DecodedImage decode_image(std::span<const std::uint8_t>) { throw std::runtime_error("unexpected texture decode"); }
@@ -277,6 +278,7 @@ int main() {
 `,
     );
     runNativeFixtureCompiler(native, [
+        pinnedTransformHeadersFlag(),
         "/O2",
         `/Fo:${directory}/`,
         `/Fe:${executable}`,

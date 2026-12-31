@@ -1,0 +1,590 @@
+A sampled source plays the frames a browser plays, at any rate.
+
+Its start, offset and duration keep their fraction of a frame, at any context
+time. A source at its own pitch copies whole frames; at another, or started
+between two output frames, each output frame is read on the line between the two
+source frames it falls between, a loop's last frame joining its first. The rate
+is the parameter's own: zero holds a frame, below zero plays backwards, and a
+hundredth or less is no longer played at one. A duration counts the frames
+played and stops within the bus, a start with nothing to play ends at once
+instead of never, and a loop from an offset repeats the whole bus.
+
+diff --git a/include/LabSound/core/SampledAudioNode.h b/include/LabSound/core/SampledAudioNode.h
+index 9b1bcd7..2ffae9d 100644
+--- a/include/LabSound/core/SampledAudioNode.h
++++ b/include/LabSound/core/SampledAudioNode.h
+@@ -18,7 +18,6 @@ class AudioBus;
+ class AudioParam;
+ class ContextRenderLock;
+ class SampledAudioNode;
+-struct SRC_Resampler;
+ 
+ // SampledAudioNode is intended for in-memory sounds. It provides a high degree of scheduling 
+ // flexibility (can playback in rhythmically exact ways).
+@@ -42,13 +41,12 @@ class SampledAudioNode final : public AudioScheduledSourceNode
+     std::shared_ptr<AudioParam> m_dopplerRate;
+     std::shared_ptr<AudioSetting> m_sourceBus;
+ 
+-    std::vector<std::shared_ptr<SRC_Resampler>> _resamplers;
+-
+-    // totalPitchRate() returns the instantaneous pitch rate (non-time preserving).
+-    // It incorporates the base pitch rate, any sample-rate conversion factor from the buffer, 
++    // pitchRate() returns the instantaneous pitch rate (non-time preserving), negative
++    // where it plays backwards. It incorporates the base pitch rate, its detune
+     // and any doppler shift from an associated panner node.
+-    float totalPitchRate(ContextRenderLock&);
+-    bool renderSample(ContextRenderLock& r, Scheduled&, size_t destinationSampleOffset, size_t frameSize);
++    double pitchRate();
++    bool renderSample(ContextRenderLock& r, Scheduled&, double rate, size_t destinationSampleOffset);
++    static Scheduled durationGrain(const AudioBus&, double when, double start, double duration, int loopCount);
+ 
+     virtual void process(ContextRenderLock&, int framesToProcess) override;
+ 
+@@ -81,10 +79,10 @@ public:
+ 
+     // note: start is not virtual. start on the ScheduledAudioNode is relative,
+     // but start here is in absolute time.
+-    void start(float abs_when);
+-    void start(float abs_when, int loopCount);
+-    void start(float abs_when, float grainOffset, int loopCount);
+-    void start(float abs_when, float grainOffset, float grainDuration, int loopCount);
++    void start(double abs_when);
++    void start(double abs_when, int loopCount);
++    void start(double abs_when, double grainOffset, int loopCount);
++    void start(double abs_when, double grainOffset, double grainDuration, int loopCount);
+ 
+     // this will clear anything playing or pending, without stopping the node itself.
+     void clearSchedules();
+diff --git a/src/core/SampledAudioNode.cpp b/src/core/SampledAudioNode.cpp
+index 2688704..2b30953 100644
+--- a/src/core/SampledAudioNode.cpp
++++ b/src/core/SampledAudioNode.cpp
+@@ -16,7 +16,10 @@
+ #include "internal/Assertions.h"
+ 
+ #include "concurrentqueue/concurrentqueue.h"
+-#include "libsamplerate/include/samplerate.h"
++
++#include <algorithm>
++#include <cmath>
++#include <limits>
+ 
+ using namespace lab;
+ 
+@@ -29,34 +32,16 @@ namespace lab {
+     * start/stop(when)
+      */
+ 
+-    struct SRC_Resampler
+-    {
+-        SRC_STATE* sampler = nullptr;
+-        SRC_DATA data;
+-
+-        SRC_Resampler() = delete;
+-        SRC_Resampler(SRC_STATE* s) : sampler(s) 
+-        {
+-            memset(&data, 0, sizeof(data));
+-        }
+-
+-        ~SRC_Resampler()
+-        {
+-            if (sampler)
+-                src_delete(sampler);
+-        }
+-    };
+-
+-
+     struct SampledAudioNode::Scheduled
+     {
+         double when;          // in context temporal frame
+         int32_t grain_start;  // in source bus temporal frame
+         int32_t grain_end;
+-        int32_t cursor;
++        double cursor;        // between two source frames where it plays at another rate
+         int loopCount;        // -1 means forever, 0 means play once, 1 means repeat once -2 is a sentinel value meaning clear the schedule
+         std::shared_ptr<AudioBus> sourceBus;
+-        std::vector<std::shared_ptr<SRC_Resampler>> resampler; // there is one resampler per source channel
++        double remaining = std::numeric_limits<double>::infinity(); // the source frames it still plays
++        bool started = false;
+     };
+ 
+     struct SampledAudioNode::Internals
+@@ -81,6 +66,27 @@ namespace lab {
+     static AudioSettingDescriptor s_saSettings[] = {
+         {"sourceBus", "SBUS", SettingType::Bus}, nullptr};
+     
++    // The frame `seconds` into the bus, within it.
++    static double busFrame(const AudioBus& bus, double seconds)
++    {
++        return std::min(std::max(seconds * bus.sampleRate(), 0.), static_cast<double>(bus.length()));
++    }
++
++    // A grain plays its duration of the source, whichever way; a loop repeats
++    // the frames it holds.
++    SampledAudioNode::Scheduled SampledAudioNode::durationGrain(const AudioBus& bus, double when, double start, double duration, int loopCount)
++    {
++        if (loopCount)
++        {
++            const int32_t first = static_cast<int32_t>(std::lround(start));
++            const int32_t count = static_cast<int32_t>(std::lround(busFrame(bus, duration)));
++            return {when, first, first + std::min(count, bus.length() - first), start, loopCount};
++        }
++        Scheduled grain{when, 0, bus.length(), start, 0};
++        grain.remaining = std::max(duration, 0.) * bus.sampleRate();
++        return grain;
++    }
++
+     AudioNodeDescriptor * SampledAudioNode::desc()
+     {
+         static AudioNodeDescriptor d = {s_saParams, s_saSettings, 2};
+@@ -135,7 +141,7 @@ namespace lab {
+         setBus(sourceBus);
+     }
+ 
+-    void SampledAudioNode::start(float when)
++    void SampledAudioNode::start(double when)
+     {
+         std::shared_ptr<AudioBus> bus = m_pendingSourceBus;
+         if (!bus)
+@@ -145,7 +151,7 @@ namespace lab {
+         if (!ac)
+             return;
+ 
+-        when = static_cast<float>(when - ac->currentTime());
++        when = std::max(0., when - ac->currentTime());
+ 
+         if (!isPlayingOrScheduled())
+             _self->_scheduler.start(0.);
+@@ -154,7 +160,7 @@ namespace lab {
+         initialize();
+     }
+ 
+-    void SampledAudioNode::start(float when, int loopCount)
++    void SampledAudioNode::start(double when, int loopCount)
+     {
+         std::shared_ptr<AudioBus> bus = m_pendingSourceBus;
+         if (!bus)
+@@ -164,7 +170,7 @@ namespace lab {
+         if (!ac)
+             return;
+ 
+-        when = static_cast<float>(when - ac->currentTime());
++        when = std::max(0., when - ac->currentTime());
+ 
+         if (!isPlayingOrScheduled())
+             _self->_scheduler.start(0.);
+@@ -173,7 +179,7 @@ namespace lab {
+         initialize();
+     }
+ 
+-    void SampledAudioNode::start(float when, float grainOffset, int loopCount)
++    void SampledAudioNode::start(double when, double grainOffset, int loopCount)
+     {
+         std::shared_ptr<AudioBus> bus = m_pendingSourceBus;
+         if (!bus)
+@@ -183,24 +189,20 @@ namespace lab {
+         if (!ac)
+             return;
+ 
+-        when = static_cast<float>(when - ac->currentTime());
++        when = std::max(0., when - ac->currentTime());
+ 
+         if (!isPlayingOrScheduled())
+             _self->_scheduler.start(0.);
+ 
+-        float r = bus->sampleRate();
+-        int32_t grainStart = static_cast<uint32_t>(grainOffset * r);
+-        int32_t grainEnd = bus->length();
+-        if (grainStart < grainEnd)
+-        {
+-            _internals->incoming.enqueue({when,
+-                                          grainStart, grainEnd, grainStart,
+-                                          loopCount});
+-        }
++        // A loop repeats the whole bus, wherever its first pass starts.
++        double grainStart = busFrame(*bus, grainOffset);
++        _internals->incoming.enqueue({when,
++                                      0, bus->length(), grainStart,
++                                      loopCount});
+         initialize();
+     }
+ 
+-    void SampledAudioNode::start(float when, float grainOffset, float grainDuration, int loopCount)
++    void SampledAudioNode::start(double when, double grainOffset, double grainDuration, int loopCount)
+     {
+         std::shared_ptr<AudioBus> bus = m_pendingSourceBus;
+         if (!bus)
+@@ -210,22 +212,13 @@ namespace lab {
+         if (!ac)
+             return;
+ 
+-        when = static_cast<float>(when - ac->currentTime());
++        when = std::max(0., when - ac->currentTime());
+ 
+         if (!isPlayingOrScheduled())
+             _self->_scheduler.start(0.);
+ 
+-        float r = bus->sampleRate();
+-        int32_t grainStart = static_cast<uint32_t>(grainOffset * r);
+-        int32_t grainEnd = grainStart + static_cast<uint32_t>(grainDuration * r);
+-        if (grainEnd > bus->length())
+-            grainEnd = bus->length() - grainStart;
+-        if (grainStart < grainEnd)
+-        {
+-            _internals->incoming.enqueue({when,
+-                                          grainStart, grainEnd, grainStart,
+-                                          loopCount});
+-        }
++        double grainStart = busFrame(*bus, grainOffset);
++        _internals->incoming.enqueue(durationGrain(*bus, when, grainStart, grainDuration, loopCount));
+         initialize();
+     }
+ 
+@@ -270,15 +263,10 @@ namespace lab {
+ 
+         std::shared_ptr<AudioBus> bus = m_pendingSourceBus;
+         if (bus) {
+-            float r = bus->sampleRate();
+-            int32_t grainStart = static_cast<uint32_t>(grainOffset * r);
+-            int32_t grainEnd = bus->length();
+-            if (grainStart < grainEnd)
+-            {
+-                _internals->incoming.enqueue({when,
+-                                              grainStart, grainEnd, grainStart,
+-                                              loopCount});
+-            }
++            double grainStart = busFrame(*bus, grainOffset);
++            _internals->incoming.enqueue({when,
++                                          0, bus->length(), grainStart,
++                                          loopCount});
+         }
+ 
+         initialize();
+@@ -291,23 +279,14 @@ namespace lab {
+ 
+         std::shared_ptr<AudioBus> bus = m_pendingSourceBus;
+         if (bus) {
+-            float r = bus->sampleRate();
+-            int32_t grainStart = static_cast<uint32_t>(grainOffset * r);
+-            int32_t grainEnd = grainStart + static_cast<uint32_t>(grainDuration * r);
+-            if (grainEnd > bus->length())
+-                grainEnd = bus->length() - grainStart;
+-            if (grainStart < grainEnd)
+-            {
+-                _internals->incoming.enqueue({when,
+-                                              grainStart, grainEnd, grainStart,
+-                                              loopCount});
+-            }
++            double grainStart = busFrame(*bus, grainOffset);
++            _internals->incoming.enqueue(durationGrain(*bus, when, grainStart, grainDuration, loopCount));
+         }
+         
+         initialize();
+     }
+ 
+-    bool SampledAudioNode::renderSample(ContextRenderLock& r, Scheduled& schedule, size_t destinationSampleOffset, size_t frameSize)
++    bool SampledAudioNode::renderSample(ContextRenderLock& r, Scheduled& schedule, double rate, size_t destinationSampleOffset)
+     {
+         std::shared_ptr<AudioBus> srcBus = m_sourceBus->valueBus();
+         AudioBus* dstBus = output(0)->bus(r);
+@@ -315,130 +294,107 @@ namespace lab {
+         size_t srcChannelCount = srcBus->numberOfChannels();
+         ASSERT(dstChannelCount == srcChannelCount);
+ 
+-        float* buffer = dstBus->channel(0)->mutableData();
+-        float rate = totalPitchRate(r);
+-        if (fabsf(rate - 1.f) < 1e-3f)
++        const double length = schedule.grain_end - schedule.grain_start;
++        // An empty grain ends at once, looped or not.
++        if (length <= 0. || schedule.remaining <= 0.)
++        {
++            schedule.loopCount = -3;    // signal retirement of the schedule
++            return true;
++        }
++        // A step past the whole bus plays nothing.
++        if (std::fabs(rate) > srcBus->length())
++        {
++            if (schedule.loopCount == 0)
++                schedule.loopCount = -3;
++            return true;
++        }
++
++        const int first = static_cast<int>(destinationSampleOffset);
++        // At its end, a grain starts over or is done.
++        const auto repeats = [&schedule] {
++            if (schedule.loopCount == 0 || schedule.remaining <= 0.)
++            {
++                schedule.loopCount = -3;    // signal retirement of the schedule
++                return false;
++            }
++            if (schedule.loopCount > 0)
++                schedule.loopCount--;
++            return true;
++        };
++        if (rate == 1. && schedule.cursor == std::floor(schedule.cursor))
+         {
+             // no pitch modification
+-            int write_index = (int) destinationSampleOffset;
++            int write_index = first;
+             while (write_index < AudioNode::ProcessingSizeInFrames)
+             {
+-                int count = AudioNode::ProcessingSizeInFrames - write_index;
+-                int remainder = schedule.grain_end - schedule.cursor;
+-                bool ending = remainder < count;
+-                count = std::min(count, remainder);
+-
+-                for (int i = 0; i < srcChannelCount; ++i)
++                const int cursor = static_cast<int>(schedule.cursor);
++                const int remainder = std::max(static_cast<int>(std::min<double>(schedule.grain_end - cursor, std::ceil(schedule.remaining))), 0);
++                const int space = AudioNode::ProcessingSizeInFrames - write_index;
++                const int count = std::min(space, remainder);
++                for (size_t i = 0; i < srcChannelCount; ++i)
+                 {
+-                    float* buffer = dstBus->channel(i)->mutableData();
+-                    VectorMath::vadd(srcBus->channel(i)->data() + schedule.cursor, 1, 
++                    float* buffer = dstBus->channel(static_cast<int>(i))->mutableData();
++                    VectorMath::vadd(srcBus->channel(static_cast<int>(i))->data() + cursor, 1,
+                                      buffer + write_index, 1,
+                                      buffer + write_index, 1, count);
+                 }
+-
+                 schedule.cursor += count;
++                schedule.remaining -= count;
+                 write_index += count;
+-
+-                if (ending)
++                if (remainder < space)
+                 {
++                    if (!repeats())
++                        break;
+                     schedule.cursor = schedule.grain_start; // reset to start
+-
+-                    if (schedule.loopCount > 0)
+-                        schedule.loopCount--;
+-                    else if (schedule.loopCount < 0)
+-                    {
+-                        // infinite looping
+-                    }
+-                    else
+-                    {
+-                        schedule.loopCount = -3;    // signal retirement of the schedule
+-                        break;                      // and stop the write loop
+-                    }
+                 }
+             }
+         }
+         else
+         {
+-            while (schedule.resampler.size() < srcBus->numberOfChannels())
++            // Each output frame lies between two source frames: read the
++            // line between them there, as a browser does.
++            struct Read { int32_t from, to; float along; };
++            std::array<Read, AudioNode::ProcessingSizeInFrames> reads;
++            const int32_t frames = srcBus->length();
++            int begin = first;
++            int end = first;
++            for (; end < AudioNode::ProcessingSizeInFrames; ++end)
+             {
+-                // samplers are expensive to allocate, so if there's one to recycle, use it
+-                if (_resamplers.size())
++                const bool over = rate < 0. ? schedule.cursor < schedule.grain_start : schedule.cursor >= schedule.grain_end;
++                if (over || schedule.remaining <= 0.)
+                 {
+-                    auto resampler = _resamplers.back();
+-                    schedule.resampler.push_back(resampler);
+-                    _resamplers.pop_back();
+-                    src_reset(resampler->sampler);
+-                    memset(&resampler->data, 0, sizeof(resampler->data));
++                    if (!repeats())
++                        break;
++                    const double past = std::fmod(schedule.cursor - schedule.grain_start, length);
++                    schedule.cursor = schedule.grain_start + (past < 0. ? past + length : past);
+                 }
+-                else
++                if (schedule.cursor < schedule.grain_end)
+                 {
+-                    int err = 0;
+-                    schedule.resampler.push_back(std::make_shared<SRC_Resampler>(src_new(SRC_LINEAR, 1, &err)));
++                    int32_t from = static_cast<int32_t>(schedule.cursor);
++                    int32_t to = from + 1;
++                    // The frame after the last is a loop's first; past the
++                    // last, the line through the last two goes on.
++                    if (to >= frames)
++                    {
++                        to = schedule.loopCount ? schedule.grain_start : from;
++                        if (!schedule.loopCount && from > 0)
++                            --from;
++                    }
++                    reads[end] = {from, to, static_cast<float>(schedule.cursor - from)};
+                 }
++                else
++                    begin = end + 1;    // backwards from the end, whose frame is silent
++                schedule.cursor += rate;
++                schedule.remaining -= std::fabs(rate);
+             }
+-            if (schedule.resampler.size() >= srcBus->numberOfChannels())
++            for (size_t i = 0; i < srcChannelCount; ++i)
+             {
+-                // pitch modification
+-                int write_index = (int) destinationSampleOffset;
+-                while (write_index < AudioNode::ProcessingSizeInFrames)
++                const float* source = srcBus->channel(static_cast<int>(i))->data();
++                float* destination = dstBus->channel(static_cast<int>(i))->mutableData();
++                for (int at = begin; at < end; ++at)
+                 {
+-                    int count = AudioNode::ProcessingSizeInFrames - write_index;
+-                    int remainder = schedule.grain_end - schedule.cursor;
+-                    bool ending = remainder < count;
+-
+-                    int src_increment = 0;
+-                    int dst_increment = 0;
+-                    for (int i = 0; i < srcChannelCount; ++i)
+-                    {
+-                        SRC_DATA* src_data = &schedule.resampler[i]->data;
+-                        float* buffer = dstBus->channel(i)->mutableData();
+-
+-                        src_data->data_in = srcBus->channel(i)->data() + schedule.cursor;
+-                        src_data->input_frames = remainder;
+-                        std::array<float, AudioNode::ProcessingSizeInFrames> buff;
+-                        src_data->data_out = buff.data();
+-                        src_data->output_frames = AudioNode::ProcessingSizeInFrames;
+-                        src_data->src_ratio = 1. / rate;
+-                        src_data->end_of_input = ending ? 1 : 0;
+-                        src_process(schedule.resampler[i]->sampler, src_data);
+-                        VectorMath::vadd(buff.data(), 1, buffer + write_index, 1, buffer + write_index, 1, count);
+-                        src_increment = static_cast<int>(src_data->input_frames_used);
+-                        dst_increment = static_cast<int>(src_data->output_frames_gen);
+-                    }
+-                    schedule.cursor += src_increment;
+-                    write_index += dst_increment;
+-
+-                    ending |= (src_increment == 0) || (dst_increment == 0);
+-
+-                    if (ending)
+-                    {
+-                        if (write_index < AudioNode::ProcessingSizeInFrames) {
+-                            // if the buffer didn't fully fill the buffer, at the end, zero out the remainder
+-                            /// @TODO should lerp the end value to zero over a 10ms tail period.
+-                            /// Going to assume the source data doesn't end with a non-zero value for now.
+-                            for (int i = 0; i < srcChannelCount; ++i)
+-                            {
+-                                SRC_DATA * src_data = &schedule.resampler[i]->data;
+-                                float* buffer = dstBus->channel(i)->mutableData();
+-                                for (int j = write_index; j < AudioNode::ProcessingSizeInFrames; ++j)
+-                                    buffer[j] = 0.f;
+-                            }
+-                        }
+-
+-                        schedule.cursor = schedule.grain_start; // reset to start
+-
+-                        if (schedule.loopCount > 0)
+-                            schedule.loopCount--;
+-                        else if (schedule.loopCount < 0)
+-                        {
+-                            // infinite looping, nothing to do
+-                        }
+-                        else
+-                        {
+-                            schedule.loopCount = -3;    // signal retirement of the schedule
+-                            break;                      // and stop the write loop
+-                        }
+-                    }
++                    const Read& read = reads[at];
++                    destination[at] += source[read.from] + read.along * (source[read.to] - source[read.from]);
+                 }
+             }
+         }
+@@ -529,13 +485,31 @@ namespace lab {
+         for (int i = 0; i < schedule_count; ++i)
+         {
+             Scheduled& s = _internals->scheduled.at(i);
+-            if (s.when < quantumDuration)   // has s.when counted down to within this quantum?
++            // The first frame at or after the start, to 1/1024th of a frame.
++            const double startFrame = s.when * r.context()->sampleRate();
++            const double firstFrame = std::ceil(std::round(startFrame * 1024.) / 1024.);
++            if (firstFrame < AudioNode::ProcessingSizeInFrames)   // has s.when counted down to within this quantum?
+             {
+-                int32_t offset = (s.when < quantumStartTime) ? 0 : static_cast<int32_t>(s.when * r.context()->sampleRate());
+-                renderSample(r, s, (size_t) offset, AudioNode::ProcessingSizeInFrames);
++                const double pitch = pitchRate();
++                const double rate = std::min(std::max(pitch * srcBus->sampleRate() / r.context()->sampleRate(), -1024.), 1024.);
++                if (!s.started)
++                {
++                    s.started = true;
++                    // At its own pitch, a source starts on a whole frame.
++                    if (pitch == 1.)
++                        s.cursor = std::floor(s.cursor + .5);
++                    // It has played since its start, between two output frames.
++                    if (firstFrame >= 0.)
++                    {
++                        const double played = std::fabs(firstFrame - startFrame) * rate;
++                        s.cursor += played;
++                        s.remaining -= std::fabs(played);
++                    }
++                }
++                renderSample(r, s, rate, static_cast<size_t>(std::max(firstFrame, 0.)));
+                 output(0)->bus(r)->clearSilentFlag();
+                 if (s.cursor > _internals->greatest_cursor)
+-                    _internals->greatest_cursor = s.cursor;
++                    _internals->greatest_cursor = static_cast<int32_t>(s.cursor);
+             }
+ 
+             // keep counting the scheduled item down
+@@ -548,12 +522,6 @@ namespace lab {
+             Scheduled& s = _internals->scheduled.at(i);
+             if (s.loopCount < -1)
+             {
+-                while (s.resampler.size())
+-                {
+-                    _resamplers.push_back(s.resampler.back()); // resamplers are expensive to construct, so cache them
+-                    s.resampler.pop_back();
+-                }
+-
+                 if (schedule_count - 1 > i)
+                     _internals->scheduled.at(i) = _internals->scheduled.at(schedule_count - 1);
+                 _internals->scheduled.pop_back();
+@@ -571,41 +539,12 @@ namespace lab {
+     }
+ 
+ 
+-    /// @TODO change the interface:
+-    /// // if true is returned, rate_array[0] applies to the entire quantum
+-    /// // if the computed total rate has any illegal values, true will be returned, and a default rate of 1.f
+-    /// bool SampledAudioNode::totalPitchRate(ContextRenderLock& r, float*& rate);
+-    float SampledAudioNode::totalPitchRate(ContextRenderLock& r)
++    double SampledAudioNode::pitchRate()
+     {
+-        std::shared_ptr<AudioBus> srcBus = m_sourceBus->valueBus();
+-
+-        // if there's no bus, pitchrate is defaulted.
+-        if (!srcBus)
+-            return 1.f;
+-
+-        double sampleRateFactor = sampleRateFactor = srcBus->sampleRate() / r.context()->sampleRate();
+-
+         /// @fixme these values should be per sample, not per quantum
+         /// -or- they should be settings if they don't vary per sample
+-        double basePitchRate = playbackRate()->value();
+-
+-        /// @fixme these values should be per sample, not per quantum
+-        double totalRate = m_dopplerRate->value() * sampleRateFactor * basePitchRate;
+-        totalRate *= pow(2, detune()->value() / 1200);
+-
+-        // Sanity check the total rate.  It's very important that the resampler not get any bad rate values.
+-        totalRate = std::max(0.0, totalRate);
+-
+-        // Revisit these lower bounds if ever this node can compute ultra low resampling rates.
+-        if (totalRate < 1.e-2f)
+-            totalRate = 1;  // a value of zero is considered an illegal value so the default is imposed
+-        totalRate = std::min(100.0, totalRate);
+-
+-        bool isTotalRateValid = !std::isnan(totalRate) && !std::isinf(totalRate);
+-        if (!isTotalRateValid)
+-            totalRate = 1.0;
+-
+-        return (float) totalRate;
++        const double rate = m_dopplerRate->value() * playbackRate()->value() * std::pow(2., detune()->value() / 1200.);
++        return std::isfinite(rate) ? rate : 1.;
+     }
+ 
+ } // namespace lab

@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { floatLiteral } from "../src/cpp-literals.js";
+import { bakeNodeParticleSystems } from "../src/cli-generate.js";
 import { compileIrSource } from "../src/ir/compile.js";
 import { AnimationLowerer } from "../src/lowering/animation-lowerer.js";
 import { BillboardLowerer } from "../src/lowering/billboard-lowerer.js";
@@ -25,6 +26,7 @@ import {
     NodeParticleLowerer,
     type NodeParticleSystemEmit,
 } from "../src/lowering/node-particle-lowerer.js";
+import type { LiveGraph } from "../src/lowering/node-particle-live-lowerer.js";
 import { pinnedLookDirectionHeader } from "../src/lowering/pinned-look-direction.js";
 import { pinnedMatrixHeader } from "../src/lowering/pinned-matrix.js";
 import { pinnedVec3Header } from "../src/lowering/pinned-vec3.js";
@@ -105,6 +107,8 @@ function cameraFiles(arcRotate: boolean): Record<string, string> {
         files["bblite/upstream/camera_math.hpp"] = camera.header;
         files["bblite/upstream/pinned_matrix.hpp"] =
             pinnedMatrixHeader(context);
+        files["bblite/upstream/pinned_world_transform.hpp"] =
+            pinnedWorldTransformHeader(context);
         files["arc.cpp"] = camera.source;
     }
     return files;
@@ -734,14 +738,25 @@ test(
     },
 );
 
-/** The node particle program of a corpus scene, baked by the pin. */
-async function corpusParticles(scene: string) {
+/** The node particle program of a corpus scene, `edit` applied to its text. */
+function corpusParticleProgram(
+    scene: string,
+    edit = (source: string) => source,
+) {
     const fileName = resolve(
         `corpus/babylon-lite/lab/lite/src/lite/${scene}.ts`,
     );
-    const program = compileIrSource(readFileSync(fileName, "utf8"), {
+    return {
         fileName,
-    }).nodeParticles!;
+        program: compileIrSource(edit(readFileSync(fileName, "utf8")), {
+            fileName,
+        }).nodeParticles!,
+    };
+}
+
+/** The node particle program of a corpus scene, baked by the pin. */
+async function corpusParticles(scene: string) {
+    const { program } = corpusParticleProgram(scene);
     return { program, bake: await bakeNodeParticles(program) };
 }
 
@@ -759,7 +774,6 @@ for (const [index, autoStart] of [false, true].entries())
             assert.equal(bake.live.length, 1);
             const live = bake.live[0]!;
             assert.equal(live.provider, true);
-            assert.equal(live.request, undefined);
             assert.equal(live.facts.hooks._prepareFrame, true);
             assert.equal(live.facts.hooks._seedLocalPosition, true);
             assert.equal(live.facts.capacity, 640);
@@ -893,7 +907,12 @@ test(
                 autoStart: false,
                 retainFrozen: true,
             },
-            { ...mapping, systems: [{ set: 2, system: 0 }], autoStart: true },
+            {
+                ...mapping,
+                systems: [{ set: 2, system: 0 }],
+                autoStart: true,
+                bridges: true,
+            },
         ]);
         const sprite = new SpriteLowerer(context).lowerCore();
         const { buildNodeParticleSet } = await importPinnedModule<{
@@ -990,3 +1009,219 @@ test(
             );
     },
 );
+
+// Scene 301 pushes its MultiplyAdd system into the Multiply set. Without the
+// Multiply system's warm-up, one binding walks a system the renderer
+// animates beside one the scene froze.
+for (const state of ["baked", "continued"] as const)
+    test(
+        `one pure-2D binding animates a live system beside a ${state} one as the pin does`,
+        { skip: !tools },
+        async () => {
+            const FRAMES = 40;
+            const [frozenX, frozenY] = [900, 360];
+            const { program, fileName } = corpusParticleProgram(
+                "scene301",
+                (source) => {
+                    const warmUp =
+                        /^function seedOneParticle\([^]*?\): void \{\n([^]*?)\n\}\n/m.exec(
+                            source,
+                        )![1]!;
+                    const [x, y] =
+                        state === "continued"
+                            ? ["multiplyAddX", "centerY"]
+                            : [frozenX, frozenY];
+                    return [
+                        [
+                            "seedOneParticle(multiply, multiplyX, centerY);",
+                            `const system = multiplyAdd, x = ${x}, y = ${y};`,
+                        ],
+                        [
+                            "seedOneParticle(multiplyAdd, multiplyAddX, centerY);",
+                            warmUp,
+                        ],
+                        ["autoStart: false,", ""],
+                    ].reduce((text, [from, to]) => {
+                        assert.equal(text.split(from!).length, 2, from);
+                        return text.replace(from!, () => to!);
+                    }, source);
+                },
+            );
+            const { systems, sprite2d } = await bakeNodeParticleSystems(
+                program,
+                new Map(),
+                { fileName },
+            );
+            const context = new LoweringContext();
+            const particle = new NodeParticleLowerer(context).lower(
+                systems,
+                // The fixture moves each bridge's origin every frame.
+                sprite2d.map((binding) => ({ ...binding, bridges: true })),
+            );
+            const sprite = new SpriteLowerer(context).lowerCore();
+            const output = runNativeFixture(
+                tools!,
+                "node-particle-mixed-bridge-check",
+                {
+                    variant: state,
+                    flags: [`/DCONTINUED=${state === "continued" ? 1 : 0}`],
+                    files: {
+                        "bblite/upstream/node_particles.hpp": particle.header,
+                        "bblite/upstream/sprite_layer.hpp": sprite.header,
+                        "node_particles.cpp": particle.source,
+                        "sprite_layer.cpp": sprite.source,
+                    },
+                    args: [`${FRAMES}`, `${frozenX}`, `${frozenY}`],
+                },
+            );
+            const expected = await pinnedMixedBridges(
+                systems.find((entry) => entry.live)!.live!.graph,
+                FRAMES,
+                frozenX,
+                frozenY,
+            );
+            // The live system emits; the settled one keeps its particle.
+            assert.match(expected.at(-1)!, /^[1-9][^|]*[|] 1 /);
+            assert.deepEqual(
+                output
+                    .trim()
+                    .split(/\r?\n/)
+                    .map((frame) =>
+                        frame
+                            .split(" | ")
+                            .map((layer) =>
+                                layer.split(" ").map(Number).join(" "),
+                            )
+                            .join(" | "),
+                    ),
+                expected,
+            );
+        },
+    );
+
+/**
+ * The layers of the edited Scene 301 after each frame of the pin's own
+ * registrar: `graph` built twice, its second system warmed up as the scene
+ * does and composed into the first set.
+ */
+async function pinnedMixedBridges(
+    graph: LiveGraph,
+    frames: number,
+    frozenX: number,
+    frozenY: number,
+): Promise<string[]> {
+    interface MixedSystem extends System {
+        updateSpeed: number;
+        emitRate: number;
+    }
+    interface Layer {
+        count: number;
+        _instanceData: Float32Array;
+    }
+    const { buildNodeParticleSet } = await importPinnedModule<{
+        buildNodeParticleSet(
+            this: void,
+            engine: object,
+            scene: object,
+            graph: object,
+        ): Promise<{ systems: MixedSystem[] }>;
+    }>("particle/node/npe-build.js");
+    const { startParticleSystem, animateParticleSystem } =
+        await importPinnedModule<{
+            startParticleSystem(this: void, system: MixedSystem): void;
+            animateParticleSystem(
+                this: void,
+                system: MixedSystem,
+                ratio: number,
+            ): void;
+        }>("particle/particle-system.js");
+    const { registerNodeParticleSet2DWithBlendModes } =
+        await importPinnedModule<{
+            registerNodeParticleSet2DWithBlendModes(
+                this: void,
+                renderer: object,
+                set: { systems: MixedSystem[] },
+                options: object,
+            ): { bridges: { layers: Layer[]; originPx: number[] }[] };
+        }>("particle/particle-sprite-2d-blend-modes.js");
+    const build = async (blendMode: number) => {
+        const set = await buildNodeParticleSet(
+            {},
+            {},
+            {
+                ...graph,
+                blocks: new Map(graph.blocks.map((block) => [block.id, block])),
+            },
+        );
+        const system = set.systems[0]!;
+        system.blendMode = blendMode;
+        system.texture = { width: 128, height: 128 };
+        return { set, system };
+    };
+    const random = Math.random;
+    try {
+        const { set } = await build(3);
+        const { system: frozen } = await build(4);
+        let seed = 1;
+        Math.random = () => {
+            const value = Math.sin(seed++) * 10000;
+            return value - Math.floor(value);
+        };
+        frozen.emitRate = 60;
+        frozen.updateSpeed = 1 / 60;
+        startParticleSystem(frozen);
+        animateParticleSystem(frozen, 1);
+        assert.equal(frozen.buffer.alive, 1);
+        frozen.updateSpeed = 0;
+        const columns = {
+            posX: frozenX,
+            posY: frozenY,
+            size: 256,
+            scaleX: 1,
+            scaleY: 1,
+            angle: 0,
+            colorR: 0.3,
+            colorG: 0.8,
+            colorB: 0.45,
+            colorA: 1,
+        };
+        for (const [name, value] of Object.entries(columns))
+            frozen.buffer[name as keyof typeof columns][0] = value;
+        set.systems.push(frozen);
+        let state = 1;
+        Math.random = () => {
+            state = (state + 0x6d2b79f5) | 0;
+            let t = Math.imul(state ^ (state >>> 15), 1 | state);
+            t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+        const hooks: ((deltaMs: number) => void)[] = [];
+        const { bridges } = registerNodeParticleSet2DWithBlendModes(
+            {
+                // Every layer reads as attached: no device builds a pipeline.
+                layers: { includes: () => true },
+                _beforeUpdate: hooks,
+                _disposeCallbacks: [],
+            },
+            set,
+            { invertY: false, layer: { opacity: 0.75, order: 10 } },
+        );
+        return Array.from({ length: frames }, (_, frame) => {
+            bridges.forEach((bridge, index) => {
+                bridge.originPx[index] = frame;
+            });
+            for (const hook of hooks) hook(1000 / 60);
+            return bridges
+                .flatMap((bridge) => bridge.layers)
+                .map((layer) =>
+                    [
+                        layer.count,
+                        ...layer._instanceData.slice(0, layer.count * 13),
+                    ].join(" "),
+                )
+                .join(" | ");
+        });
+    } finally {
+        Math.random = random;
+    }
+}

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AnimationLowerer } from "../src/lowering/animation-lowerer.js";
 import { GltfLowerer } from "../src/lowering/gltf-lowerer.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { lowerGltfAnimationEvaluator } from "../src/lowering/gltf/animation-evaluator.js";
@@ -10,36 +9,11 @@ import { lowerGltfWeightedAnimationRuntime } from "../src/lowering/gltf/weighted
 import { doctoredContext } from "./doctored-store.js";
 import { lowerGltfWeightedAnimationPasses } from "../src/lowering/gltf/weighted-animation-passes.js";
 
-test("emits a group's speed-ratio and mask writers only when reached", () => {
-    const plain = new AnimationLowerer(
-        new LoweringContext(),
-    ).lowerGroupOperations();
-    assert.doesNotMatch(plain.source, /set_animation_speed_ratio/);
-    assert.doesNotMatch(plain.source, /set_animation_mask/);
-
-    const reached = new AnimationLowerer(
-        new LoweringContext(),
-    ).lowerGroupOperations({ groupSpeed: true, groupMask: true });
-    assert.match(
-        reached.source,
-        /asset\.set_clip_speed_ratio\(record\.clip, speed_ratio\)/,
-    );
-    assert.match(
-        reached.source,
-        /asset\.set_clip_mask\(record\.clip, names, include\)/,
-    );
-});
-
 test("an equivalent rewrite of the pin's mask membership still lowers", () => {
     const context = doctoredContext(
         "src/animation/animation-group-mask.ts",
         "return (mask.names.indexOf(name) !== -1) === (mask.mode === AnimationGroupMaskMode.Include);",
         "return (mask.mode === AnimationGroupMaskMode.Include) === (mask.names.indexOf(name) !== -1);",
-    );
-    assert.match(
-        new AnimationLowerer(context).lowerGroupOperations({ groupMask: true })
-            .source,
-        /void set_animation_mask\(/,
     );
     assert.match(
         lowerGltfAnimationMask(context),
@@ -56,16 +30,15 @@ test("carries STEP and the non-triangle topologies into the glTF loader", () => 
     assert.ok(plain.source.includes(lowerGltfAnimationEvaluator(context)));
     // The topology handling stays behind the specialization flag, the way
     // upstream keeps `gltf-feature-primitive.js` behind its own predicate.
-    assert.doesNotMatch(plain.source, /MeshTopology::line_strip/);
+    assert.match(plain.source, /gltf_triangle_topology\(/);
+    assert.doesNotMatch(plain.source, /gltf_primitive_topology/);
     assert.doesNotMatch(plain.source, /void gltf_sync_animation_mask\(/);
 
     const exotic = lowerer.lowerLoaderAdapter({
         nonTrianglePrimitives: true,
     });
-    assert.match(exotic.source, /MeshTopology::points/);
-    assert.match(exotic.source, /MeshTopology::lines/);
-    assert.match(exotic.source, /MeshTopology::line_strip/);
-    assert.match(exotic.source, /Unsupported prepared glTF topology/);
+    assert.match(exotic.source, /gltf_primitive_topology\(/);
+    assert.doesNotMatch(exotic.source, /gltf_triangle_topology/);
     // A point or a line has no fragment quad for the pinned flat-normal
     // derivative to read, so a primitive without NORMAL refuses.
     assert.match(exotic.source, /point or line primitive with no NORMAL/);

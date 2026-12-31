@@ -1,7 +1,6 @@
 import test from "node:test";
 import { cameraChangeKeyHeader } from "../src/lowering/camera-change-key-lowerer.js";
 import { LoweringContext } from "../src/lowering/context.js";
-import { gltfCamerasCpp } from "../src/lowering/gltf/cameras.js";
 import {
     optionalNativeFixtureTools,
     runNativeFixture,
@@ -14,7 +13,6 @@ test(
     { skip: !tools },
     () => {
         const context = new LoweringContext();
-        const { parentWriter } = gltfCamerasCpp();
         runNativeFixture(tools!, "camera-pose-version-check", {
             upstream: {
                 features: [
@@ -34,11 +32,6 @@ test(
             },
             files: {
                 "camera_change_key.hpp": cameraChangeKeyHeader(context),
-                "gltf_camera_parent.hpp": `namespace bbl {
-using Matrix = std::array<float, 16>;
-${parentWriter}
-}
-`,
             },
         });
     },

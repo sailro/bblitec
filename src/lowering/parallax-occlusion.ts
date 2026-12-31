@@ -685,10 +685,6 @@ inline void write_standard_uv_transform_lanes(const StandardMaterialProps& props
     write_standard_uv_transform(props, invert_y, uv);
     std::copy(uv.u.begin(), uv.u.end(), data.begin());
 }
-// The base transform the writer reads before it stores over the same lanes.
-inline std::array<float, 4> parallax_base_lanes(std::span<const float> data) {
-    return {data[0], data[1], data[2], data[3]};
-}
 inline std::optional<std::array<float, 16>> standard_parallax_params(
     const MaterialRecord& material, [[maybe_unused]] const StandardMaterialProps& props,
     std::uint32_t features) {
@@ -736,6 +732,7 @@ export function lowerParallaxOcclusionUnit(
 #include <bblite/js_data.hpp>
 #include <bblite/js_error.hpp>
 #include <bblite/runtime.hpp>
+#include <bblite/units/parallax_occlusion.hpp>
 
 #include <array>
 #include <cmath>
@@ -745,16 +742,6 @@ export function lowerParallaxOcclusionUnit(
 #include <string>
 
 namespace bbl::upstream {
-// The height texture's \`texture.format\`: \`loadTexture2D\` and
-// \`createTexture2DFromPixels\` upload RGBA8, sRGB-encoded where asked.
-inline std::string parallax_texture_format(const TextureData& texture) {
-    if (texture.render_source || texture.gpu_source || texture.float_texels ||
-        !texture.compressed.mips.empty())
-        throw std::runtime_error("Parallax occlusion reads its height texture's format, which "
-                                 "this port records for an uploaded RGBA8 image alone.");
-    return texture.srgb ? "rgba8unorm-srgb" : "rgba8unorm";
-}
-
 ${lowerParallaxOcclusion(context)}
 } // namespace bbl::upstream
 `,

@@ -26,7 +26,7 @@ interface Mesh {
     name: string;
     children: Mesh[];
     _gpu: object;
-    skeleton: Resource;
+    skeleton?: Resource;
     morphTargets: Resource;
     position: { x: number; y: number; z: number };
     scaling: { x: number; y: number; z: number };
@@ -39,8 +39,9 @@ interface Mesh {
     };
 }
 const scenarios = [
-    { sharedMorph: false, clones: [0, 2, 1, 3] },
-    { sharedMorph: true, clones: [0, 1, 2, 4] },
+    { sharedMorph: false, skinned: true, clones: [0, 2, 1, 3] },
+    { sharedMorph: true, skinned: true, clones: [0, 1, 2, 4] },
+    { sharedMorph: false, skinned: false, clones: [0, 2, 1, 3] },
 ];
 function sourceResults(): unknown[] {
     const context = new LoweringContext(),
@@ -69,7 +70,7 @@ function sourceResults(): unknown[] {
             name: `source${index}`,
             children: [],
             _gpu: {},
-            skeleton,
+            ...(scenario.skinned ? { skeleton } : {}),
             morphTargets: morphs[scenario.sharedMorph ? 0 : index]!,
             position: { x: 0, y: 0, z: 0 },
             scaling: { x: 1, y: 1, z: 1 },
@@ -79,7 +80,7 @@ function sourceResults(): unknown[] {
         const snapshot = () =>
             meshes.map((mesh) => ({
                 weights: mesh.morphTargets.weights,
-                bone: mesh.skeleton.bone,
+                bone: mesh.skeleton?.bone ?? 1,
             }));
         observations.push(snapshot());
         for (const source of scenario.clones) {
@@ -97,7 +98,7 @@ function sourceResults(): unknown[] {
     });
 }
 
-test("skinned morph clones follow the source's shared skeleton and morph resource identities", (t) => {
+test("skinned and unskinned morph clones follow the source's shared skeleton and morph resource identities", (t) => {
     const native = optionalNativeFixtureTools();
     if (!native) {
         t.skip("Native fixture compiler unavailable.");
@@ -111,7 +112,7 @@ test("skinned morph clones follow the source's shared skeleton and morph resourc
         resolve(directory, "cases.json"),
         JSON.stringify({ scenarios, expected: sourceResults() }),
     );
-    const loading = gltfAnimationLoadingCpp({}, "{}"),
+    const loading = gltfAnimationLoadingCpp({ nodeTransforms: true }, "{}"),
         pose = gltfAnimationPoseTransportCpp({}, "");
     const clone = cppFunction(loading, "asset.clone_mesh_animation=");
     const uploadMorph = cppFunction(
@@ -124,6 +125,7 @@ test("skinned morph clones follow the source's shared skeleton and morph resourc
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include <iostream>
+#include <limits>
 using Json=nlohmann::json;
 namespace bbl {
 struct Binding {MeshHandle mesh{};std::size_t skin=0,skeleton_binding=0;std::vector<float> morph_default_weights;};
@@ -134,14 +136,17 @@ Json run(const Json& scenarios) {
     Json result=Json::array();
     for(const auto& scenario:scenarios) {
         Engine engine;engine.meshes.resize(2);engine.geometries.resize(1);AssetRecord asset;
+        engine.geometries[0].morph_positions.resize(1);for(auto& mesh:engine.meshes)mesh.geometry=0;
+        const bool skinned=scenario.at("skinned").get<bool>();constexpr auto none=std::numeric_limits<std::size_t>::max();
         auto animation_runtime=std::make_shared<AnimationRuntime>();
-        animation_runtime->source_skeletons.entries.push_back(std::make_shared<Resource>(Resource{{0,1}}));
+        animation_runtime->source_skeletons.entries.push_back(std::make_shared<Resource>());
         animation_runtime->source_morphs.entries.push_back(std::make_shared<Resource>());
         animation_runtime->source_morphs.entries.push_back(std::make_shared<Resource>());
         std::vector<std::vector<float>> weights{{.25f,.5f},{.75f,.125f}};
         for(std::size_t index=0;index<2;++index) {
             const auto resource=scenario.at("sharedMorph").get<bool>()?0u:index;
-            animation_runtime->meshes.push_back(Binding{MeshHandle{static_cast<std::uint32_t>(index)},0,0,weights[resource]});
+            animation_runtime->meshes.push_back(Binding{MeshHandle{static_cast<std::uint32_t>(index)},skinned?0:none,skinned?0:none,weights[resource]});
+            if(skinned)animation_runtime->source_skeletons.at(0).meshes.push_back(index);
             animation_runtime->source_morphs.at(resource).meshes.push_back(index);
         }
         ${clone};

@@ -940,13 +940,18 @@ struct VatBake {
 /**
  * The playback handle `attachVat` returns.
  *
- * Upstream it is a closure bundle over the mesh's own `VatData`; here it
- * names that mesh, so `play`/`update`/`setInstances` are writers over the
- * one record rather than three captured lambdas.
+ * Upstream it is a closure bundle over the `VatData` it attached; here it
+ * holds that data, so `play`/`update`/`setInstances` are writers over the
+ * one object rather than three captured lambdas.
  */
+struct VatData;
 struct VatHandle {
-    /** The mesh `attachVat` baked; a kept handle refuses once a later mesh takes its slot. */
-    MeshHandle mesh{};
+    /** The playback state it attached, which clones of the mesh share. */
+    std::shared_ptr<VatData> vat;
+
+    /** Each `attachVat` makes one object of one state. */
+    [[nodiscard]] const void* identity() const noexcept { return vat.get(); }
+    [[nodiscard]] bool operator==(const VatHandle&) const = default;
 };
 
 /**
@@ -4013,6 +4018,11 @@ struct MeshRecord {
     /** Whether the program set this imported mesh's parent link (`set_scene_node_parent`). */
     bool import_linked = false;
     /**
+     * Whether setParent moved this mesh out of the tree of the flattened
+     * import that loaded it (`flattened_root_meshes`).
+     */
+    bool left_import_root = false;
+    /**
      * A `parent` naming no record of this port: the pin's
      * IWorldMatrixProvider, any object with `worldMatrix` and
      * `worldMatrixVersion`. Both read through the program's own property
@@ -4110,12 +4120,12 @@ struct MeshRecord {
     MorphTargets morph_targets;
     bool has_vertex_alpha = false;
     /**
-     * `mesh.vat`. Set by `attachVat`, which also drops the live skeleton --
-     * so a record carrying this one deforms from the baked texture and its
-     * `bone_matrices` are no longer written or read.
+     * `mesh.vat`, one object with every clone of the mesh. Set by
+     * `attachVat`, which also drops the live skeleton -- so a record carrying
+     * this one deforms from the baked texture and its `bone_matrices` are no
+     * longer written or read.
      */
-    bool has_vat = false;
-    VatData vat;
+    std::shared_ptr<VatData> vat;
     /**
      * The front-face state of the geometry as stored by its factory/loader.
      * Runtime parent transforms XOR their live determinant against this
@@ -5350,9 +5360,9 @@ struct AssetRecord {
     std::function<void(std::size_t, double, bool)> animation_tick_group;
     js::Callback<void(double)> before_render_hook;
     /**
-     * Registers a cloned mesh with the source asset's animation runtime.
-     * Babylon Lite clones retain the same skeleton/morph resources, so a
-     * hierarchy clone continues to receive the original controller's pose.
+     * Registers a cloned mesh with this asset's animation runtime, where
+     * its source has a binding there: the pin's clones retain the same
+     * skeleton and morph resources, which the controller keeps posing.
      */
     std::function<void(MeshHandle, MeshHandle)> clone_mesh_animation;
     js::Callback<void(Scene&)> scene_setup;
@@ -8515,6 +8525,29 @@ inline std::vector<MeshHandle> asset_mesh_walk(const Engine& engine, AssetHandle
     return result;
 }
 
+/**
+ * The meshes a flattened import's root lists, in its tree's order: every
+ * loaded one but those setParent moved out of its tree.
+ */
+inline std::vector<MeshHandle> flattened_root_meshes(const Engine& engine,
+                                                     const AssetRecord& record) {
+    std::vector<MeshHandle> result;
+    result.reserve(record.meshes.size());
+    const auto list = [&](MeshHandle mesh) {
+        const MeshRecord* current = handle_find(engine.meshes, mesh);
+        if (!current || !current->left_import_root)
+            result.push_back(mesh);
+    };
+    if (record.source_mesh_walks && record.source_mesh_walks->scene) {
+        for (const std::size_t index : *record.source_mesh_walks->scene)
+            list(record.meshes.at(index));
+    } else {
+        for (const MeshHandle mesh : record.meshes)
+            list(mesh);
+    }
+    return result;
+}
+
 inline void AnimationFrameRequest::operator()(double timestamp) const {
     if (!state->pending)
         return;
@@ -10868,13 +10901,6 @@ MaterialHandle create_node_material(Engine& engine, std::uint32_t variant,
 void queue_node_material_group(Scene& scene, MeshHandle mesh);
 void set_shader_uniform_values(Engine& engine, MaterialHandle material, std::uint32_t offset,
                                std::uint32_t count, const float* values);
-void initialize_shader_uniform_values(Engine& engine, MaterialHandle material, std::uint32_t offset,
-                                      std::uint32_t count, const float* values);
-void initialize_shader_uniform_creation_values(Engine& engine, MaterialHandle material,
-                                               std::uint32_t offset, std::uint32_t count,
-                                               const double* values);
-[[nodiscard]] double shader_uniform_creation_lane(Engine& engine, MaterialHandle material,
-                                                  std::uint32_t offset, std::uint32_t lane);
 /** The pin installs cached shader writers process-wide for subsequent uploads. */
 inline bool shader_uniform_caching_enabled = false;
 inline void enable_shader_uniform_caching() { shader_uniform_caching_enabled = true; }
@@ -11211,8 +11237,11 @@ void refresh_rect_area_lighting(Scene& scene);
 // packaged levels of the image generation processed.
 std::shared_ptr<const AreaLightImage> process_area_light_texture(Engine& engine,
                                                                  const std::string& path);
-// A texture the processor did not produce, as `emissionTexture` accepts it.
-std::shared_ptr<const AreaLightImage> unprocessed_area_light_image();
+// A texture the processor did not produce: `emissionTexture` accepts it, a
+// scene snapshot that packs it refuses.
+inline std::shared_ptr<const AreaLightImage> unprocessed_area_light_image() {
+    return std::make_shared<const AreaLightImage>();
+}
 // rect-area-light.ts's `emissionTexture` accessor.
 void set_rect_area_light_emission(Engine& engine, LightHandle light,
                                   std::shared_ptr<const AreaLightImage> image);
@@ -12297,6 +12326,8 @@ void dispose_render_task(Engine& engine, TaskHandle task);
 void dispose_effect_render_task(Engine& engine, TaskHandle task);
 /** `Task.dispose()` of a task of any kind. */
 void dispose_frame_task(Engine& engine, TaskHandle task);
+/** Marks a task disposed and releases the targets its factory made. */
+void dispose_frame_task_targets(Engine& engine, FrameTaskRecord& task);
 /** `task.record` / `task.dispose` of an effect task: its replacement, else the pin's own. */
 js::Callback<void()> effect_task_method(Engine& engine, TaskHandle task, bool dispose);
 /** `task.record = method` / `task.dispose = method`. */
@@ -12345,8 +12376,6 @@ void detach_container(Scene& scene, AssetRecord& record,
     entities.insert(entities.end(), record.lights.begin(), record.lights.end());
     return entities;
 }
-AssetHandle clone_asset_root(Engine& engine, AssetHandle asset);
-MeshHandle clone_mesh_node(Engine& engine, MeshHandle mesh);
 SceneNodeHandle clone_scene_node(Engine& engine, const SceneNodeHandle& node);
 
 inline AssetHandle cloned_asset_container(const SceneNodeHandle& node) {

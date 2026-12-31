@@ -63,28 +63,24 @@ export function thinInstanceCullHeader(context: LoweringContext): string {
     return pinnedHeader(
         [
             "<bblite/js_data.hpp>",
+            "<bblite/units/thin_instance_cull.hpp>",
             "",
             "<array>",
             "<cmath>",
             "<cstddef>",
             "<limits>",
         ],
-        `/** The box a cull bounds a mesh with. */
-struct ThinCullBox {
-    std::array<float, 3> minimum{}, maximum{};
-};
-
-${lowerPinnedFunction(
-    context,
-    cullModule,
-    "writePlane",
-    [out, ...["offset", "x", "y", "z", "w"].map(number)],
-    {
-        cppName: "write_thin_cull_plane",
-        returns: "void",
-        templateParameters,
-    },
-)}
+        `${lowerPinnedFunction(
+            context,
+            cullModule,
+            "writePlane",
+            [out, ...["offset", "x", "y", "z", "w"].map(number)],
+            {
+                cppName: "write_thin_cull_plane",
+                returns: "void",
+                templateParameters,
+            },
+        )}
 
 ${lowerPinnedFunction(
     context,

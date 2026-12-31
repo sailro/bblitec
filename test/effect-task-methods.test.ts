@@ -6,7 +6,6 @@ import { compileIrSource } from "../src/ir/compile.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { EffectLowerer } from "../src/lowering/effect-lowerer.js";
 import { lowerFrameGraphTaskBuild } from "../src/lowering/frame-graph-task-build.js";
-import { lowerRenderTaskDisposal } from "../src/lowering/frame-graph-task-disposal.js";
 import { GeometryOutputLowerer } from "../src/lowering/geometry-output-lowerer.js";
 import { RenderTargetLowerer } from "../src/lowering/render-target-lowerer.js";
 import { lowerSceneDisposalCallbacks } from "../src/lowering/scene-disposal.js";
@@ -19,6 +18,7 @@ import {
     optionalNativeFixtureTools,
     runGeneratedProgram,
 } from "./native-fixture.js";
+import { nativeUnitSource } from "./unit-native-sources.js";
 
 /** A program with an effect task `effectTask`, a render task `renderTask` and a copy task `copyTask`, then `body`. */
 function taskProgram(body: string) {
@@ -169,8 +169,9 @@ ${[
 ]
     .map((signature) => cppFunction(scene, signature))
     .join("\n")}
-${lowerRenderTaskDisposal(context)}
 ${lowerSceneDisposalCallbacks(context)}
+${cppFunction(nativeUnitSource("detail/render_task_disposal_impl.inl"), "void dispose_render_task(")}
+${cppFunction(nativeUnitSource("detail/frame_task_disposal_impl.inl"), "void dispose_frame_task_targets(")}
 ${cppFunction(scene, "void dispose_scene(")}
 ${lowerFrameGraphTaskBuild(context, "(void)scene; (void)task;", { effect: true }, true)}
 Engine create_engine(EngineOptions options) { Engine engine; engine.options = options; return engine; }

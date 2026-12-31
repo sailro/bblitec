@@ -10,7 +10,6 @@ import {
     packagedGltfMeshPlan,
 } from "../src/gltf-mesh-plan.js";
 import { gltfNodeLights } from "../src/pinned-material-arms.js";
-import { gltfLoadPromise } from "../src/lowering/gltf/load-promise.js";
 import { GltfLowerer } from "../src/lowering/gltf/loader.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { LightLowerer } from "../src/lowering/light-lowerer.js";
@@ -22,7 +21,6 @@ import {
     readPackedGltfAttribute,
 } from "./gltf-mesh-fixture.js";
 import {
-    cppFunction,
     cppSection,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
@@ -346,29 +344,14 @@ test("native light transport preserves source worlds, registration aliases and n
     writeFileSync(
         file,
         `#include <bblite/runtime.hpp>
-#include <bblite/ts_runtime.hpp>
+#include <bblite/units/gltf_animation.hpp>
+#include <bblite/units/gltf_loader.hpp>
 #include <bit>
 #include <cassert>
 #include <fstream>
 namespace bbl {
 ${new LightLowerer(new LoweringContext()).lowerSpotCone().refresh}
-${gltfLoadPromise}
-${[
-    "ts::JsonValue required(",
-    "std::optional<ts::JsonValue> optional(",
-    "std::size_t unsigned_value(",
-    "template <typename Prepared, typename Compute> auto take_prepared(Prepared* prepared,",
-    "template <typename Prepared, typename Compute> auto take_prepared(std::vector<Prepared>* prepared,",
-    "struct AnimatedLightBinding {",
-    "struct PreparedGltfLight {",
-    "template <typename Accessors, typename ReadMatrix> PreparedGltfLight prepare_gltf_light(",
-]
-    .map(
-        (signature) =>
-            cppFunction(loader, signature) +
-            (signature.startsWith("struct") ? ";" : ""),
-    )
-    .join("\n")}
+using namespace gltf_detail;
 struct WorldView { std::string type = "VEC4"; int component_type = 5126; std::size_t count = 4; std::array<float, 16> matrix{}; };
 void check(const nlohmann::json& input) {
     const auto mesh_plan = ts::JsonValue::from_native(input.at("plan"));

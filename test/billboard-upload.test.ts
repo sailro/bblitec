@@ -13,6 +13,7 @@ import { lowerBillboardHandles } from "../src/lowering/sprite-handles.js";
 import { SpriteLowerer } from "../src/lowering/sprite-lowerer.js";
 import {
     cppFunction,
+    meshMaterialSceneOwners,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
@@ -81,6 +82,8 @@ test(
         }
         namespace bbl {
             ${handles.declarations}
+            ${cppFunction(core.source, "inline void mark_billboard_dirty(")}
+            ${cppFunction(core.source, "inline void resize_billboard_storage(")}
             ${lowerBillboardInstances(context)}
             ${handles.definitions}
             ${definitions}
@@ -246,7 +249,7 @@ test(
             );
         const definitions = [
             "std::array<double, 3> normalize_billboard_axis(",
-            "static void resize_billboard_storage(",
+            "inline void resize_billboard_storage(",
             "BillboardSystemHandle create_billboard_system(",
             "void set_billboard_alpha_to_coverage(",
             "void add_billboard_system(",
@@ -289,6 +292,7 @@ test(
             ${cppFunction(core.header, "inline double billboard_system_order(")}
         }
         namespace bbl {
+            ${meshMaterialSceneOwners()}
             ${lowerMeshMaterialSetter(context)}
             ${lifecycle}
             ${definitions}

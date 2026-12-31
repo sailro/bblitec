@@ -905,6 +905,7 @@ FileTexture load_ktx2_texture(Engine& engine, const std::string& path, bool srgb
             header: pinnedHeader(
                 [
                     "<bblite/runtime.hpp>",
+                    "<bblite/units/compressed_texture_api.hpp>",
                     "",
                     "<array>",
                     "<cstdint>",
@@ -914,33 +915,11 @@ FileTexture load_ktx2_texture(Engine& engine, const std::string& path, bool srgb
                     "<vector>",
                 ],
                 `
-/**
- * One row of the pinned GL-internal-format table
- * (src/texture/compressed-formats.ts), block-compression rows only.
- */
-struct CompressedFormatInfo {
-    std::uint32_t gl_internal_format;
-    std::string_view gpu_format;
-    std::uint32_t block_width;
-    std::uint32_t block_height;
-    std::uint32_t block_bytes;
-};
-
 inline constexpr std::array<CompressedFormatInfo, ${rows.length}>
     compressed_formats{{
 ${rowLiterals}
 }};
 
-/** getCompressedFormat: the row a KTX1 glInternalFormat names, or null. */
-const CompressedFormatInfo* compressed_format_for_gl(
-    std::uint32_t gl_internal_format);
-
-/** Views of the mip list recorded by the pinned parser at generation. */
-CompressedTexture read_compressed_texture(std::vector<std::uint8_t> container);
-/** Views of the mip list over an externally owned byte slice (zero-copy). */
-CompressedTexture read_compressed_texture(
-    std::shared_ptr<const void> owner,
-    std::span<const std::uint8_t> bytes);
 `,
             ),
             source: `// ${this.context.provenance(
@@ -984,14 +963,6 @@ ${(
 };
 
 } // namespace
-
-const CompressedFormatInfo* compressed_format_for_gl(
-    std::uint32_t gl_internal_format) {
-    for (const CompressedFormatInfo& row : compressed_formats) {
-        if (row.gl_internal_format == gl_internal_format) return &row;
-    }
-    return nullptr;
-}
 
 namespace {
 
@@ -1054,35 +1025,10 @@ FileTexture compressed_texture(
     return texture;
 }
 
-FileTexture load_compressed_texture(
-    Engine& engine,
-    const std::string& path,
-    bool invert_y) {
-    return compressed_texture(engine, pal::read_binary_file(path), invert_y);
-}
-
-FileTexture load_compressed_texture_variants(
-    Engine& engine,
-    const std::vector<std::string>& paths,
-    bool invert_y) {
-    if (paths.empty()) throw std::runtime_error("Compressed texture variants are empty.");
-    FileTexture texture = load_compressed_texture(engine, paths.front(), invert_y);
-    auto alternatives = std::make_shared<std::vector<CompressedTexture>>();
-    alternatives->reserve(paths.size() - 1);
-    for (std::size_t index = 1; index < paths.size(); ++index) {
-        auto candidate = upstream::read_compressed_texture(pal::read_binary_file(paths[index]));
-        if (candidate.width != texture.width || candidate.height != texture.height ||
-            (candidate.mips.size() > 1) != (texture.data.compressed.mips.size() > 1)) {
-            throw std::runtime_error("Compressed texture variants require matching dimensions and sampler rules.");
-        }
-        alternatives->push_back(std::move(candidate));
-    }
-    texture.data.compressed_alternatives = std::move(alternatives);
-    return texture;
-}
 ${ktx2 ? this.lowerKtx2Texture() : ""}
 
 } // namespace bbl
+#include <bblite/detail/compressed_texture_impl.inl>
 `,
         };
     }

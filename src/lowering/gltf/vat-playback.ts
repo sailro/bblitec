@@ -71,7 +71,7 @@ export function lowerGltfVatPlayback(context: LoweringContext): string {
                 node.operatorToken.kind === ts.SyntaxKind.BarBarToken &&
                 context.expressionMatchesShape(node.left, "group.frameRate")
             )
-                return `bbl::js::or_number(${numeric.expression(node.left)}, ${numeric.expression(node.right)})`;
+                return `bbl::js::number_or(${numeric.expression(node.left)}, ${numeric.expression(node.right)})`;
             return undefined;
         },
         statement(node, _numeric, indent) {

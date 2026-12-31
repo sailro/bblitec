@@ -92,6 +92,17 @@ void check_base_color_texture(Engine& engine) {
     assert(read(material, "baseColorTexture") == box_engine(first));
 }
 
+/** A `VatHandle | null` variable holds the handle, one object whatever boxes it. */
+void check_vat_handle() {
+    VatHandle first, second;
+    first.vat = std::make_shared<VatData>();
+    second.vat = std::make_shared<VatData>();
+    const Value held = box_engine(first);
+    assert(held == box_engine(first) && !(held == box_engine(second)));
+    assert(unbox_engine<VatHandle>(held, "a vat-handle").vat == first.vat);
+    assert(ir::detail::KeyHash{}(held) == ir::detail::KeyHash{}(box_engine(first)));
+}
+
 /** An emissive texture's presence composes: only the one the material holds is stored again. */
 void check_emissive_texture(Engine& engine) {
     MaterialRecord record;
@@ -502,6 +513,7 @@ int main() {
     StoredEngine engine(std::make_shared<Engine>());
     const auto reads = install_engine_object_reads(*engine);
     check_base_color_texture(*engine);
+    check_vat_handle();
     check_emissive_texture(*engine);
     check_material_families(*engine);
     check_plugins(*engine);

@@ -30,7 +30,9 @@ import {
     type WindowsBuildTools,
 } from "../src/development-tools.js";
 import { LoweringContext } from "../src/lowering/context.js";
+import { pinnedMatrixHeader } from "../src/lowering/pinned-matrix.js";
 import { pinnedVec3Header } from "../src/lowering/pinned-vec3.js";
+import { pinnedWorldTransformHeader } from "../src/lowering/pinned-world-transform.js";
 import { artifactPatchState } from "../src/patch-inventory.js";
 import {
     featureMacros,
@@ -53,6 +55,7 @@ import {
     sharedFixtureBuildCache,
     type FixtureCompile,
 } from "./native-fixture-cache.js";
+import { nativeUnitSource, unitNativeSources } from "./unit-native-sources.js";
 import { runCaptured } from "../src/tooling/logged-process.js";
 
 /** The development vcpkg install for `triplet` (the one scene builds link against). */
@@ -125,16 +128,36 @@ export function writePinnedDepthState(include: string): void {
     );
 }
 
-/** Isolate a namespace-level record, including its member implementations. */
+/**
+ * Isolate a namespace-level record, including its member implementations,
+ * read as `cppFunction` reads a function.
+ */
 export function cppRecord(source: string, signature: string): string {
-    const start = source.indexOf(signature);
-    const end = source.indexOf("\n};", start);
+    const units = source.includes(signature)
+        ? source
+        : unitNativeSources(source);
+    const start = units.indexOf(signature);
+    const end = units.indexOf("\n};", start);
     assert.ok(start >= 0 && end > start, signature);
-    return source.slice(start, end + 3);
+    return units.slice(start, end + 3);
 }
 
-/** Isolate an emitted declaration for a CPU fixture without changing its body. */
+/**
+ * Isolate a declaration of a lowered unit for a CPU fixture without changing
+ * its body, read from its native includes when the generated text has none.
+ */
 export function cppFunction(source: string, signature: string): string {
+    const found =
+        findCppFunction(source, signature) ??
+        findCppFunction(unitNativeSources(source), signature);
+    assert.ok(found, signature);
+    return found;
+}
+
+function findCppFunction(
+    source: string,
+    signature: string,
+): string | undefined {
     const pattern = signature
         .trim()
         .split(/(\s+)/)
@@ -177,7 +200,7 @@ export function cppFunction(source: string, signature: string): string {
         assert.equal(depth, 0);
         return source.slice(start, end);
     }
-    assert.fail(signature);
+    return undefined;
 }
 
 /**
@@ -200,6 +223,16 @@ export function cppDeclaration(source: string, signature: string): string {
         from = source.indexOf(signature, from + signature.length);
     }
     assert.fail(signature);
+}
+
+/** The registration of the scenes a mesh's material setter reaches, which lowered setters call. */
+export function meshMaterialSceneOwners(): string {
+    const unit = nativeUnitSource("units/scene_core.hpp");
+    return ["insert", "erase"]
+        .map((verb) =>
+            cppFunction(unit, `inline void ${verb}_mesh_material_scene(`),
+        )
+        .join("\n");
 }
 
 /**
@@ -1847,6 +1880,8 @@ export function writeFixtureHeaders(
     mkdirSync(directory, { recursive: true });
     for (const [file, text] of Object.entries(headers)) {
         const path = join(directory, file);
+        // Suites that run at once share a folder: a file already right stays untouched.
+        if (existsSync(path) && readFileSync(path, "utf8") === text) continue;
         mkdirSync(dirname(path), { recursive: true });
         writeFileSync(path, text);
     }
@@ -1859,6 +1894,16 @@ export function pinnedVec3HeaderFlag(): string {
         "bblite/upstream/pinned_vec3.hpp": pinnedVec3Header(
             new LoweringContext(),
         ),
+    })}`;
+}
+
+/** The include flag of a fixture program whose native units read the pinned matrix headers. */
+export function pinnedTransformHeadersFlag(): string {
+    const context = new LoweringContext();
+    return `/I${writeFixtureHeaders("native-fixture-transforms", {
+        "bblite/upstream/pinned_matrix.hpp": pinnedMatrixHeader(context),
+        "bblite/upstream/pinned_world_transform.hpp":
+            pinnedWorldTransformHeader(context),
     })}`;
 }
 

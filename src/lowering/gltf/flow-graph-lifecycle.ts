@@ -507,10 +507,7 @@ export function lowerGltfFlowGraphLifecycle(context: LoweringContext): string {
             },
         },
     );
-    return `using FlowGraphRuntimes = js::Array<std::shared_ptr<FlowGraphRuntime>>;
-using FlowGraphFactory = std::shared_ptr<FlowGraphRuntime> (*)(Engine&, AssetHandle);
-struct FlowGraphAttachmentState { bool removed = false; FlowGraphRuntimes active; };
-// ${context.provenance(cleanupModule, "_registerAssetContainerSceneCleanup")}
+    return `// ${context.provenance(cleanupModule, "_registerAssetContainerSceneCleanup")}
 void register_flow_asset_cleanup(AssetRecord& container, Scene& scene, js::Callback<void()> cleanup) {
 ${cleanupBody}
 }

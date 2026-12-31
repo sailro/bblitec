@@ -21,9 +21,11 @@ import { importPinnedModule } from "../src/pinned-shader-composer.js";
 import { UpstreamSourceStore } from "../src/upstream-source.js";
 import {
     cppFunction,
+    cppRecord,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
+import { nativeUnitSource } from "./unit-native-sources.js";
 
 const CAMERA = "src/gizmo/camera-gizmo.ts";
 const LIGHT = "src/gizmo/light-gizmo.ts";
@@ -445,9 +447,10 @@ function geometryHeader(context: LoweringContext): string {
 #include <cmath>
 #include <limits>
 namespace bbl {
+${cppRecord(nativeUnitSource("units/gizmo.hpp"), "struct GizmoHemisphereGeometry {")}
 ${pinnedGizmoGeometry(context, { camera: true, light: true })}
 ${pinnedGizmoFollowGeometry(context, { camera: true, light: true, editing: true })}
-struct BoundingBoxBounds { Vec3d min, max, centre, size; };
+${cppRecord(nativeUnitSource("units/bounding_box_gizmo.hpp"), "struct BoundingBoxBounds {")}
 ${pinnedGizmoBoundsGeometry(context)}
 }
 `;
@@ -696,7 +699,7 @@ Scene& utility_layer_scene(Engine&, UtilityLayerHandle) { return fixture_scene; 
 std::shared_ptr<PointerDragDispatcher> create_pointer_drag_dispatcher(Engine&, UtilityLayerHandle, bool) { return {}; }
 js::Callback<void()> register_pointer_drag(const std::shared_ptr<PointerDragDispatcher>&, PointerDragHandle) { return []() {}; }
 ${cppFunction(pointer, "void initialize_pointer_gizmo(")}
-${cppFunction(pointer, "void pointer_drag_hover(")}
+${cppFunction(nativeUnitSource("detail/pointer_drag_impl.inl"), "void pointer_drag_hover(")}
 }
 int main() {
     bbl::Engine engine;

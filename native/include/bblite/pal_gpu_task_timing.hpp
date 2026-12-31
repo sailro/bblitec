@@ -160,6 +160,34 @@ struct GpuTaskTimer {
     }
 };
 
+// Transport readiness replaces mapAsync resumption. Completion and error
+// policy is the pin's lowered continuation and runs on the owning realm.
+inline void GpuTaskTimer::poll() {
+    for (std::size_t index = 0; !disposed && index < pending_readbacks.size();) {
+        std::optional<std::vector<std::uint64_t>> raw;
+        std::optional<std::string> error;
+        try {
+            raw = pending_readbacks[index].readback->poll();
+        } catch (const std::exception& failure) {
+            error = failure.what();
+        }
+        if (!raw && !error) {
+            ++index;
+            continue;
+        }
+        auto pending = std::move(pending_readbacks[index]);
+        pending_readbacks.erase(pending_readbacks.begin() + static_cast<std::ptrdiff_t>(index));
+        if (raw) {
+            try {
+                complete_readback(pending, *raw);
+            } catch (const std::exception& failure) {
+                fail_readback(pending, failure.what());
+            }
+        } else
+            fail_readback(pending, *error);
+    }
+}
+
 /** `GpuFrameTimer`: the frame's query pair and its in-flight readbacks. */
 struct GpuFrameTimer {
     std::shared_ptr<GpuTimestampQuerySet> query_set;

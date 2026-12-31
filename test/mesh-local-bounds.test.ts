@@ -1,4 +1,3 @@
-import assert from "node:assert/strict";
 import test from "node:test";
 import { LoweringContext } from "../src/lowering/context.js";
 import { EnvironmentLowerer } from "../src/lowering/environment-lowerer.js";
@@ -8,9 +7,11 @@ import { doubleLiteral } from "../src/cpp-literals.js";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
 import {
     cppFunction,
+    cppRecord,
     optionalNativeFixtureTools,
     runGeneratedProgram,
 } from "./native-fixture.js";
+import { nativeUnitSource } from "./unit-native-sources.js";
 
 const tools = optionalNativeFixtureTools(false);
 
@@ -51,8 +52,6 @@ test(
         const scene = new SceneLowerer(context).lowerCore({
             geometryAccess: true,
         }).source;
-        const start = environment.indexOf("struct SceneSize");
-        assert.ok(start >= 0);
         runGeneratedProgram(
             tools!,
             "mesh-local-bounds",
@@ -67,8 +66,11 @@ std::array<float, 16> mesh_world_matrix(const Engine&, const MeshRecord&) {
 }
 }
 namespace bbl {
+${cppRecord(nativeUnitSource("units/world_bounds.hpp"), "struct WorldAabbMesh {")}
+${cppFunction(nativeUnitSource("units/world_bounds.hpp"), "inline void read_thin_instance_world_bounds(")}
+${cppFunction(nativeUnitSource("units/world_bounds.hpp"), "inline WorldAabbMesh world_aabb_mesh(")}
 ${lowerWorldAabbHelpers(context, { emptyAccumulator: true })}
-struct SceneSize { double ground_size; double skybox_size; std::array<double, 3> root_position; };
+${cppRecord(nativeUnitSource("units/environment.hpp"), "struct SceneSize {")}
 ${cppFunction(environment, "SceneSize compute_scene_size(")}
 ${cppFunction(scene, "js::Nullable<js::Array<double>> mesh_bound_min_array(")}
 }

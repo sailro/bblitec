@@ -5,14 +5,8 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import ts from "typescript";
 import { LoweringContext } from "../src/lowering/context.js";
-import { GltfLowerer } from "../src/lowering/gltf/loader.js";
-import {
-    gltfSamplerDeclarations,
-    lowerGltfSamplers,
-} from "../src/lowering/gltf/sampler-resolver.js";
+import { lowerGltfSamplers } from "../src/lowering/gltf/sampler-resolver.js";
 import { lowerGltfDefaultSampler } from "../src/lowering/gltf/sampler-mapping.js";
-import { gltfMaterialValueRuntime } from "../src/lowering/gltf/material-value-runtime.js";
-import { lowerGltfMaterialTextures } from "../src/lowering/gltf/material-textures.js";
 import {
     transpileCommonJs,
     createJavaScriptFunction,
@@ -20,7 +14,6 @@ import {
 import { pinnedSamplerKey } from "../src/lowering/sampler-pool.js";
 import { doctoredContext } from "./doctored-store.js";
 import {
-    cppFunction,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
@@ -201,17 +194,10 @@ test("glTF sampler lookup, descriptors and sharing execute the pinned source", (
     writeFileSync(
         file,
         `#include <bblite/runtime.hpp>
-        #include <bblite/ts_runtime.hpp>
+        #include <bblite/units/gltf_materials.hpp>
         #include <fstream>
         namespace bbl {
-            using JsonArray = ts::JsonValue::Array;
-            using GltfMaterialImage = std::shared_ptr<int>;
-            ${cppFunction(new GltfLowerer(contexts[0]!).lowerLoaderAdapter().source, "std::optional<ts::JsonValue> optional(")}
-            ${gltfSamplerDeclarations}
-            struct GltfPbrObject;
-            ${cppFunction(lowerGltfMaterialTextures(contexts[0]!), "struct GltfTextureIdentity {")};
-            ${cppFunction(lowerGltfMaterialTextures(contexts[0]!), "struct GltfMaterialTexture {")};
-            ${gltfMaterialValueRuntime}
+            using namespace gltf_detail;
             ${contexts
                 .map(
                     (context, variant) => `namespace variant${variant} {

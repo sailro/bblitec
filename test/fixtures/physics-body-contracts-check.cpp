@@ -2,6 +2,7 @@
 #include <cassert>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 
 using namespace bbl::pal;
 
@@ -170,6 +171,49 @@ void velocities(PhysicsBodyHandle body) {
     std::cout << ']';
 }
 
+/** The pose and velocities a body keeps through writes Havok refuses. */
+void check_refused_writes() {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const auto body =
+        make_body(physics_shape_create_sphere({0, 0, 0}, .5), PhysicsMotionType::simulated);
+    physics_body_set_transform(body, {{1, 2, 3}, {0, 0, 0, 1}});
+    physics_body_set_linear_velocity(body, {4, 5, 6});
+    physics_body_set_angular_velocity(body, {1, 2, 3});
+    const auto lanes = [](const auto& values) {
+        for (const double value : values)
+            std::cout << value << ',';
+    };
+    std::cout << ",\"refused\":[";
+    for (const PhysicsTransform& pose :
+         {PhysicsTransform{{nan, 0, 0}, {0, 0, 0, 1}}, PhysicsTransform{{1e39, 0, 0}, {0, 0, 0, 1}},
+          PhysicsTransform{{0, 0, 0}, {0, nan, 0, 1}}}) {
+        std::cout << physics_body_set_transform(body, pose) << ','
+                  << physics_body_set_target_transform(body, pose) << ',';
+        lanes(physics_body_get_transform(body).position);
+        lanes(physics_body_get_transform(body).rotation);
+    }
+    physics_body_set_linear_velocity(body, {nan, 0, 0});
+    physics_body_set_angular_velocity(body, {0, 1e39, 0});
+    physics_body_apply_impulse(body, {0, 0, 0}, {nan, 0, 0});
+    physics_body_apply_impulse(body, {nan, 0, 0}, {1, 0, 0});
+    physics_body_set_mass_properties(body, {{0, 0, 0}, nan, {1, 1, 1}});
+    lanes(physics_body_get_linear_velocity(body));
+    lanes(physics_body_get_angular_velocity(body));
+    std::cout << physics_body_get_mass_properties(body).mass << ',';
+    for (const double w : {0., .9, .9994, 1.0006, .9996}) {
+        std::cout << physics_body_set_transform(body, {{7, 8, 9}, {0, 0, 0, w}}) << ',';
+        lanes(physics_body_get_transform(body).position);
+    }
+    for (const std::array<double, 4>& rotation :
+         {std::array{0., 0., 0., 2.}, std::array{.7071, 0., 0., .7071},
+          std::array{.70710678, 0., 0., .70710678}, std::array{0., 1.000002, 0., 0.},
+          std::array{0., 1.000003, 0., 0.}, std::array{1.000001, 0., 0., 0.},
+          std::array{1.000002, 0., 0., 0.}, std::array{0., 0., 1.000002, 0.},
+          std::array{.6, 0., .8, 0.}, std::array{.01, 0., 0., 1.}, std::array{.03, 0., 0., 1.}})
+        std::cout << physics_body_set_target_transform(body, {{0, 0, 0}, rotation}) << ',';
+    std::cout << "0]";
+}
+
 int main() {
     check_mass_frame();
     check_filters();
@@ -282,5 +326,7 @@ int main() {
         }
         std::cout << ']';
     }
-    std::cout << "]}\n";
+    std::cout << ']';
+    check_refused_writes();
+    std::cout << "}\n";
 }

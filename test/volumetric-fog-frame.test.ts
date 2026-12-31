@@ -7,11 +7,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
 import { createRecordingDevice } from "../src/recording-device.js";
+import { optionalNativeFixtureTools } from "./native-fixture.js";
 import {
-    optionalNativeFixtureTools,
-    runGeneratedProgram,
-} from "./native-fixture.js";
-import { CAMERA, fogSource, IDENTITY } from "./volumetric-fog-fixture.js";
+    CAMERA,
+    fogSource,
+    IDENTITY,
+    runFogProgram,
+} from "./volumetric-fog-fixture.js";
 
 const nativeTools = optionalNativeFixtureTools(false);
 
@@ -273,7 +275,7 @@ test(
     async () => {
         assert.ok(nativeTools);
         for (const kinds of [["point", "spot"], ["directional"]] as const) {
-            const output = runGeneratedProgram(
+            const output = runFogProgram(
                 nativeTools,
                 `volumetric-fog-lights-${kinds.join("-")}`,
                 `${fogSource()}
@@ -330,7 +332,7 @@ test(
     { skip: !nativeTools },
     () => {
         assert.ok(nativeTools);
-        const output = runGeneratedProgram(
+        const output = runFogProgram(
             nativeTools,
             "volumetric-fog-reuse",
             `${fogSource()}
@@ -732,7 +734,7 @@ test(
     async () => {
         assert.ok(nativeTools);
         const pinned = await pinVolumeFrames();
-        const output = runGeneratedProgram(
+        const output = runFogProgram(
             nativeTools,
             "volumetric-fog-volumes",
             `${fogSource(pinned.projection)}
@@ -869,7 +871,7 @@ test(
             [0, -2, 0],
             [3, -4, 12],
         ];
-        const output = runGeneratedProgram(
+        const output = runFogProgram(
             nativeTools,
             "volumetric-fog-radiance",
             `${fogSource()}
@@ -976,7 +978,7 @@ test(
     { skip: !nativeTools },
     () => {
         assert.ok(nativeTools);
-        const output = runGeneratedProgram(
+        const output = runFogProgram(
             nativeTools,
             "volumetric-fog-release",
             `${fogSource()}

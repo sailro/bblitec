@@ -154,65 +154,6 @@ export function lowerVatBake(context: LoweringContext): {
     return {
         includes: ["bblite/pinned_records.hpp", ...model.includes],
         source: `
-/** \`mesh.skeleton\`: the live palette the mesh renders from. */
-struct VatSkeletonView {
-    double bone_count = 0.0;
-};
-
-struct VatMeshView {
-    Engine* engine = nullptr;
-    MeshHandle mesh{};
-    [[nodiscard]] const MeshRecord& record() const { return handle_at(engine->meshes, mesh); }
-    [[nodiscard]] js::Nullable<VatSkeletonView> skeleton() const {
-        const MeshRecord& target = record();
-        if (!target.skinned || target.has_vat) return {};
-        return VatSkeletonView{static_cast<double>(target.bone_matrices.size())};
-    }
-};
-
-struct VatGroupView {
-    Engine* engine = nullptr;
-    AnimationGroupHandle group{};
-    [[nodiscard]] const AnimationGroupRecord& record() const {
-        return handle_at(engine->animation_groups, group);
-    }
-    [[nodiscard]] const AssetRecord* asset() const {
-        const std::uint32_t index = record().asset;
-        return index < engine->assets.size() ? &engine->assets[index] : nullptr;
-    }
-    /** \`goToFrameCpu\`: seeks without publishing the live palette. */
-    void go_to_frame_cpu(double frame) const { asset()->animation_cpu_go_to_frame(record().clip, frame); }
-};
-
-/** The skeleton binding a group drives a mesh through: its CPU palette. */
-struct VatBindingView {
-    const AssetRecord* asset = nullptr;
-    MeshHandle mesh{};
-    double bone_count = 0.0;
-    [[nodiscard]] js::F32Array bone_matrices() const {
-        const std::vector<std::array<float, 16>> palette = asset->animation_bone_palette(mesh);
-        js::F32Array lanes(palette.size() * 16u);
-        for (std::size_t bone = 0; bone < palette.size(); ++bone)
-            std::copy(palette[bone].begin(), palette[bone].end(), lanes.data() + bone * 16u);
-        return lanes;
-    }
-    [[nodiscard]] js::F32Array inverse_bind_matrices() const {
-        throw std::runtime_error("bakeVat captureBoneOrigins is not supported.");
-    }
-};
-
-js::Nullable<VatBindingView> vat_binding_of(const VatGroupView& group, const VatMeshView& target) {
-    const AssetRecord* const asset = group.asset();
-    if (!target.skeleton() || !asset || !asset->animation_has_skeleton ||
-        !asset->animation_has_skeleton(target.mesh))
-        return {};
-    if (!asset->animation_cpu_go_to_frame || !asset->animation_bone_palette)
-        throw std::runtime_error(
-            "CPU-only animation evaluation is unavailable for this animation controller");
-    return VatBindingView{asset, target.mesh,
-        static_cast<double>(asset->animation_bone_palette(target.mesh).size())};
-}
-
 ${structs}
 ${declarations}
 ${definitions}

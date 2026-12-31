@@ -3,9 +3,11 @@ import { LoweringContext } from "../src/lowering/context.js";
 import { renderTaskShaderPacketOwnersCpp } from "../src/lowering/render-task-mesh-refresh.js";
 import { lowerShaderUniformSnapshot } from "../src/lowering/shader-uniforms.js";
 import {
+    cppFunction,
     optionalNativeFixtureTools,
     runGeneratedProgram,
 } from "./native-fixture.js";
+import { nativeUnitSource } from "./unit-native-sources.js";
 
 test("explicit shader packets retain source ownership and publish refreshed replacements atomically", (t) => {
     const tools = optionalNativeFixtureTools(false);
@@ -99,6 +101,7 @@ test("cached uniform writes upload only the slots whose version moved", (t) => {
 #include <cassert>
 #include <cstring>
 namespace bbl {
+${cppFunction(nativeUnitSource("units/material_shader.hpp"), "inline void copy_shader_uniform_slot(")}
 ${lowerShaderUniformSnapshot(new LoweringContext())}
 }
 int main() {

@@ -531,7 +531,7 @@ export function emitEngineRead(
         const rec = recordAt(`${engine()}.meshes`, object.cpp);
         if (name === "vat") {
             return {
-                cpp: `(${rec}.has_vat ? bbl::ir::box_engine(bbl::ir::MeshVat{${object.cpp}}) : bbl::ir::Value())`,
+                cpp: `(${rec}.vat ? bbl::ir::box_engine(bbl::ir::MeshVat{${object.cpp}}) : bbl::ir::Value())`,
                 value: true,
             };
         }

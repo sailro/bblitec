@@ -176,7 +176,10 @@ export function floatingOriginStructs(context: LoweringContext): string {
  * member read goes through `physics_region`, which refuses a missing region
  * the way the pin's own read of `undefined.origin` throws.
  */
-function regionMembers(pinned: string, cpp: string): [string, PinnedBinding][] {
+export function regionMembers(
+    pinned: string,
+    cpp: string,
+): [string, PinnedBinding][] {
     const record = `physics_region(${cpp})`;
     return [
         [pinned, { cpp, type: "opaque", absentCpp: `${cpp} == nullptr` }],
@@ -812,7 +815,10 @@ function declaration(
         ts.isCallExpression(initializer) &&
         solverCall(initializer)?.name === "HP_Body_SetQTransform"
     ) {
-        return [`${indent}${lowerer.expression(initializer)};`];
+        bind([[name, { cpp: name, type: "bool" }]]);
+        return [
+            `${indent}const bool ${name} = ${lowerer.expression(initializer)};`,
+        ];
     }
     // `const linVel = linearVelocity ?? hknp.HP_Body_GetLinearVelocity(handle)[1];`
     if (
@@ -1315,14 +1321,8 @@ export function floatingOriginFunctionsCpp(
                 },
             ],
             {
-                type: "void",
-                value: (lowerer, expression) => {
-                    if (!expression) return "";
-                    const returned = context.unwrapExpression(expression);
-                    return sameSource(returned, "result")
-                        ? ""
-                        : lowerer.expression(returned);
-                },
+                type: "bool",
+                value: (lowerer, expression) => lowerer.expression(expression!),
             },
             "*world.engine",
             {
@@ -1681,37 +1681,6 @@ ${parts.declaration} {
 ${parts.body}
 }`;
 }
-
-/** The node setters the two sync directions write through. */
-export const floatingOriginNodeSettersCpp = `/**
- * A region the pin reads a member off. A body created before the world
- * enabled floating origin names none, and the pin's read of \`undefined\`
- * throws there.
- */
-PhysicsRegion& physics_region(const std::shared_ptr<PhysicsRegion>& region) {
-    if (!region) {
-        throw std::runtime_error(
-            "A floating-origin body names no region: it was created before "
-            "enableHavokFloatingOrigin.");
-    }
-    return *region;
-}
-
-/**
- * The pin's \`node.position.set(...)\` and \`node.rotationQuaternion.set(...)\`,
- * on whichever arena the body's node lives in. A native record stores its
- * quaternion at float width.
- */
-void set_physics_node_position(Engine& engine, PhysicsNodeRef node, Vec3d position) {
-    PhysicsNodePose pose = physics_node_pose(engine, node);
-    write_node_pose(engine, node, position, pose.rotation);
-}
-
-void set_physics_node_rotation(Engine& engine, PhysicsNodeRef node, double x, double y, double z, double w) {
-    PhysicsNodePose pose = physics_node_pose(engine, node);
-    write_node_pose(engine, node, pose.position,
-                    Vec4{static_cast<float>(x), static_cast<float>(y), static_cast<float>(z), static_cast<float>(w)});
-}`;
 
 /** Where the header's `PhysicsBody` needs the region record declared. */
 export const floatingOriginForwardDeclaration = "struct PhysicsRegion;\n";

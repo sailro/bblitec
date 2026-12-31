@@ -244,6 +244,7 @@ test("material output publication and captured draw identity follow source frame
         integrated,
         `#include "renderer-plan.hpp"
     #include <bblite/js_data.hpp>
+    #include <bblite/units/pbr_material_groups.hpp>
     #include <bblite/upstream/light_kinds.hpp>
     #include <cassert>
     #include <iostream>

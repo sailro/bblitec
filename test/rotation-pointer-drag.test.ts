@@ -10,9 +10,11 @@ import { pinnedWorldTransformHeader } from "../src/lowering/pinned-world-transfo
 import { lowerRotationPointerDrag } from "../src/lowering/rotation-pointer-drag-lowerer.js";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
 import {
+    cppRecord,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
+import { nativeUnitSource } from "./unit-native-sources.js";
 
 const tools = optionalNativeFixtureTools();
 test(
@@ -42,6 +44,7 @@ test(
 #include "pinned_vec3.hpp"
 #include "pinned_world_transform.hpp"
 namespace bbl {
+${cppRecord(nativeUnitSource("units/mat4_decompose.hpp"), "struct PinnedQuat {")}
 ${new GizmoLowerer(context, ["gizmo:plane-rotation"])["mathHelpers"]()}
 namespace upstream {
 std::array<float,16> mesh_world_matrix(Engine&, const MeshRecord&) { return {1,0,0,0,0,1,0,0,0,0,1,0,2,3,4,1}; }

@@ -113,6 +113,8 @@ export interface NodeParticleSprite2DEmit extends NodeParticleRegistrationEmit {
     exact: boolean;
     /** Frozen simulation whose shared sprite-sheet cells remain live. */
     retainFrozen?: true;
+    /** Scene code reaches the binding's bridges. */
+    bridges?: true;
     /**
      * `options.autoStart ?? true`: whether the registrar starts each
      * system. The frozen registrar replays it in the driver; the live one
@@ -735,27 +737,15 @@ export class NodeParticleLowerer {
         if (sprite2d.length > 0) {
             this.assertSprite2dDefaults();
         }
-        // The live half: every system a live binding walks is lowered from
-        // its graph, and the registrar for such a binding is the pin's own
-        // per-frame animate-and-sync rather than a one-time fill.
+        // The live half: every system a binding animates is lowered from its
+        // graph, and simulated by the pin's own per-frame animate-and-sync
+        // rather than filled once.
         const liveSystems = systems.filter((entry) => entry.live);
-        const liveRequests = new Set<number>();
-        sprite2d.forEach((binding, request) => {
-            const walked = binding.systems.map(nodeParticleKey);
-            const live = walked.filter((key) =>
-                liveSystems.some(
-                    (entry) => nodeParticleKey(entry.bake) === key,
-                ),
-            );
-            if (live.length === 0) return;
-            if (live.length !== walked.length) {
-                throw new Error(
-                    "A pure-2D node-particle binding walks both live and " +
-                        `frozen systems; the registrar takes one kind.${refusalSite}`,
-                );
-            }
-            liveRequests.add(request);
-        });
+        const simulated = new Set(
+            liveSystems
+                .map((entry) => nodeParticleKey(entry.bake))
+                .filter((key) => hooked.has(key)),
+        );
         const liveLowerer = new NodeParticleLiveLowerer(this.context);
         const nativeSystems = systems.filter(
             (entry) => entry.live || entry.continuation,
@@ -787,19 +777,19 @@ export class NodeParticleLowerer {
                 ? this.frozenSectionCpp(systems, sprite2d, lowered)
                 : undefined;
         const live =
-            liveRequests.size > 0
-                ? liveSimulationsCpp(lowered, sprite2d, liveRequests)
+            simulated.size > 0
+                ? liveSimulationsCpp(lowered, sprite2d, simulated)
                 : undefined;
         const registration =
             sprite2d.length > 0
                 ? particleSprite2DRegistration(
                       this.context,
-                      sprite2d.map((binding, request) => ({
+                      sprite2d.map((binding) => ({
                           ...binding,
                           retained: !!binding.retainFrozen,
                           systems: binding.systems.map((entry) => ({
                               ...entry,
-                              ...(liveRequests.has(request)
+                              ...(simulated.has(nodeParticleKey(entry))
                                   ? { simulation: simulationSymbol(entry) }
                                   : {}),
                           })),
@@ -819,57 +809,17 @@ export class NodeParticleLowerer {
 
 // ${provenance}
 #include <bblite/runtime.hpp>
+#include <bblite/units/node_particles_api.hpp>
 ${frozen || native ? "#include <bblite/js_data.hpp>\n" : ""}\
 
 namespace bbl::upstream {
 
-${
-    !billboard
-        ? ""
-        : `/**
- * The billboard createParticleBillboard builds for one frozen node-particle
- * system: the pin's grid atlas over the texture the graph loaded, at the
- * buffer's capacity, on the blend its mode selects.
- */
-BillboardSystemHandle create_node_particle_billboard(
-    Engine& engine,
-    int set_index,
-    int system_index);
-
-/**
- * syncParticleBillboard over the baked buffer: one
- * addBillboardSpriteIndex per live particle, in buffer order.
- */
-void sync_node_particle_billboard(
-    Engine& engine,
-    int set_index,
-    int system_index,
-    BillboardSystemHandle billboard);`
-}
-${
-    !registered
-        ? ""
-        : `
-/**
- * registerNodeParticleSet over a set the scene froze: one billboard per
- * system, in \`set.systems\` order, each synced once and added to the scene.
- *
- * The pin's per-frame callback animates and re-synchronizes, and both are
- * the identity here: generation measured a further step against the baked
- * state and refused the registration when anything moved.
- */
-void register_node_particle_set(
-    Engine& engine,
-    Scene& scene,
-    int request);
-`
-}
-${registration?.header ?? ""}${native?.header ?? ""}${frozen?.header ?? ""}
 }  // namespace bbl::upstream
 `,
             source: `// ${provenance}
 #include <bblite/pal.hpp>
 #include <bblite/pal_image.hpp>
+#include <bblite/units/node_particles.hpp>
 ${
     billboard
         ? `#include <bblite/upstream/billboard_system.hpp>
@@ -893,6 +843,7 @@ ${(registration?.includes ?? []).map((path) => `#include <${path}>\n`).join("")}
 #include <vector>
 
 namespace bbl::upstream {
+using namespace node_particles_detail;
 namespace {
 
 ${particleRenderColumnsDeclaration()}
@@ -1024,14 +975,6 @@ ${
     !registered
         ? ""
         : `
-/** Which systems one registerNodeParticleSet call walked, as it walked them. */
-struct RegisteredSystem {
-    int request;
-    int set_index;
-    int system_index;
-    bool auto_start;
-};
-
 const RegisteredSystem registered_systems[] = {
 ${registrations
     .flatMap((binding, request) =>
@@ -1203,7 +1146,6 @@ ${registration?.source ?? ""}`,
         bindings: readonly NodeParticleSprite2DEmit[],
         lowered: ReadonlyMap<string, LoweredLiveSystem>,
     ): {
-        header: string;
         state: string;
         publicFunctions: string;
     } {
@@ -1249,21 +1191,7 @@ ${registration?.source ?? ""}`,
         ${columns.length > 0 ? `std::span<const FrozenColumn>(${prefix}_columns)` : "std::span<const FrozenColumn>{}"}, false, 0, 0, {}, ${continuation ? `&runtime_${bake.set}_${bake.system}` : "nullptr"}},`;
         });
         return {
-            header: `
-void set_frozen_node_particle_sheet(
-    int set, int system, double width, double height, bbl::js::I32Array cells);
-double node_particle_frozen_capacity(int set, int system);
-double node_particle_frozen_alive(int set, int system);
-bbl::js::Nullable<double> node_particle_frozen_column(
-    int set, int system, const char* column, double index);
-void write_node_particle_column(int set, int system, const char* column, double index, double value);
-`,
             state: `
-struct FrozenColumn {
-    std::string_view name;
-    std::span<const double> values;
-};
-
 struct FrozenRuntime {
     ParticleOps simulation;
     double (*read)(std::string_view, std::size_t);
@@ -1364,7 +1292,6 @@ void write_node_particle_column(int set, int system, const char* column, double 
         systems: readonly NodeParticleSystemEmit[],
         lowered: ReadonlyMap<string, LoweredLiveSystem>,
     ): {
-        header: string;
         anonymous: string;
         publicFunctions: string;
         frameMs: string;
@@ -1541,17 +1468,6 @@ void write_node_particle_column(int set, int system, const char* column, double 
             return `    {${entry.bake.set}, ${entry.bake.system}, &${ops}::init, &${ops}::start, &${ops}::stop, &${ops}::animate, &${ops}::scalar, &${ops}::alive, &${ops}::capacity, &${ops}::started, &${ops}::disposed, &${ops}::sync},`;
         });
         return {
-            header: `
-/** The provider wrapper samples immediately; each started frame samples again. */
-std::array<float, 16> sample_node_particle_emitter(const bbl::js::Callback<bbl::js::F32Array()>& provider);
-void initialize_native_node_particle_set(int set, const bbl::js::Callback<bbl::js::F32Array()>& provider, const std::array<float, 16>& snapshot);
-void start_native_node_particle_system(int set, int system);
-void stop_native_node_particle_system(int set, int system);
-void animate_native_node_particle_system(int set, int system, double ratio);
-void set_native_node_particle_scalar(int set, int system, const char* name, double value);
-double native_node_particle_alive(int set, int system);
-double native_node_particle_capacity(int set, int system);
-`,
             anonymous: `
 // Live particle sheets are outside the admitted live graph surface.
 template <typename State>
@@ -1588,20 +1504,6 @@ struct NativeParticleOps {
     }
 };
 
-struct NativeParticleSystem {
-    int set;
-    int system;
-    void (*init)(const bbl::js::Callback<bbl::js::F32Array()>&, const std::array<float, 16>&);
-    void (*start)();
-    void (*stop)();
-    void (*animate)(double);
-    void (*scalar)(const char*, double);
-    double (*alive)();
-    double (*capacity)();
-    bool (*started)();
-    bool (*disposed)();
-    void (*sync)(Engine&, BillboardSystemHandle);
-};
 const NativeParticleSystem native_particle_systems[] = {
 ${rows.join("\n")}
 };
@@ -1818,29 +1720,23 @@ function simulationSymbol(entry: { set: number; system: number }): string {
 }
 
 /**
- * The simulations the live pure-2D bindings walk, each lowered by
+ * The live simulations the pure-2D bindings walk, each lowered by
  * `NodeParticleLiveLowerer` into its own namespace.
  */
 function liveSimulationsCpp(
     lowered: ReadonlyMap<string, LoweredLiveSystem>,
     sprite2d: readonly NodeParticleSprite2DEmit[],
-    liveRequests: ReadonlySet<number>,
+    simulated: ReadonlySet<string>,
 ): string {
-    const rows = new Map<string, string>();
-    sprite2d.forEach((binding, request) => {
-        if (!liveRequests.has(request)) return;
-        for (const entry of binding.systems) {
-            const system = lowered.get(nodeParticleKey(entry));
-            if (!system)
-                throw new Error(
-                    `No live lowering for node-particle system ${nodeParticleKey(entry)}.`,
-                );
-            rows.set(
+    const rows = new Map(
+        sprite2d
+            .flatMap((binding) => binding.systems)
+            .filter((entry) => simulated.has(nodeParticleKey(entry)))
+            .map((entry) => [
                 simulationSymbol(entry),
-                `live_simulation<${system.namespace}::state>`,
-            );
-        }
-    });
+                `live_simulation<${lowered.get(nodeParticleKey(entry))!.namespace}::state>`,
+            ]),
+    );
     return `
 /** One lowered system's operations, over the state its namespace's accessor owns. */
 template <auto state>

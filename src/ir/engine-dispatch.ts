@@ -119,13 +119,13 @@ export type StoreSpelling =
           readonly height: number;
           readonly indices: IrExpression;
       }
-    /** A live pure-2D bridge's simulated count, read whole (`particleSprite2DAliveCpp`). */
+    /** A pure-2D bridge's simulated count, read whole (`particleSprite2DAliveCpp`). */
     | {
           readonly kind: "particle-2d-alive";
           readonly request: number;
           readonly bridge: number;
       }
-    /** A live pure-2D bridge's origin lane (`particleSprite2DOriginCpp`). */
+    /** A pure-2D bridge's origin lane (`particleSprite2DOriginCpp`). */
     | {
           readonly kind: "particle-2d-origin";
           readonly request: number;

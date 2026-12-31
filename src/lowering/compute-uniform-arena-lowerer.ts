@@ -166,7 +166,7 @@ function scope(
                     "Number(task.engine._device.limits.minUniformBufferOffsetAlignment) || 1",
                 )
             )
-                return `js::or_number(${lowerer.expression(node.left)}, ${lowerer.expression(node.right)})`;
+                return `js::number_or(${lowerer.expression(node.left)}, ${lowerer.expression(node.right)})`;
             if (
                 ts.isElementAccessExpression(node) &&
                 context.expressionMatchesShape(node.expression, "arenas")

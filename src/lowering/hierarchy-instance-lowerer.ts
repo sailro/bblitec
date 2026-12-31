@@ -200,11 +200,6 @@ export function lowerHierarchyInstanceOperations(
     );
     return `// ${context.provenance(modulePath, "writeBindingMatrix,markMatrixDirty,assertActiveIndex,setHierarchyInstanceCount,addHierarchyInstance,setHierarchyInstanceMatrix,removeHierarchyInstance")}
 ${multiply}
-// A typed-array handle copy retains its view identity, including for const or temporary receivers.
-static js::F32Array copy_hierarchy_binding_matrices(js::F32Array matrices, double target, double start, double end) {
-    js::array_copy_within(matrices, target, start, end);
-    return matrices;
-}
 void write_hierarchy_binding_matrix(HierarchyInstancePoolRecord& pool, HierarchyInstancePoolBinding binding, double index, const std::array<float, 16>& root_matrix) {
 ${body("writeBindingMatrix")}
 }
@@ -302,6 +297,11 @@ export function lowerHierarchyInstancePoolFactory(
             ["copyMat4", (args) => args[0]!],
             ["invertMat4", (args) => `mat4_invert(${args[0]})`],
             [
+                "collectMeshes",
+                (args) =>
+                    `collect_hierarchy_meshes(engine, ${args.join(", ")})`,
+            ],
+            [
                 "setThinInstances",
                 (args) => `set_thin_instances(engine, ${args.join(", ")})`,
             ],
@@ -311,14 +311,6 @@ export function lowerHierarchyInstancePoolFactory(
             ],
         ]),
         statement: (statement, lowerer, indent) => {
-            if (
-                ts.isExpressionStatement(statement) &&
-                context.expressionMatchesShape(
-                    statement.expression,
-                    "collectMeshes(root, meshes)",
-                )
-            )
-                return [];
             if (ts.isReturnStatement(statement)) {
                 const pool = statement.expression;
                 if (!pool || !ts.isObjectLiteralExpression(pool))
@@ -369,10 +361,7 @@ export function lowerHierarchyInstancePoolFactory(
                     ],
                     declaration.body!,
                 );
-                const loaded = recordAt("engine.assets", "root");
-                return [
-                    `${indent}const js::Array<MeshHandle> meshes(${loaded}.meshes.begin(), ${loaded}.meshes.end());`,
-                ];
+                return [`${indent}js::Array<MeshHandle> meshes;`];
             }
             const storage = declared.initializer;
             if (

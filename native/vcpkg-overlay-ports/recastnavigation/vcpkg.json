@@ -1,7 +1,7 @@
 {
   "name": "recastnavigation",
   "version": "1.6.0",
-  "port-version": 103,
+  "port-version": 104,
   "description": "Navigation-mesh Toolset for Games — isaac-mason's fork at the exact commit the pinned @recast-navigation/wasm builds, so the native navmesh, query and crowd behaviour matches the browser reference.",
   "homepage": "https://github.com/isaac-mason/recastnavigation",
   "license": "Zlib",

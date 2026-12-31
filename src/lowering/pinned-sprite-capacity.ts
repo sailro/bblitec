@@ -72,13 +72,7 @@ export function lowerSpriteCapacity(context: LoweringContext): string {
             },
         },
     );
-    return `std::size_t checked_sprite_floats(double value) {
-    const std::size_t count = gpu_size(value);
-    if (count > std::vector<float>{}.max_size() || count > std::numeric_limits<std::uint32_t>::max() / sizeof(float))
-        throw std::length_error("Sprite buffer exceeds native storage limits.");
-    return count;
-}
-std::uint32_t sprite_capacity(double value) {
+    return `std::uint32_t sprite_capacity(double value) {
     return gpu_u32(gpu_size(${capacity}));
 }
 void resize_sprite_storage(Sprite2DLayerRecord& layer, double value) {

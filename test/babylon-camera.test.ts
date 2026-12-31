@@ -13,6 +13,7 @@ import {
     cppFunction,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
+    pinnedTransformHeadersFlag,
 } from "./native-fixture.js";
 
 const nativeTools = optionalNativeFixtureTools();
@@ -93,13 +94,13 @@ test(
             source,
             `
         #include <bblite/runtime.hpp>
+        #include <bblite/units/babylon_loader.hpp>
         #include <nlohmann/json.hpp>
         #include <fstream>
         #include <cassert>
         namespace bbl {
-            using Json = nlohmann::json;
+            using namespace babylon_detail;
             ${cppFunction(new CameraLowerer(context).lowerFreeFactory().source, "CameraHandle create_free_camera(")}
-            ${cppFunction(loader, "double double_at(")}
             ${cppFunction(loader, "CameraHandle parse_babylon_camera(")}
             ${guard}
             ${fallback}
@@ -129,6 +130,7 @@ test(
         );
         assert.ok(nativeTools);
         runNativeFixtureCompiler(nativeTools, [
+            pinnedTransformHeadersFlag(),
             `/Fo:${directory}\\`,
             `/Fe:${executable}`,
             source,

@@ -94,9 +94,9 @@ int main() {
         auto& mesh = engine.meshes.emplace_back();
         mesh.geometry = i;
         engine.geometries.emplace_back().has_uvs = i != 1;
-        mesh.has_vat = true;
-        if (i == 2) mesh.vat.instance_texels = 1;
-        if (i == 3) mesh.vat.instance_storage = StorageBufferHandle{};
+        mesh.vat = std::make_shared<VatData>();
+        if (i == 2) mesh.vat->instance_texels = 1;
+        if (i == 3) mesh.vat->instance_storage = StorageBufferHandle{};
         plan.items.push_back({MeshHandle{i}});
         auto& candidate = candidates[i];
         candidate.item_index = i;

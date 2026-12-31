@@ -12,7 +12,6 @@ import { navigationBuildPlanDeclarations } from "../src/lowering/navigation-buil
 import { navigationLibraryHeader } from "../src/lowering/navigation-library.js";
 import { navigationQueryNodesDeclaration } from "../src/lowering/navigation-lowerer.js";
 import {
-    navigationMeshQueryDeclarations,
     navigationMeshQueryDefinitions,
     navigationSearchBoxes,
 } from "../src/lowering/navigation-mesh-queries.js";
@@ -27,6 +26,8 @@ const INCLUDES = [
     "<bblite/pal_navigation.hpp>",
     "<bblite/pinned_records.hpp>",
     "<bblite/runtime.hpp>",
+    "<bblite/units/navigation.hpp>",
+    "<bblite/units/navigation_api.hpp>",
     "",
     "<cmath>",
     "<cstdint>",
@@ -51,7 +52,6 @@ function runNavigationFixture(
                 navigationQueryNodesDeclaration(),
                 navigationSearchBoxes(context),
                 navigationBuildPlanDeclarations(["solo", "tileCache"]),
-                navigationMeshQueryDeclarations,
                 navigationReadyDefinition(context),
                 navigationMeshQueryDefinitions(context),
             ].join("\n"),
@@ -172,8 +172,6 @@ test(
             positions.push(x0, 0, z0, x0, 0, z1, x1, 0, z1, x1, 0, z0);
             indices.push(...[0, 1, 2, 0, 2, 3].map((index) => base + index));
         }
-        // No position lies on an edge two polygons share: which one Detour
-        // answers there follows its C library's order of equal sort keys.
         const at = (x: number, z: number, y = 0): Point => ({ x, y, z });
         const segments: readonly (readonly [Point, Point])[] = [
             [at(-8.1, -7.7), at(8.2, -7.6)],
@@ -261,6 +259,115 @@ const bbl::Vec3d scenario_off_mesh${vec(offMesh)};
                     `${name} ${index}: ${actual[index]} for ${wanted.join(" ")}`,
                 );
         }
+    },
+);
+
+/** The wrapper objects a pinned plugin holds, as far as the corridor test reads them. */
+interface PinnedNavigationInternals {
+    readonly _recast: {
+        getNavMeshPositionsAndIndices(
+            navMesh: object,
+        ): [positions: number[], indices: number[]];
+    };
+    readonly _navMesh: object;
+    readonly _navMeshQuery: {
+        findNearestPoly(
+            position: Point,
+            options: { halfExtents: Point },
+        ): { nearestRef: number };
+        findPath(
+            startRef: number,
+            endRef: number,
+            start: Point,
+            end: Point,
+        ): {
+            polys: { size: number; get(index: number): number };
+        };
+    };
+}
+
+test(
+    "a path from an edge two polygons share takes the pinned module's corridor",
+    { skip: !tools },
+    async () => {
+        // A floor around nine pillars: rows of polygons whose bounds share a
+        // minimum, which Detour's tree sorts as equal keys.
+        const positions: number[] = [];
+        const indices: number[] = [];
+        const quad = (x0: number, z0: number, x1: number, z1: number): void => {
+            const base = positions.length / 3;
+            positions.push(x0, 0, z0, x0, 0, z1, x1, 0, z1, x1, 0, z0);
+            indices.push(...[0, 1, 2, 0, 2, 3].map((index) => base + index));
+        };
+        const lines = [-14, -10, -7, -2, 1, 6, 9, 14];
+        for (let row = 0; row + 1 < lines.length; row++)
+            for (let column = 0; column + 1 < lines.length; column++)
+                if (row % 2 === 0 || column % 2 === 0)
+                    quad(
+                        lines[column]!,
+                        lines[row]!,
+                        lines[column + 1]!,
+                        lines[row + 1]!,
+                    );
+        const lite = await importPinnedModule<PinnedNavigation>(
+            "navigation/navigation.js",
+        );
+        const plugin = await lite.createNavigationPluginAsync();
+        lite.createNavMeshFromSources(plugin, [{ positions, indices }], {
+            doNotReverseIndices: true,
+        });
+        const {
+            _recast: recast,
+            _navMesh: mesh,
+            _navMeshQuery: query,
+        } = plugin as PinnedNavigationInternals;
+        // The corners and the edge midpoints of the mesh's own triangles.
+        const [vertices, triangles] =
+            recast.getNavMeshPositionsAndIndices(mesh);
+        const corner = (index: number): Point => ({
+            x: vertices[index * 3]!,
+            y: vertices[index * 3 + 1]!,
+            z: vertices[index * 3 + 2]!,
+        });
+        const starts = triangles.flatMap((from, index) => {
+            const to = triangles[index % 3 === 2 ? index - 2 : index + 1]!;
+            const a = corner(from);
+            const b = corner(to);
+            const middle = {
+                x: Math.fround((a.x + b.x) / 2),
+                y: Math.fround((a.y + b.y) / 2),
+                z: Math.fround((a.z + b.z) / 2),
+            };
+            return [a, middle];
+        });
+        const halfExtents = { x: 0.5, y: 1, z: 0.5 };
+        const goal = { x: 13, y: 0, z: 12.5 };
+        const goalRef = query.findNearestPoly(goal, {
+            halfExtents,
+        }).nearestRef;
+        const expected = starts.map((start) => {
+            const { nearestRef } = query.findNearestPoly(start, {
+                halfExtents,
+            });
+            const { polys } = query.findPath(nearestRef, goalRef, start, goal);
+            return Array.from({ length: polys.size }, (_, index) =>
+                polys.get(index),
+            ).join(" ");
+        });
+        assert.ok(new Set(expected).size > 20);
+        const vec = ({ x, y, z }: Point): string => `{${x}, ${y}, ${z}}`;
+        const output = runNavigationFixture("navigation-corridors-check", {
+            "navigation_scenario.hpp": `#pragma once
+#include <bblite/pal_navigation.hpp>
+#include <array>
+#include <vector>
+const bbl::pal::NavMeshGeometry scenario_geometry{{${positions.join(", ")}}, {${indices.join(", ")}}};
+const std::vector<std::array<double, 3>> scenario_starts{${starts.map(vec).join(", ")}};
+const std::array<double, 3> scenario_goal${vec(goal)};
+const std::array<double, 3> scenario_extents${vec(halfExtents)};
+`,
+        });
+        assert.deepEqual(output.trim().split(/\r?\n/), expected);
     },
 );
 

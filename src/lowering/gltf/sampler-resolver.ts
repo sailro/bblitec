@@ -26,16 +26,23 @@ function lowerSamplerKey(context: LoweringContext): string {
     );
 }
 
-export const gltfSamplerDeclarations = `class GltfPbrValue;
-using GltfMaterialSampler = std::shared_ptr<const TextureSamplerState>;
-struct GltfSamplerContext {
+/** A document's samplers and the context's lookup; the lowered resolver below defines its members. */
+export const gltfSamplerDeclarations = `struct GltfSamplerContext {
     std::shared_ptr<const GltfPbrValue> document;
     GltfMaterialSampler default_sampler;
     std::unordered_map<std::string, GltfMaterialSampler> cache;
     GltfSamplerContext(const JsonArray& textures, const JsonArray& samplers);
-    explicit GltfSamplerContext(GltfMaterialSampler sampler) : default_sampler(std::move(sampler)) {}
+    explicit GltfSamplerContext(GltfMaterialSampler sampler)
+        : default_sampler(std::move(sampler)) {}
     GltfMaterialSampler resolve(const std::optional<ts::JsonValue>& info);
-};`;
+};
+/** The context's per-texture sampler lookup; empty where the material path has none. */
+std::function<GltfMaterialSampler(const std::optional<ts::JsonValue>&)>
+gltf_context_sampler_for(GltfSamplerContext* context) {
+    if (!context)
+        return {};
+    return [context](const std::optional<ts::JsonValue>& info) { return context->resolve(info); };
+}`;
 
 /** Lower sampler creation and sharing decisions; allocation is an injected device boundary. */
 function lowerSamplerFor(context: LoweringContext): string {
@@ -242,16 +249,6 @@ TextureSamplerState gltf_project_sampler(const GltfPbrValue& descriptor) {
     GpuSamplerDescriptor result;
 ${projection}
     return texture_sampler_state(result);
-}
-GltfPbrValue gltf_sampler_document(const JsonArray& textures, const JsonArray& samplers) {
-    auto document = GltfPbrValue::object();
-    auto texture_values = GltfPbrValue::array({});
-    auto sampler_values = GltfPbrValue::array({});
-    for (const auto& texture : textures) texture_values.push(GltfPbrValue{texture});
-    for (const auto& sampler : samplers) sampler_values.push(GltfPbrValue{sampler});
-    document.set("textures", texture_values);
-    document.set("samplers", sampler_values);
-    return document;
 }
 ${lowerSamplerFor(context)}
 GltfSamplerContext::GltfSamplerContext(const JsonArray& source_textures, const JsonArray& source_samplers)

@@ -184,6 +184,7 @@ export function ssrUniformsHeader(context: LoweringContext): string {
     return pinnedHeader(
         [
             "<bblite/runtime.hpp>",
+            "<bblite/units/ssr_uniforms.hpp>",
             "<bblite/upstream/pinned_mat4_invert.hpp>",
             "<bblite/upstream/pinned_texture.hpp>",
             "<bblite/upstream/renderer_plan.hpp>",
@@ -197,20 +198,6 @@ export function ssrUniformsHeader(context: LoweringContext): string {
             "<string>",
         ],
         `inline constexpr std::size_t ssr_uniform_floats = ${lanes};
-
-/** What one frame resolved of an SSR task's inputs; the composite reads its size and environment. */
-struct SsrFrame {
-    const CameraRecord& camera;
-    std::uint32_t width = 0, height = 0;
-    std::uint32_t traced_width = 0, traced_height = 0;
-    std::uint32_t color_mips = 1;
-    double environment_scale = 0, environment_offset = 0;
-    bool has_environment = false;
-};
-
-inline void pack_ssr_matrix(std::span<float> data, const std::array<float, 16>& matrix, double offset) {
-    std::copy(matrix.begin(), matrix.end(), data.begin() + static_cast<std::ptrdiff_t>(offset));
-}
 
 ${tracedEdge(context)}
 

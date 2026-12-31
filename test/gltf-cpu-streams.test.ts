@@ -19,8 +19,6 @@ import {
     readPackedGltfAttribute,
 } from "./gltf-mesh-fixture.js";
 import {
-    cppFunction,
-    cppRecord,
     optionalNativeFixtureTools,
     runGeneratedProgram,
 } from "./native-fixture.js";
@@ -224,18 +222,15 @@ test("glTF CPU transport retains subviews, shared slice backing and private alia
         "gltf-cpu-owner-check",
         `#include <bblite/runtime.hpp>
 #include <bblite/ts_runtime.hpp>
+#include <bblite/units/gltf_cpu_streams.hpp>
 #include <cassert>
 namespace bbl {
-namespace upstream {struct ParsedGlbContainer {std::size_t bin_offset=0,bin_length=0;};}
-${cppFunction(source, "std::optional<ts::JsonValue> optional(")}
-${cppFunction(source, "std::size_t unsigned_value(")}
-${cppRecord(source, "struct BufferViewInfo {")}
-${cppRecord(source, "struct AccessorInfo {")}
+using namespace gltf_detail;
 ${gltfCpuStreamsCpp()}
 }
 int main(){using namespace bbl;
 ts::ArrayBuffer binary(std::vector<std::uint8_t>{${[...binary].join(",")}});
-upstream::ParsedGlbContainer container{0,${binary.length}};
+upstream::ParsedGlbContainer container;container.bin_length=${binary.length};
 std::vector<BufferViewInfo> views{${views}};
 std::vector<AccessorInfo> accessors{${accessors}};
 const auto cpu=ts::json_parse(R"json({"positions":${p},"uvs":${u},"normals":${n},"indices":${i}})json");

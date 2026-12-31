@@ -127,25 +127,7 @@ ${lowerPinnedStatements(growthLowerer, capacityStatements.slice(allocation))}`;
     frameBindings.set("index", scalar("index"));
     frameBindings.set("frame", scalar("frame"));
     const frame = lower("setBillboardSpriteFrameIndex", frameBindings);
-    return `// ${context.provenance(modulePath, "writeInstance, growCapacity, setBillboardSpriteFrameIndex")}
-static void resize_billboard_storage(BillboardSystemRecord& system, double value) {
-    const std::uint32_t capacity = gpu_u32(gpu_size(value));
-    const std::size_t instance_stride = system.instance_floats_per_sprite;
-    constexpr std::size_t anchor_stride = upstream::billboard_anchor_floats_per_sprite;
-    constexpr std::size_t saved_stride = upstream::billboard_saved_size_floats_per_sprite;
-    if (capacity > system.instance_data.max_size() / instance_stride ||
-        capacity > system.anchor.max_size() / anchor_stride ||
-        capacity > system.saved_size.max_size() / saved_stride) {
-        throw std::length_error("Billboard capacity exceeds native storage.");
-    }
-    system.instance_data.resize(static_cast<std::size_t>(capacity) * instance_stride);
-    system.anchor.resize(static_cast<std::size_t>(capacity) * anchor_stride);
-    system.saved_size.resize(static_cast<std::size_t>(capacity) * saved_stride);
-    system.capacity = capacity;
-}
-// \`markDirty\`: the native upload compares the version stamp and keeps no range.
-static void mark_billboard_dirty(BillboardSystemRecord& system) { system.instance_version += 1u; }
-static void grow_billboard_capacity(BillboardSystemRecord& system, double min_capacity) {
+    return `static void grow_billboard_capacity(BillboardSystemRecord& system, double min_capacity) {
 ${grow}
 }
 static void write_billboard_instance(BillboardSystemRecord& system, const SpriteAtlasRecord& atlas,

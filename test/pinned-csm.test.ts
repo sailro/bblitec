@@ -30,7 +30,9 @@ import {
     optionalNativeFixtureTools,
     runGeneratedProgram,
     runNativeFixtureCompiler,
+    cppRecord,
 } from "./native-fixture.js";
+import { nativeUnitSource } from "./unit-native-sources.js";
 
 const csmModule = "src/shadow/csm-shadow-task-hooks.ts";
 const context = new LoweringContext();
@@ -582,6 +584,14 @@ test(
                 ),
             ),
         );
+        const csmRecords = ["CsmConfig", "CsmCascades", "CsmCascadeScratch"]
+            .map((name) =>
+                cppRecord(
+                    nativeUnitSource("units/csm_shadow_types.hpp"),
+                    `struct ${name} {`,
+                ),
+            )
+            .join("\n");
         const fixture = join(output, "check.cpp");
         writeFileSync(
             fixture,
@@ -604,8 +614,10 @@ struct FixtureCaster {
 };
 namespace bbl::upstream {
 using ShadowCaster = ::FixtureCaster;
+${cppRecord(nativeUnitSource("units/pinned_shadow_types.hpp"), "struct ShadowBoundsCache {")}
 ${lowerShadowCasterBounds(context)}
 inline constexpr std::size_t csm_max_cascades = 4;
+${csmRecords}
 #define near
 #define far
 #include "csm_math.hpp"
@@ -613,6 +625,7 @@ inline constexpr std::size_t csm_max_cascades = 4;
 namespace changed {
 using ShadowCaster = ::FixtureCaster;
 inline constexpr std::size_t csm_max_cascades = 4;
+${csmRecords}
 #include "csm_changed.hpp"
 }
 #undef near

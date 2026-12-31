@@ -125,7 +125,8 @@ export function lowerBabylonMeshConstruction(context: LoweringContext): string {
                 ...material.calls,
                 [
                     "uploadMeshToGPU",
-                    (args) => `upload_babylon_mesh(${args.join(", ")})`,
+                    (args) =>
+                        `upload_babylon_mesh(${args.join(", ")}, babylon_compute_aabb)`,
                 ],
                 [
                     "bakeLocalMatrix",

@@ -1135,12 +1135,11 @@ static void audio_node_start_impl(AudioNodeHandle node, double when, double offs
                     "natively.");
         }
         if (argument_count == 1) {
-            sampled->start(static_cast<float>(when), loop ? -1 : 0);
+            sampled->start(when, loop ? -1 : 0);
         } else if (argument_count == 2) {
-            sampled->start(static_cast<float>(when), static_cast<float>(offset), loop ? -1 : 0);
+            sampled->start(when, offset, loop ? -1 : 0);
         } else {
-            sampled->start(static_cast<float>(when), static_cast<float>(offset),
-                           static_cast<float>(duration), 0);
+            sampled->start(when, offset, duration, 0);
         }
         node.ownership->source->started = true;
 #if BBLITE_WORKERS

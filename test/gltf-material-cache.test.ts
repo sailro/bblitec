@@ -4,11 +4,8 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { LoweringContext } from "../src/lowering/context.js";
-import { GltfLowerer } from "../src/lowering/gltf/loader.js";
 import { lowerGltfMaterialAssembly } from "../src/lowering/gltf/material-assembly.js";
 import { lowerGltfExtensionImages } from "../src/lowering/gltf/extension-images.js";
-import { lowerGltfMaterialTextures } from "../src/lowering/gltf/material-textures.js";
-import { gltfMaterialValueRuntime } from "../src/lowering/gltf/material-value-runtime.js";
 import { lowerGltfTextureCache } from "../src/lowering/gltf/texture-cache.js";
 import { lowerGltfParserJson } from "../src/lowering/gltf/parser-json.js";
 import {
@@ -17,8 +14,6 @@ import {
 } from "../src/typescript-transpile.js";
 import { doctoredContext } from "./doctored-store.js";
 import {
-    cppFunction,
-    cppRecord,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
@@ -232,28 +227,21 @@ test("glTF material and extension image caches retain identities, null results a
         join(directory, "cases.json"),
         JSON.stringify({ document, requests, infos, rows }),
     );
-    const loader = new GltfLowerer(contexts[0]!).lowerLoaderAdapter().source;
     const file = join(directory, "check.cpp"),
         executable = join(directory, "check.exe");
     writeFileSync(
         file,
         `#include <bblite/runtime.hpp>
         #include <bblite/pal_image_canvas.hpp>
-        #include <bblite/ts_runtime.hpp>
+        #include <bblite/units/gltf_materials.hpp>
         #include <fstream>
         namespace bbl {
-            using JsonArray = ts::JsonValue::Array;
-            ${["std::optional<ts::JsonValue> optional(", "std::vector<double> double_array("].map((signature) => cppFunction(loader, signature)).join("\n")}
+            using namespace gltf_detail;
             ${contexts
                 .map(
                     (context, variant) => `namespace variant${variant} {
                 ${lowerGltfParserJson(context)}
                 ${lowerGltfMaterialAssembly(context)}
-                using GltfMaterialSampler = std::shared_ptr<const TextureSamplerState>;
-                struct GltfPbrObject;
-                ${cppFunction(lowerGltfMaterialTextures(context), "struct GltfTextureIdentity {")};
-                ${cppRecord(lowerGltfMaterialTextures(context), "struct GltfMaterialTexture {")}
-                ${gltfMaterialValueRuntime}
                 ${lowerGltfTextureCache(context)}
                 ${lowerGltfExtensionImages(context)}
                 void check(const nlohmann::json& cases) {

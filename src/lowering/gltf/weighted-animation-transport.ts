@@ -6,7 +6,6 @@ export function gltfWeightedAnimationTransportCpp(rootFlip: string): {
 } {
     return {
         types: `
-using GltfWeightedNodes = std::vector<GltfAnimationPoseNode>;
 struct GltfWeightedTarget : GltfAnimationPoseState {
     std::shared_ptr<AnimationRuntime> runtime;
     std::optional<std::size_t> override_asset;

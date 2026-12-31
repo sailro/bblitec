@@ -1352,49 +1352,9 @@ ${directions}
 #include <cstdint>
 
 #include <bblite/runtime.hpp>
+#include <bblite/units/esm_shadow_types.hpp>
 
 namespace bbl::upstream {
-
-/**
- * The formats the pinned ESM factory asked for. Only these two appear
- * because only these two were recorded; a pin that used another fails at
- * generation rather than being mapped onto a neighbour here.
- */
-enum class EsmTextureFormat {
-    rgba16_float,
-    depth32_float,
-};
-
-/** One texture the pinned ESM factory built, with its own descriptor. */
-struct EsmTextureDescriptor {
-    std::uint32_t width;
-    std::uint32_t height;
-    EsmTextureFormat format;
-};
-
-/** The filters \`getBilinearSampler\`'s descriptor named. */
-enum class EsmFilter {
-    nearest,
-    linear,
-};
-
-/**
- * One generator's resources, in the pinned factory's own creation order:
- * the ESM colour map, its depth buffer, and the two blur halves. The
- * receiver samples the LAST of them, which is what \`sg._depthTexture\` is.
- */
-struct EsmShadowResources {
-    std::array<EsmTextureDescriptor, 4> textures;
-    /** \`blurHData\` then \`blurVData\`: one texel step per pass. */
-    std::array<std::array<float, 4>, 2> blur_directions;
-    /** The one colour target \`blurPipeline\` declares. */
-    EsmTextureFormat blur_target_format;
-    /** \`getBilinearSampler\`'s magnify and minify filters. */
-    struct {
-        EsmFilter magnify;
-        EsmFilter minify;
-    } blur_sampler;
-};
 
 inline constexpr std::array<EsmShadowResources, ${shadows.length}>
     esm_shadow_resources{{
@@ -1592,6 +1552,7 @@ export function pinnedShadowHeader(
 #include <bblite/js_data.hpp>
 #include <bblite/runtime.hpp>
 #include <bblite/features/shadows_csm.hpp>
+#include <bblite/units/pinned_shadow_types.hpp>
 #include <bblite/upstream/pinned_world_transform.hpp>
 #include <bblite/upstream/pinned_matrix.hpp>
 #include <bblite/upstream/light_matrix.hpp>
@@ -1645,16 +1606,6 @@ inline constexpr float shadow_map_depth_clear = ${floatLiteral(target.clear)};
 /** \`samples\` on that same descriptor. */
 inline constexpr std::uint32_t shadow_map_samples = ${target.samples}u;
 
-/**
- * The receiver block the composed fragment declares
- * (\`shadowInfo_NUniforms\`), mirrored field for field over the pinned
- * writer's own float order.
- */
-struct ShadowInfoUniforms {
-    std::array<float, 16> lightMatrix{};
-    std::array<float, 4> depthValues{};
-    std::array<float, 4> shadowsInfo{};
-};
 static_assert(sizeof(ShadowInfoUniforms) == 96);
 
 ${features.includes("shadow:csm") ? csmShadowUniforms(context) : ""}
@@ -1700,35 +1651,6 @@ inline constexpr double esm_default_ortho_min_z = ${context.doubleLiteral(
 inline constexpr double esm_default_ortho_max_z = ${context.doubleLiteral(
         esm.orthoMaxZ,
     )};
-
-/** What \`_computeSpotLightMatrix\` returns. */
-struct ShadowLightMatrix {
-    std::array<float, 16> view{};
-    std::array<float, 16> view_projection{};
-    double near_plane = 0.0;
-    double far_plane = 0.0;
-};
-
-/**
- * One caster, as \`computeDirectionalLightMatrix\` reads it.
- *
- * The pin walks \`Mesh\` objects; composing a mesh's world matrix is the
- * PAL's, so the PAL fills this carrier and the fold stays the pin's.
- */
-struct ShadowCaster {
-    /**
-     * The caster's \`mesh.worldMatrix\`, kept at the composition's
-     * own DOUBLE width, unlike the narrowed world every GPU consumer takes.
-     * The fit's first act is to subtract the eye from cell 12, and
-     * \`MeshRecord::position\` is a \`Vec3d\` precisely so that large-minus-
-     * large happens at full width; narrowing first would round the large
-     * coordinate, which at five million units is half a unit of
-     * shadow-volume placement.
-     */
-    std::array<double, 16> world{};
-    std::array<double, 3> bounds_min{};
-    std::array<double, 3> bounds_max{};
-};
 
 /** The pin's own \`mesh.boundMin ?? [...]\` fallback, for a caster with none. */
 inline constexpr std::array<float, 3> shadow_caster_bounds_fallback_min{
@@ -1925,19 +1847,6 @@ struct ShadowRefreshGate {
      *  generator the walk has not visited renders rather than skips. */
     bool due = true;
 };
-
-/**
- * The CSM gate's camera terms — \`_cameraChangeKey(camera)\` and the
- * fitted aspect. Mutable camera matrix bytes do not change this key.
- */
-struct CsmCameraKey;
-#if BBLITE_SHADOWS_CSM
-struct CsmCameraKey {
-    double change_key = 0.0;
-    double aspect = 0.0;
-    const CameraRecord* camera = nullptr;
-};
-#endif
 
 /**
  * The pinned render gate: whether this generator's map must re-render.
@@ -2902,7 +2811,10 @@ void register_scene_with_shadow_support(Scene& scene) {
 export function csmShadowHeader(context: LoweringContext): string {
     const csm = csmDefaults(context);
     return pinnedHeader(
-        ["<bblite/upstream/pinned_shadow.hpp>"],
+        [
+            "<bblite/units/csm_shadow_types.hpp>",
+            "<bblite/upstream/pinned_shadow.hpp>",
+        ],
         `
 /** Defaults read from createCsmDirectionalShadowGenerator's own config. */
 inline constexpr std::uint32_t csm_default_map_size = ${csm.mapSize}u;
@@ -2919,38 +2831,6 @@ inline constexpr double csm_default_frustum_edge_falloff = ${context.doubleLiter
         )};
 
 ${pinnedCsmFunctions(context)}
-
-/** The source options accepted by the native generator's public factory. */
-inline CsmConfig csm_config(const ShadowGeneratorRecord& generator) {
-    return {
-        static_cast<double>(generator.csm_num_cascades),
-        generator.csm_lambda,
-        generator.csm_cascade_blend_percentage,
-        generator.csm_stabilize_cascades,
-        generator.csm_shadow_max_z,
-        generator.bias,
-        generator.csm_world_space_bias,
-        generator.darkness,
-        generator.frustum_edge_falloff,
-        static_cast<double>(generator.map_size),
-        generator.force_refresh_every_frame,
-    };
-}
-
-template <auto Member>
-struct CsmCascadeColumn {
-    const std::vector<ShadowCascade>& cascades;
-    std::size_t size() const { return cascades.size(); }
-    decltype(auto) operator[](std::size_t index) const {
-        return (cascades[index].*Member);
-    }
-};
-
-struct CsmReceiverColumns {
-    CsmCascadeColumn<&ShadowCascade::transform> _transforms;
-    CsmCascadeColumn<&ShadowCascade::view_frustum_z> _viewFrustumZ;
-    CsmCascadeColumn<&ShadowCascade::frustum_length> _frustumLengths;
-};
 
 // ${context.provenance(csmHooksModule, "_writeCsmUbo")}
 /**

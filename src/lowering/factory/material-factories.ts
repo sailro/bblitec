@@ -7,7 +7,7 @@ import { LoweredSource } from "../context.js";
 import { MeshBuilderLowerer } from "./mesh-builders.js";
 import { assertAsyncSceneBuilder } from "../scene-deferred.js";
 import {
-    lowerPbrAlphaCutoff,
+    assertPbrAlphaCutoff,
     lowerPbrGammaAlbedo,
 } from "../pbr-scene-hooks.js";
 import { materialGroupIdentity } from "../material-group-identity.js";
@@ -139,30 +139,6 @@ MaterialHandle create_shader_material_view(
     return create_no_color_material_view(engine, source, false, true, false);
 }
 
-void derive_shader_material_view(
-    Engine& engine,
-    MaterialHandle view,
-    std::uint32_t variant,
-    bool transmissive) {
-    MaterialRecord& record = ${recordAt("engine.materials", "view")};
-    if (!record.shader_material || record.no_color ||
-        record.source_material.value == invalid_handle) {
-        throw std::runtime_error("A derived program needs a ShaderMaterial view.");
-    }
-    apply_shader_material_variant(record, variant);
-    record.shader_transmissive = transmissive;
-    bind_shader_view_slots(engine, view);
-}
-
-std::uint32_t shader_material_view_variant(
-    const Engine& engine,
-    MaterialHandle view) {
-    const MaterialRecord& record = ${recordAt("engine.materials", "view")};
-    if (!record.shader_material || record.source_material.value == invalid_handle) {
-        throw std::runtime_error("A derived program needs a ShaderMaterial view.");
-    }
-    return record.shader_variant;
-}
 `;
 
 /**
@@ -172,62 +148,7 @@ std::uint32_t shader_material_view_variant(
  * declares keeps the entry its table gave that name, else aliases the
  * source's slot of that name, else is the view's own.
  */
-const shaderViewSlotsCpp = `namespace {
-
-std::vector<std::string_view> shader_sampler_names(const upstream::ShaderVariantInfo& info) {
-    return {info.samplers.begin(), info.samplers.end()};
-}
-
-std::vector<std::string_view> shader_storage_names(const upstream::ShaderVariantInfo& info) {
-    std::vector<std::string_view> names;
-    for (const auto& slot : info.storage_buffers) names.emplace_back(slot.name);
-    return names;
-}
-
-// One list's table laid out for \`names\`: the entry \`previous\` (laid out for
-// \`previous_names\`) gave each name, else the source slot of that name, else
-// the view's own. \`moved\` takes each own entry's index in the view's lists
-// before, or invalid_handle.
-std::vector<std::uint32_t> shader_view_table(
-    const std::vector<std::string_view>& names,
-    const std::vector<std::string_view>& source_names,
-    const std::vector<std::string_view>& previous_names,
-    const std::vector<std::uint32_t>& previous,
-    std::vector<std::uint32_t>& moved) {
-    const auto index_of = [](const std::vector<std::string_view>& list, std::string_view name) {
-        return static_cast<std::uint32_t>(std::find(list.begin(), list.end(), name) - list.begin());
-    };
-    std::vector<std::uint32_t> table;
-    moved.assign(names.size(), invalid_handle);
-    for (std::size_t slot = 0; slot < names.size(); ++slot) {
-        const std::uint32_t before = index_of(previous_names, names[slot]);
-        if (before < previous.size()) {
-            table.push_back(previous[before]);
-            if (previous[before] == own_shader_slot) moved[slot] = before;
-            continue;
-        }
-        const std::uint32_t aliased = index_of(source_names, names[slot]);
-        table.push_back(aliased < source_names.size() ? aliased : own_shader_slot);
-    }
-    return table;
-}
-
-// The view's own entries at the indices its new table gives them; a slot it
-// never filled stays absent, as a material's unset slot is.
-template <class Value>
-void move_own_shader_slots(std::vector<Value>& list, const std::vector<std::uint32_t>& moved) {
-    std::vector<Value> placed;
-    for (std::size_t slot = 0; slot < moved.size(); ++slot) {
-        if (moved[slot] >= list.size()) continue;
-        if (placed.size() <= slot) placed.resize(slot + 1);
-        placed[slot] = std::move(list[moved[slot]]);
-    }
-    list = std::move(placed);
-}
-
-} // namespace
-
-// Uniform slots alias by sharing their source's value and revision; a
+const shaderViewSlotsCpp = `// Uniform slots alias by sharing their source's value and revision; a
 // view's uploads follow its own versions and its source's.
 void bind_shader_view_slots(Engine& engine, MaterialHandle view) {
     MaterialRecord& record = ${recordAt("engine.materials", "view")};
@@ -296,13 +217,6 @@ void bind_shader_view_slots(Engine& engine, MaterialHandle view) {
     record.shader_view_slots = std::move(table);
 }
 
-[[noreturn]] void refuse_shader_material_view(const Engine& engine, MaterialHandle view, const char* maker) {
-    throw std::runtime_error(
-        std::string(maker) + " redefines a view of the shader material '" +
-        upstream::shader_variant_info(${recordAt("engine.materials", "view")}.shader_variant).name +
-        "' with a program generation did not derive.");
-}
-
 `;
 
 /**
@@ -311,33 +225,7 @@ void bind_shader_view_slots(Engine& engine, MaterialHandle view) {
  * slot's `value` is the material's own array, shared as the pin shares it;
  * a texture or storage slot's `current` is what the slot holds at the read.
  */
-const shaderSlotMapReadsCpp = `js::Nullable<StoredTexture> shader_slot_texture(
-    Engine& engine,
-    MaterialHandle material,
-    std::uint32_t slot) {
-    MaterialRecord& record = shader_material(engine, material);
-    const auto owner = shader_slot_owner(engine, record, ShaderDeclarationList::samplers, slot);
-    if (shader_slot_binds_per_draw(owner.material, owner.slot))
-        throw std::runtime_error("A ShaderMaterial texture slot read holds a render-target or shadow texture, which its 'current' does not represent natively.");
-    if (owner.slot >= owner.material.shader_textures.size() ||
-        !owner.material.shader_textures[owner.slot].data.has_image())
-        return {};
-    return StoredTexture{owner.material.shader_textures[owner.slot]};
-}
-
-js::Nullable<StorageBufferHandle> shader_slot_storage_buffer(
-    Engine& engine,
-    MaterialHandle material,
-    std::uint32_t slot) {
-    MaterialRecord& record = shader_material(engine, material);
-    const auto owner = shader_slot_owner(engine, record, ShaderDeclarationList::storage_buffers, slot);
-    if (owner.slot >= owner.material.shader_storage_buffers.size() ||
-        owner.material.shader_storage_buffers[owner.slot].value == invalid_handle)
-        return {};
-    return owner.material.shader_storage_buffers[owner.slot];
-}
-
-// A system uniform has no slot natively; the pin's holds its default.
+const shaderSlotMapReadsCpp = `// A system uniform has no slot natively; the pin's holds its default.
 js::F32Array shader_slot_uniform_value(
     Engine& engine,
     MaterialHandle material,
@@ -417,6 +305,7 @@ export class FactoryLowerer extends MeshBuilderLowerer {
                 "parseNodeMaterialFromSnippet",
             )}
 #include <bblite/node_material.hpp>
+#include <bblite/units/material_node.hpp>
 #include <bblite/upstream/node_variants.hpp>
 
 #include <algorithm>
@@ -426,60 +315,6 @@ export class FactoryLowerer extends MeshBuilderLowerer {
 
 namespace bbl {
 ${lowerNodeInputScalarSetter(this.context)}
-NodeMaterialTexture node_material_texture(
-    std::string name,
-    FileTexture texture) {
-    return NodeMaterialTexture{
-        std::move(name),
-        std::move(texture)};
-}
-
-NodeMaterialTexture node_material_texture(
-    std::string name,
-    const PixelsTexture& texture) {
-    return NodeMaterialTexture{std::move(name), texture};
-}
-
-NodeMaterialTexture node_material_texture(
-    std::string name,
-    const SolidTexture& texture) {
-    return NodeMaterialTexture{std::move(name), StoredTexture{texture}};
-}
-
-NodeMaterialTexture node_material_texture(
-    std::string name,
-    const StoredTexture& texture) {
-    return NodeMaterialTexture{std::move(name), texture};
-}
-
-static FileTexture bound_node_texture(const StoredTexture& texture) {
-    return std::visit([](const auto& stored) -> FileTexture {
-        using T = std::decay_t<decltype(stored)>;
-        if constexpr (std::is_same_v<T, FileTexture>) {
-            return stored;
-        } else if constexpr (std::is_same_v<T, PixelsTexture>) {
-            FileTexture normalized;
-            normalized.data = pixels_texture_data(stored);
-            normalized.width = stored.width;
-            normalized.height = stored.height;
-            normalized.identity = stored.identity;
-            return normalized;
-        } else if constexpr (std::is_same_v<T, SolidTexture>) {
-            return solid_file_texture(stored);
-        } else if constexpr (std::is_same_v<T, RenderTexture>) {
-            FileTexture normalized;
-            normalized.data = render_texture_data(stored);
-            normalized.width = stored.width;
-            normalized.height = stored.height;
-            normalized.identity = stored.identity;
-            return normalized;
-        } else {
-            throw std::runtime_error(
-                "Sprite render textures bind to sprite atlases and renderers, not node material slots.");
-        }
-    }, texture);
-}
-
 // The graph was compiled at generation by the pin's own emitter and
 // pipeline builder; what remains at run time is which composed program a
 // draw uses, and the fixed-function state that program was built with.
@@ -545,61 +380,8 @@ std::shared_ptr<const SampledEnvironment> sample_node_environment(SceneState& sc
     return environment;
 }
 
-void queue_node_material_group(Scene& scene, MeshHandle mesh) {
-    Engine& engine = *scene.engine;
-    const MaterialHandle material = ${recordAt("engine.meshes", "mesh")}.material;
-    if (!handle_names_record(engine.materials, material) ||
-        !${recordAt("engine.materials", "material")}.node_material) return;
-    auto& groups = scene.state->node_material_groups;
-    const auto found = std::find_if(groups.begin(), groups.end(),
-        [material](const auto& group) {
-            return group->initial_material == material;
-        });
-    if (found != groups.end()) {
-        (*found)->meshes.push_back(mesh);
-        return;
-    }
-    auto group = std::make_shared<NodeMaterialGroupState>();
-    group->initial_material = material;
-    group->meshes.push_back(mesh);
-    groups.push_back(group);
-    const std::weak_ptr<SceneState> owner = scene.state;
-    scene.deferred_builders.emplace_back([owner, group] {
-        const auto state = owner.lock();
-        if (!state || state->disposed) return;
-        Engine& engine = *state->engine;
-        std::vector<std::uint32_t> captured;
-        for (const MeshHandle mesh : group->meshes) {
-            // _buildGroup is keyed by the material at addToScene, but its
-            // builder reads each mesh's current material when it runs.
-            const auto current = ${recordAt("engine.meshes", "mesh")}.material;
-            if (std::find(captured.begin(), captured.end(), current.value) !=
-                captured.end()) continue;
-            auto& record = ${recordAt("engine.materials", "current")};
-            if (!record.node_inputs) {
-                throw std::runtime_error("Deferred node group lost its node material.");
-            }
-            std::vector<FileTexture> textures;
-            for (const auto& [name, slot] : record.node_inputs->texture_slots) {
-                if (!slot->texture) {
-                    throw std::runtime_error(
-                        "NodeMaterial: texture binding '" + name +
-                        "' not set. Provide it via options.textures.");
-                }
-                textures.push_back(bound_node_texture(*slot->texture));
-            }
-            record.shader_textures = std::move(textures);
-            static_cast<void>(sample_node_environment(*state, record));
-            captured.push_back(current.value);
-        }
-        if (state->complete_material_group) {
-            auto scene = Scene::from_state(state);
-            state->complete_material_group(scene, group->initial_material);
-        }
-    }, SceneDeferredFailure::promise_rejection);
-}
-
 } // namespace bbl
+#include <bblite/detail/material_node_impl.inl>
 `,
         };
     }
@@ -715,12 +497,14 @@ void queue_node_material_group(Scene& scene, MeshHandle mesh) {
             source: `// ${this.context.provenance(modulePath, "createShaderMaterial")}
 #include <bblite/shader_uniforms.hpp>
 #include <bblite/features/shadows_csm.hpp>
+#include <bblite/units/material_shader.hpp>
 #include <bblite/upstream/renderer_plan.hpp>
 
 #include <algorithm>
 #include <stdexcept>
 ${rangeUpdates ? "#include <bit>\n#include <iterator>\n#include <utility>\n" : ""}
 namespace bbl {
+using namespace material_shader_detail;
 
 ${lowerShaderUniformApi(this.context)}
 ${lowerShaderUniformSnapshot(this.context)}
@@ -782,17 +566,6 @@ MaterialHandle create_shader_material(
     return store_material_record(engine, std::move(material));
 }
 
-MaterialRecord& shader_material(Engine& engine, MaterialHandle handle) {
-    if (!handle_names_record(engine.materials, handle)) {
-        throw std::runtime_error("Invalid shader material handle.");
-    }
-    MaterialRecord& material = ${recordAt("engine.materials", "handle")};
-    if (!material.shader_material || !material.shader_uniforms) {
-        throw std::runtime_error("Material is not a shader material.");
-    }
-    return material;
-}
-
 ${views ? shaderViewSlotsCpp : ""}${slotMaps ? shaderSlotMapReadsCpp : ""}${
                 creationLanes
                     ? `// createShaderMaterial's normalizeUniformValue over a defaultValue the run
@@ -827,48 +600,6 @@ void set_shader_uniform_values(
         return;
     }
     throw std::runtime_error("Shader uniform write offset is absent.");
-}
-
-void set_shader_uniform_value(
-    Engine& engine,
-    MaterialHandle material,
-    std::uint32_t offset,
-    float v0) {
-    const float values[1] = {v0};
-    set_shader_uniform_values(engine, material, offset, 1u, values);
-}
-
-void set_shader_uniform_value(
-    Engine& engine,
-    MaterialHandle material,
-    std::uint32_t offset,
-    float v0,
-    float v1) {
-    const float values[2] = {v0, v1};
-    set_shader_uniform_values(engine, material, offset, 2u, values);
-}
-
-void set_shader_uniform_value(
-    Engine& engine,
-    MaterialHandle material,
-    std::uint32_t offset,
-    float v0,
-    float v1,
-    float v2) {
-    const float values[3] = {v0, v1, v2};
-    set_shader_uniform_values(engine, material, offset, 3u, values);
-}
-
-void set_shader_uniform_value(
-    Engine& engine,
-    MaterialHandle material,
-    std::uint32_t offset,
-    float v0,
-    float v1,
-    float v2,
-    float v3) {
-    const float values[4] = {v0, v1, v2, v3};
-    set_shader_uniform_values(engine, material, offset, 4u, values);
 }
 
 ${lowerShaderTextureNameBinding(this.context)}
@@ -953,25 +684,6 @@ void set_shader_render_texture(
     slots.shader_render_textures[at] = texture;
 }
 
-void set_shader_storage_buffer(
-    Engine& engine,
-    MaterialHandle material,
-    std::uint32_t slot,
-    StorageBufferHandle buffer) {
-    MaterialRecord& record = shader_material(engine, material);
-    if (storage_buffer_record(engine, buffer).disposed) {
-        throw std::runtime_error("Invalid shader storage buffer.");
-    }
-    const auto [slots, at] = shader_slot_owner(engine, record, ShaderDeclarationList::storage_buffers, slot);
-    if (slots.shader_storage_buffers.size() <= at) {
-        slots.shader_storage_buffers.resize(at + 1);
-    }
-    if (slots.shader_storage_buffers[at] == buffer)
-        return;
-    slots.shader_storage_buffers[at] = buffer;
-    ++record.shader_resource_version;
-}
-
 ${lowerShaderStorageNameBinding(this.context)}
 
 ${declarationLists ? shaderDeclarationNamesCpp : ""}#if BBLITE_SHADOWS_CSM
@@ -992,15 +704,6 @@ void set_shader_csm_texture(
     slots.shader_csm_textures[at] = generator;
 }
 #endif
-
-void set_shadow_caster_material(
-    Engine& engine,
-    MaterialHandle material,
-    MaterialHandle caster) {
-    MaterialRecord& record = shader_material(engine, material);
-    static_cast<void>(shader_material(engine, caster));
-    record.shadow_caster_material = caster;
-}
 
 // The same Texture2D slot, filled by caller-provided RGBA pixels. The pin has
 // one Texture2D interface for file and pixels producers; the native material
@@ -1066,14 +769,8 @@ void set_shader_pixels_texture(
         texture);
 }
 
-void set_alpha_to_coverage(
-    Engine& engine,
-    MaterialHandle material,
-    bool enabled) {
-    shader_material(engine, material).alpha_to_coverage = enabled;
-}
-
 } // namespace bbl
+#include <bblite/detail/material_shader_impl.inl>
 `,
         };
     }
@@ -1242,20 +939,6 @@ PixelsTexture create_texture_2d_from_pixels(
         engine, pixels.to_vector(), width, height, options);
 }
 
-// A whole-texture queue write: every copy and binding shares the texels.
-void update_pixels_texture(
-    [[maybe_unused]] Engine& engine,
-    PixelsTexture& texture,
-    const js::U8Array& pixels) {
-    const std::size_t expected =
-        static_cast<std::size_t>(texture.width) *
-        static_cast<std::size_t>(texture.height) * 4u;
-    if (pixels.size() < expected) {
-        throw std::runtime_error(
-            "update pixels texture: data too short");
-    }
-    texture.rgba = pixels.to_vector();
-}
 ${
     writes
         ? `
@@ -1264,6 +947,7 @@ ${lowerPixelsTextureWrites(this.context)}
         : ""
 }${volumeFactory}
 } // namespace bbl
+#include <bblite/detail/texture_pixels_impl.inl>
 `,
         };
     }
@@ -1397,53 +1081,8 @@ ${lowerPixelsTextureWrites(this.context)}
 
 namespace bbl {
 
-// src/texture/texture-2d.ts loadTexture2D: the encoded image bytes load at
-// startup (the compiler materialized the asset), and the sampler mirrors the
-// pinned defaults (linear filters, repeat addressing, invertY true, srgb
-// false; mip sampling clamps to the base level when mipMaps is false).
-FileTexture load_file_texture(
-    Engine& engine,
-    const TextureImageSource& source,
-    TextureSamplerState sampler,
-    bool invert_y,
-    bool srgb,
-    bool premultiply_alpha) {
-    const auto key = file_texture_cache_key(source.name, sampler, invert_y, srgb, premultiply_alpha);
-    if (const auto found = engine.file_texture_cache.find(key); found != engine.file_texture_cache.end()) {
-        return found->second;
-    }
-    std::vector<std::uint8_t> bytes = pal::texture_image_bytes(source);
-    return pal::cache_file_texture(engine, key, pal::decode_file_texture(
-        file_texture_record(engine, sampler, invert_y, srgb, premultiply_alpha), std::move(bytes)));
-}
-
-SolidTexture create_solid_texture(
-    Engine& engine,
-    float r,
-    float g,
-    float b,
-    float a) {
-    // The pin's own rounding, performed once. The texel is what reaches the
-    // GPU; the float view is that same byte over 255, because a slot that
-    // bakes the texture into a fallback and a slot that uploads it must not
-    // disagree about the value.
-    const auto quantize = [](float value) {
-        return static_cast<std::uint8_t>(
-            std::lround(std::clamp(value, 0.0f, 1.0f) * 255.0f));
-    };
-    SolidTexture texture;
-    texture.identity = engine.next_file_texture_identity++;
-    texture.texel = {quantize(r), quantize(g), quantize(b), quantize(a)};
-    texture.color = Color4{
-        static_cast<float>(texture.texel[0]) / 255.0f,
-        static_cast<float>(texture.texel[1]) / 255.0f,
-        static_cast<float>(texture.texel[2]) / 255.0f,
-        static_cast<float>(texture.texel[3]) / 255.0f,
-    };
-    return texture;
-}
-
 } // namespace bbl
+#include <bblite/detail/texture_file_impl.inl>
 `,
         };
     }
@@ -1545,6 +1184,7 @@ SolidTexture create_solid_texture(
                 "Expected initial PBR UBO version 0.",
             );
         }
+        if (options.alphaCutoff) assertPbrAlphaCutoff(this.context);
         return {
             modulePath: pbrModule,
             symbolName:
@@ -1561,179 +1201,7 @@ SolidTexture create_solid_texture(
 
 namespace bbl {
 
-${lowerPbrGammaAlbedo(this.context)}${options.alphaCutoff ? lowerPbrAlphaCutoff(this.context) : ""}
-// src/material/pbr/set-unlit.ts and set-skybox.ts: the optional PBR
-// features are opt-in setters that flag an existing material and
-// register their fragment extension.
-void set_pbr_unlit(
-    Engine& engine,
-    MaterialHandle material,
-    std::optional<Color3> unlit_color) {
-    ${recordAt("engine.materials", "material")}.unlit = true;
-    // The pin guards the store, so a call without a tint leaves whatever
-    // tint the material already carries rather than resetting it.
-    if (unlit_color) {
-        ${recordAt("engine.materials", "material")}.unlit_color = *unlit_color;
-    }
-}
-
-void set_pbr_emissive(
-    Engine& engine,
-    MaterialHandle material,
-    Color3 color) {
-    MaterialRecord& record = ${recordAt("engine.materials", "material")};
-    record.emissive_factor = color;
-    record.has_emissive_color = true;
-}
-
-// set-metallic-reflectance.ts conditionally copies the supplied fields and
-// always registers the reflectance fragment. Registration is represented in
-// the scene-material manifest; the native record holds the fields its pinned
-// UBO writer and texture bindings read.
-void set_pbr_metallic_reflectance(
-    Engine& engine,
-    MaterialHandle material,
-    bool has_color,
-    Color3 color,
-    FileTexture metallic_texture,
-    FileTexture reflectance_texture) {
-    MaterialRecord& record = ${recordAt("engine.materials", "material")};
-    record.has_metallic_reflectance = true;
-    if (has_color) {
-        record.metallic_reflectance_color = color;
-    }
-    if (metallic_texture.data.has_image()) {
-        record.metallic_reflectance_texture =
-            std::move(metallic_texture.data);
-    }
-    if (reflectance_texture.data.has_image()) {
-        record.reflectance_texture =
-            std::move(reflectance_texture.data);
-    }
-}
-
-// set-subsurface.ts assigns the nested record and registers its fragment.
-// This reached slice carries the scalar translucency inputs and the one
-// linear thickness map Scene 26 supplies.
-void set_pbr_subsurface(
-    Engine& engine,
-    MaterialHandle material,
-    float intensity,
-    Color3 color,
-    Color3 diffusion_distance,
-    float minimum_thickness,
-    float maximum_thickness,
-    FileTexture thickness_texture) {
-    MaterialRecord& record = ${recordAt("engine.materials", "material")};
-    record.has_subsurface = true;
-    record.subsurface_intensity = intensity;
-    record.subsurface_color = color;
-    record.subsurface_diffusion_distance = diffusion_distance;
-    record.subsurface_minimum_thickness = minimum_thickness;
-    record.subsurface_maximum_thickness = maximum_thickness;
-    if (thickness_texture.data.has_image()) {
-        record.thickness_texture = std::move(thickness_texture.data);
-    }
-}
-
-void set_pbr_skybox(Engine& engine, MaterialHandle material) {
-    ${recordAt("engine.materials", "material")}.skybox_mode = true;
-}
-
-// src/material/pbr/set-sheen.ts, set-clearcoat.ts and set-iridescence.ts
-// store the layer's props whole, and each fragment's writer skips a layer
-// that is not \`isEnabled\` (\`has_sheen\`, \`has_clearcoat\`,
-// \`has_iridescence\`). The compiler resolved the writers' own defaults at
-// the call site, so the values arrive already defaulted.
-void set_pbr_sheen(
-    Engine& engine,
-    MaterialHandle material,
-    bool enabled,
-    Color3 color,
-    float roughness,
-    float intensity) {
-    MaterialRecord& record = ${recordAt("engine.materials", "material")};
-    record.has_sheen = enabled;
-    record.sheen_color = color;
-    record.sheen_roughness = roughness;
-    record.sheen_intensity = intensity;
-}
-
-// The sheen tint texture modulates the colour. It is applied whether or not
-// the layer is enabled, matching the pin, where the props object carries the
-// texture and the UBO writer is what consults isEnabled.
-void set_pbr_sheen_texture(
-    Engine& engine,
-    MaterialHandle material,
-    FileTexture texture) {
-    ${recordAt("engine.materials", "material")}.sheen_color_texture =
-        std::move(texture.data);
-}
-
-void set_pbr_clearcoat(
-    Engine& engine,
-    MaterialHandle material,
-    bool enabled,
-    float intensity,
-    float roughness,
-    float index_of_refraction,
-    float normal_scale) {
-    MaterialRecord& record = ${recordAt("engine.materials", "material")};
-    record.has_clearcoat = enabled;
-    record.clearcoat_intensity = intensity;
-    record.clearcoat_roughness = roughness;
-    record.clearcoat_index_of_refraction = index_of_refraction;
-    record.clearcoat_normal_scale = normal_scale;
-}
-
-void set_pbr_iridescence(
-    Engine& engine,
-    MaterialHandle material,
-    bool enabled,
-    float intensity,
-    float index_of_refraction,
-    float minimum_thickness,
-    float maximum_thickness) {
-    MaterialRecord& record = ${recordAt("engine.materials", "material")};
-    record.has_iridescence = enabled;
-    record.iridescence_intensity = intensity;
-    record.iridescence_index_of_refraction = index_of_refraction;
-    record.iridescence_minimum_thickness = minimum_thickness;
-    record.iridescence_maximum_thickness = maximum_thickness;
-}
-
-// src/material/pbr/enable-pbr-lightmap.ts#setPbrLightmap. The setter's other
-// four stamps -- the coord index, the shadowmap blend, the gamma decode and
-// the _uv2Mask claim -- are composition input, already spent on the variant
-// this material draws through; what survives to run time is the texture the
-// extension's own bind hook binds and the level writeLightmapUBO reads,
-// whose nullish 1 the record's own default carries.
-void set_pbr_lightmap(
-    Engine& engine,
-    MaterialHandle material,
-    FileTexture texture,
-    float level) {
-    MaterialRecord& record = ${recordAt("engine.materials", "material")};
-    record.lightmap_texture = std::move(texture.data);
-    record.lightmap_level = level;
-}
-
-// src/material/pbr/fragments/anisotropy-fragment.ts#pbrExt.writeUbo: the
-// isEnabled guard is the writer's own, so a disabled layer writes no slice.
-// The defaults -- an intensity of one and a [1, 0] direction -- are that
-// same writer's own nullish arms, resolved at the call site.
-void set_pbr_anisotropy(
-    Engine& engine,
-    MaterialHandle material,
-    bool enabled,
-    float intensity,
-    Vec2 direction) {
-    MaterialRecord& record = ${recordAt("engine.materials", "material")};
-    record.has_anisotropy = enabled;
-    record.anisotropy_intensity = intensity;
-    record.anisotropy_direction = direction;
-}
-
+${lowerPbrGammaAlbedo(this.context)}
 MaterialHandle create_pbr_material(
     Engine& engine,
     PbrMaterialOptions options) {
@@ -1781,6 +1249,7 @@ ${pbrMaterialRecordSeedCpp("material", "    ")}
 }
 
 } // namespace bbl
+#include <bblite/detail/material_pbr_impl.inl>
 `,
         };
     }
@@ -1920,6 +1389,7 @@ ${pbrMaterialRecordSeedCpp("material", "    ")}
                 ].join(" and "),
             )}
 #include <bblite/runtime.hpp>
+#include <bblite/units/material_texture_setters.hpp>
 ${
     diffuseFile && pixels
         ? "#include <bblite/features/standard_diffuse_render_texture.hpp>\n"
@@ -1927,104 +1397,11 @@ ${
 }#include <stdexcept>
 
 namespace bbl {
+using namespace material_texture_setters_detail;
 
-namespace {
-
-MaterialRecord& standard_slot_material(
-    Engine& engine,
-    MaterialHandle material) {
-    if (!handle_names_record(engine.materials, material)) {
-        throw std::runtime_error("Invalid material handle.");
-    }
-    return ${recordAt("engine.materials", "material")};
-}
-
-} // namespace
 ${
-    diffuse || pixels || solid || diffuseFile
+    solid
         ? `
-// Upstream diffuseTexture is ONE field, and every write to it replaces
-// whatever was there. The record splits it into two representations -- a
-// render-target reference behind has_diffuse_render_texture, and the
-// base_color_texture bytes -- and the render-target half WINS at binding
-// resolution in both PALs, so a slot left holding a stale mark shades
-// through the wrong texture or aborts the pass outright. Every arm below
-// therefore takes the slot through this, which empties both halves first.
-// One writer per slot is the type-level rule; clearing per arm was the
-// whack-a-mole that made this necessary.
-TextureData& take_standard_diffuse_slot(
-    Engine& engine,
-    MaterialHandle material) {
-    MaterialRecord& record = standard_slot_material(engine, material);
-    record.has_diffuse_render_texture = false;
-    record.base_color_texture = TextureData{};
-    record.source_albedo_texture.reset();
-    return record.base_color_texture;
-}
-`
-        : ""
-}${
-                diffuse
-                    ? `
-// The plain material.diffuseTexture write, for the one source the reached
-// slice gives it: a colour render target.
-//
-// rtt.ts hands that attachment back as a Texture2D carrying invertY: true,
-// and isStandardUvInverted reads exactly that property off the diffuse
-// texture, so the material's UV block flips V. A loaded image carries no
-// such property -- loadTexture2D flips at upload instead -- which is why
-// the record's uv_invert_y and invert_y are separate fields.
-void set_standard_diffuse_render_texture(
-    Engine& engine,
-    MaterialHandle material,
-    RenderTextureRef texture) {
-    take_standard_diffuse_slot(engine, material).uv_invert_y = true;
-    MaterialRecord& record = standard_slot_material(engine, material);
-    record.diffuse_render_texture = texture;
-    // Set after the take, which clears it: this is the arm the mark
-    // belongs to.
-    record.has_diffuse_render_texture = true;
-}
-`
-                    : ""
-            }${
-                emissive
-                    ? `
-// The pinned setter stores the texture and registers the emissive
-// extension; registration is a bundling concern with no native
-// counterpart, because generation composes against every Standard
-// extension the pin ships.
-void set_standard_emissive_texture(
-    Engine& engine,
-    MaterialHandle material,
-    RenderTextureRef texture) {
-    MaterialRecord& record = standard_slot_material(engine, material);
-    record.emissive_render_texture = texture;
-    record.has_emissive_render_texture = true;
-}
-`
-                    : ""
-            }${
-                pixels
-                    ? `
-// The same slot, filled by a createTexture2DFromPixels texture. Upstream
-// has one Texture2D whatever built it and the assignment is a plain field
-// write, so the record takes the texels, the sampler, and the texture-object
-// properties a marked material's UV transform reads back. rgba_width/height
-// are what tell the shared upload these bytes are already texels rather than
-// an encoded file.
-void set_standard_diffuse_pixels_texture(
-    Engine& engine,
-    MaterialHandle material,
-    const PixelsTexture& texture) {
-    take_standard_diffuse_slot(engine, material) = pixels_texture_data(texture);
-    standard_slot_material(engine, material).source_albedo_texture = texture;
-}
-`
-                    : ""
-            }${
-                solid
-                    ? `
 // The same slot, filled by a createSolidTexture2D texture -- the fourth
 // source it takes. That factory is the pin's own one-texel Texture2D: it
 // rounds the four channels into a 1x1 rgba8unorm texture and samples it
@@ -2043,26 +1420,8 @@ void set_standard_diffuse_solid_texture(
     standard_slot_material(engine, material).source_albedo_texture = texture;
 }
 `
-                    : ""
-            }${
-                diffuseFile
-                    ? `
-// The same slot, filled by a loaded image -- the third source it takes, and
-// the one the .babylon loader already fills for a material it builds. The
-// texture object travels whole because the pin has one Texture2D whatever
-// loaded it: the upload flip, the sampler and the texture-object invertY
-// the Standard UV block reads are all properties of the texture rather than
-// of the slot.
-void set_standard_diffuse_file_texture(
-    Engine& engine,
-    MaterialHandle material,
-    const FileTexture& texture) {
-    take_standard_diffuse_slot(engine, material) = texture.data;
-    standard_slot_material(engine, material).source_albedo_texture = texture;
-}
-`
-                    : ""
-            }${
+        : ""
+}${
                 diffuseFile && pixels
                     ? `
 // Runtime dispatch for a stored texture whose concrete variant is unknown at
@@ -2106,35 +1465,6 @@ void set_standard_diffuse_texture(
 `
                     : ""
             }${
-                emissiveFile
-                    ? `
-// setStandardEmissiveTexture over a loaded image. The render-texture arm
-// beside it writes its own pair because a render target is bound as a view
-// rather than uploaded; an image fills the record slot the .babylon loader
-// fills, and the composed variant takes the non-depth arm of the pin's own
-// emissive extension because only a depth render target carries
-// _sampleType === "depth".
-void set_standard_emissive_file_texture(
-    Engine& engine,
-    MaterialHandle material,
-    const FileTexture& texture) {
-    standard_slot_material(engine, material).emissive_texture = texture.data;
-}
-`
-                    : ""
-            }${
-                lightmapFile
-                    ? `
-// set-std-lightmap.ts: the file texture retains its upload, sampler,
-// transform and encoding. Generation performs the extension registration.
-void set_standard_lightmap_texture(Engine& engine, MaterialHandle material, const FileTexture& texture) {
-    auto& record = standard_slot_material(engine, material);
-    if (!record.standard_material) throw std::runtime_error("Standard lightmap requires a Standard material.");
-    record.lightmap_texture = texture.data;
-}
-`
-                    : ""
-            }${
                 bumpFile
                     ? `
 // set-std-bump.ts: the normal-map slot the .babylon loader fills, from a
@@ -2149,105 +1479,8 @@ void set_standard_bump_texture(Engine& engine, MaterialHandle material, const St
 }
 `
                     : ""
-            }${
-                uvTransform
-                    ? `
-// src/material/enable-material-uv-transform.ts enableMaterialUvTransform
-//
-// Upstream this marks the material and preloads the extension's fragment
-// module so the group builder can compose it. Generation composes against
-// the extension either way, so the mark is the whole native contract: it is
-// what stdUvTransformExt._meshFeatures reads back, and therefore what
-// standard_material_features ORs into the variant key.
-void enable_material_uv_transform(
-    Engine& engine,
-    MaterialHandle material) {
-    standard_slot_material(engine, material).has_uv_transform = true;
-}
-`
-                    : ""
-            }${
-                plugins
-                    ? `
-// src/material/plugin/std-plugin-bridge.ts registerStdPlugins
-//
-// Upstream this walks the scene's meshes and pre-bakes a per-signature
-// index into each Standard plugin material's cached _renderFeatures, because
-// _computeStandardMaterialFeatures is not extension-extensible and the index
-// has to be there before the build reads it. Generation performs the same
-// numbering (the pin is handed the lists in this order and checked), so what
-// travels here is the index the material carries -- and
-// standard_material_features shifts it back into the variant key exactly as
-// the pin's OR does.
-void set_material_plugins(
-    Engine& engine,
-    MaterialHandle material,
-    std::uint8_t signature_index) {
-    MaterialRecord& record = standard_slot_material(engine, material);
-    record.plugin_signature_index = signature_index;
-    record.uncomposed_plugins.reset();
-    // Upstream a second \`material.plugins = [...]\` replaces the list the
-    // bridge reads, so the textures the previous list bound go with it.
-    record.plugin_textures.clear();
-    record.plugin_uniform_writers.reset();
-    record.plugin_uniform_states.clear();
-}
-
-// \`material.plugins = [...material.plugins, plugin]\`: the list grows, so the
-// textures and uniform writers its earlier plugins bound stay, and the new
-// plugin's follow them.
-void set_material_plugin_signature(
-    Engine& engine,
-    MaterialHandle material,
-    std::uint8_t signature_index) {
-    standard_slot_material(engine, material).plugin_signature_index = signature_index;
-}
-
-void add_material_plugin_uniform_writer(
-    Engine& engine, MaterialHandle material, MaterialRecord::PluginUniformWriter writer) {
-    auto& writers = standard_slot_material(engine, material).plugin_uniform_writers;
-    if (!writers) writers = std::make_shared<std::vector<MaterialRecord::PluginUniformWriter>>();
-    writers->push_back(std::move(writer));
-}
-`
-                    : ""
-            }${
-                pluginTextures
-                    ? `
-// src/material/plugin/plugin-bridge-shared.ts bindPluginTextures
-//
-// One texture a plugin's bindTextures pushed, appended in that order --
-// which is the order the pin pushes the bind entries in, and therefore the
-// order the composed fragment declared its getSamplers pairs. This arm
-// takes a createTexture2DFromPixels texture: the texels are the value, and
-// rgba_width/height are what tell the shared upload so.
-void add_material_plugin_pixels_texture(
-    Engine& engine,
-    MaterialHandle material,
-    const PixelsTexture& texture,
-    std::string texture_name,
-    std::string sampler_name) {
-    standard_slot_material(engine, material)
-        .plugin_textures.push_back(MaterialPluginTexture{
-            pixels_texture_data(texture), std::move(texture_name), std::move(sampler_name)});
-}
-
-// The same binding filled by a loaded image. The texture object travels
-// whole because the pin has one Texture2D whatever loaded it: the upload
-// flip, the sampler and the encoding its view takes are the texture's.
-void add_material_plugin_file_texture(
-    Engine& engine,
-    MaterialHandle material,
-    const FileTexture& texture,
-    std::string texture_name,
-    std::string sampler_name) {
-    standard_slot_material(engine, material).plugin_textures.push_back(
-        MaterialPluginTexture{texture.data, std::move(texture_name), std::move(sampler_name)});
-}
-`
-                    : ""
-            }
-} // namespace bbl
+            }} // namespace bbl
+#include <bblite/detail/material_texture_setters_impl.inl>
 `,
         };
     }
@@ -2516,23 +1749,13 @@ void release_material_view_gpu(
                 `${standardModule}#createStandardNoColorMaterialView, ${pbrModule}#createPbrNoColorMaterialView, ${shaderModule}#createShaderNoColorMaterialView, and ${dirtyModule}#markMaterialUboDirty`,
             )}
 #include <bblite/runtime.hpp>
+#include <bblite/units/material_views.hpp>
 
 #include <stdexcept>
 
 namespace bbl {
+using namespace material_views_detail;
 namespace {
-
-// The record every material view starts from: its source's own, naming the
-// material the chain of views begins at.
-MaterialRecord material_view_record(const Engine& engine, MaterialHandle source) {
-    if (!handle_names_record(engine.materials, source)) {
-        throw std::runtime_error("Invalid source material handle.");
-    }
-    MaterialRecord view = ${recordAt("engine.materials", "source")};
-    if (view.source_material.value == invalid_handle)
-        view.source_material = source;
-    return view;
-}
 
 MaterialHandle create_no_color_material_view(
     Engine& engine,
@@ -2577,105 +1800,6 @@ MaterialHandle create_shader_no_color_material_view(
     return create_no_color_material_view(engine, source, false, true);
 }
 ${shaderViews ? shaderMaterialViewsCpp : ""}
-${
-    !nodeCasters
-        ? ""
-        : `
-MaterialHandle create_node_no_color_material_view(
-    Engine& engine,
-    MaterialHandle source) {
-    MaterialRecord view = material_view_record(engine, source);
-    if (!view.node_material) {
-        throw std::runtime_error(
-            "Node no-color material view does not match its source.");
-    }
-    view.no_color = true;
-    return store_material_record(engine, std::move(view));
-}
-`
-}
-${
-    !esmShadows
-        ? ""
-        : `
-// The ESM caster's view, one body for all three families. Same inheritance
-// as the no-colour view above, a different pass bit: each family's own
-// \`create*EsmShadowMaterialView\` clears the blend flag and ORs its ESM
-// output bit, and what differs between them is only which family the source
-// must belong to.
-namespace {
-
-enum class EsmShadowFamily { standard, pbr, node };
-
-bool material_is(const MaterialRecord& record, EsmShadowFamily family) {
-    switch (family) {
-        case EsmShadowFamily::standard: return record.standard_material;
-        case EsmShadowFamily::node: return record.node_material;
-        case EsmShadowFamily::pbr:
-            return !record.standard_material && !record.node_material;
-    }
-    return false;
-}
-
-MaterialHandle create_esm_shadow_material_view(
-    Engine& engine,
-    MaterialHandle source,
-    ShadowGeneratorHandle generator,
-    EsmShadowFamily family) {
-    MaterialRecord view = material_view_record(engine, source);
-    if (!material_is(view, family)) {
-        throw std::runtime_error(
-            "ESM shadow material view family does not match its source.");
-    }
-    view.esm_shadow = true;
-    view.esm_shadow_generator = generator;
-    return store_material_record(engine, std::move(view));
-}
-
-} // namespace
-
-MaterialHandle create_standard_esm_shadow_material_view(
-    Engine& engine,
-    MaterialHandle source,
-    ShadowGeneratorHandle generator) {
-    return create_esm_shadow_material_view(
-        engine,
-        source,
-        generator,
-        EsmShadowFamily::standard);
-}
-
-MaterialHandle create_pbr_esm_shadow_material_view(
-    Engine& engine,
-    MaterialHandle source,
-    ShadowGeneratorHandle generator) {
-    return create_esm_shadow_material_view(
-        engine,
-        source,
-        generator,
-        EsmShadowFamily::pbr);
-}
-`
-}${
-                !nodeEsmCasters
-                    ? ""
-                    : `
-// The node family's own wrapper. Its view rides the same variant row the
-// receiver does -- the module the ESM bit selects was compiled beside it --
-// so nothing here names a second variant.
-MaterialHandle create_node_esm_shadow_material_view(
-    Engine& engine,
-    MaterialHandle source,
-    ShadowGeneratorHandle generator) {
-    return create_esm_shadow_material_view(
-        engine,
-        source,
-        generator,
-        EsmShadowFamily::node);
-}
-`
-            }
-
 void mark_material_ubo_dirty(
     Engine& engine,
     MaterialHandle material) {
@@ -2687,7 +1811,8 @@ void mark_material_ubo_dirty(
 }${viewGpuRelease ? this.lowerMaterialViewGpuRelease() : ""}
 
 } // namespace bbl
-`,
+#include <bblite/detail/material_views_impl.inl>
+${shaderViews ? "#include <bblite/detail/shader_material_views_impl.inl>\n" : ""}`,
         };
     }
 }

@@ -7227,14 +7227,9 @@ array_store_checked(TypedArray<T>& values, double index, const char* site) {
     return std::pow(base, exponent);
 }
 
-// Numeric `a || b`: 0 and NaN fall through to the fallback.
-[[nodiscard]] inline double or_number(double value, double fallback) {
-    return (value != 0.0 && !std::isnan(value)) ? value : fallback;
-}
-
 [[nodiscard]] inline bool number_truthy(double value) { return value != 0.0 && !std::isnan(value); }
 
-/** `value || other`. */
+/** Numeric `value || other`: 0 and NaN give `other`. */
 [[nodiscard]] inline double number_or(double value, double other) {
     return number_truthy(value) ? value : other;
 }

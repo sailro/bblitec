@@ -731,13 +731,12 @@ export type Reached =
           readonly kind: "text-font";
           readonly font: Exclude<ReturnType<typeof loadTextFont>, string>;
       }
-    /** A pure-2D binding (`recordParticleSprite2D`), its request; a live one's bridges the scene names. */
+    /** A pure-2D binding (`recordParticleSprite2D`), its request. */
     | {
           readonly kind: "particle-2d-binding";
           readonly request: number;
-          readonly live: boolean;
       }
-    /** A live binding's `bridges`, and one of them by index. */
+    /** A binding's `bridges`, and one of them by index. */
     | { readonly kind: "particle-2d-bridges"; readonly request: number }
     | {
           readonly kind: "particle-2d-bridge";
@@ -1702,6 +1701,14 @@ export class ReachState {
      */
     readonly generated: Set<IrExpression>;
     readonly generationLocals: Set<IrLocal>;
+    /**
+     * The calls returning what only generation holds (`heldByGeneration`),
+     * a program function's or an engine operation's: the run takes nothing
+     * from them, and what else a program function does stays its own.
+     */
+    readonly generationResults: Set<IrExpression>;
+    /** The program calls returning an object or a list with one (`holdsGeneration`). */
+    readonly generationHolders: Set<IrExpression>;
     /** Whether run order passed a `Math.random` override nothing restored yet. */
     randomOverridden: boolean;
     /** The locals saving `Math.random` where nothing overrides it: the built-in generator. */
@@ -2015,6 +2022,10 @@ export class ReachState {
     handledTries: number;
     /** The `if` statements a test only the reach settles decides (`madeTruthiness`), by the branch taken. */
     readonly reachSettledTests: Map<IrStatement, boolean>;
+    /** The branches the paths the reach walks take at each `if` they settle; both where it is walked out of run order. */
+    readonly testOutcomes: Map<IrStatement, Set<boolean>>;
+    /** The `return`s of the function run order is in that only the run knows it reaches, and what they return. */
+    openReturns: { at: IrStatement; returned: Reached | undefined }[];
     /** Each set's registration calls the reach recorded (`recordParticleRegistration`). */
     readonly particleRegistrations: Map<number, IrExpression[]>;
     readonly followed: Set<IrFunction>;
@@ -2201,6 +2212,8 @@ export class ReachState {
         this.engineCreation = {};
         this.generated = new Set<IrExpression>();
         this.generationLocals = new Set<IrLocal>();
+        this.generationResults = new Set<IrExpression>();
+        this.generationHolders = new Set<IrExpression>();
         this.randomOverridden = false;
         this.builtinRandomLocals = new Set<IrLocal>();
         this.consumedOptions = new Set<IrExpression>();
@@ -2425,6 +2438,8 @@ export class ReachState {
         >();
         this.handledTries = 0;
         this.reachSettledTests = new Map<IrStatement, boolean>();
+        this.testOutcomes = new Map<IrStatement, Set<boolean>>();
+        this.openReturns = [];
         this.particleRegistrations = new Map<number, IrExpression[]>();
         this.followed = new Set<IrFunction>();
         this.following = new Set<IrFunction>();
@@ -2476,9 +2491,9 @@ export class ReachState {
 
 /**
  * Whether a value is one only generation holds (a parsed graph, a set a
- * bake built, a CSG2 solid, a live binding and its bridges): a local
- * holding it, declared with it or written with it, is generation's
- * alone (`generationLocals`).
+ * bake built, a CSG2 solid, a pure-2D binding and its bridges): a local
+ * holding it, declared with it, written with it or a parameter passed it,
+ * is generation's alone (`generationLocals`).
  */
 export function heldByGeneration(reached: Reached | undefined): boolean {
     return (
@@ -2491,9 +2506,43 @@ export function heldByGeneration(reached: Reached | undefined): boolean {
         reached?.kind === "node-block-loader" ||
         reached?.kind === "csg-solid" ||
         reached?.kind === "csg2-solid" ||
-        (reached?.kind === "particle-2d-binding" && reached.live) ||
+        reached?.kind === "particle-2d-binding" ||
         reached?.kind === "particle-2d-bridge"
     );
+}
+
+/** Whether a reached value is one only generation holds, or a record or a list with one. */
+export function holdsGeneration(reached: Reached | undefined): boolean {
+    return reached?.kind === "record"
+        ? [...reached.fields.values()].some(holdsGeneration)
+        : reached?.kind === "tuple"
+          ? reached.values.some(holdsGeneration)
+          : heldByGeneration(reached);
+}
+
+/**
+ * Binds a parameter to what its argument reached, one only generation holds
+ * then its local's alone too.
+ */
+export function bindParameter(
+    state: ReachState,
+    local: IrLocal,
+    reached: Reached | undefined,
+): void {
+    if (reached) state.values.set(local, reached);
+    else state.values.delete(local);
+    if (heldByGeneration(reached)) state.generationLocals.add(local);
+}
+
+/** What a call returned; one only generation holds is no result of the run's (`generationResults`). */
+export function returnedBy(
+    state: ReachState,
+    call: IrExpression,
+    reached: Reached | undefined,
+): Reached | undefined {
+    if (heldByGeneration(reached)) state.generationResults.add(call);
+    else if (holdsGeneration(reached)) state.generationHolders.add(call);
+    return reached;
 }
 
 /**

@@ -20,119 +20,10 @@ export interface GltfDocumentLoweredSegments {
     factorBake: string;
 }
 
-export function gltfJsonReadersCpp(parserJson: string): string {
-    return `using JsonArray = ts::JsonValue::Array;
-
-/**
- * The object readers over a value read in place: a parsed document's object
- * is never materialized, and its member comes back by value. Name what they
- * return before taking a reference or a view into it.
- */
-ts::JsonValue required(const ts::JsonValue& object, std::string_view key) {
-    auto found = object.member(key);
-    if (!found) throw std::runtime_error("glTF is missing '" + std::string(key) + "'.");
-    return std::move(*found);
-}
-
-std::optional<ts::JsonValue> optional(const ts::JsonValue& object, std::string_view key) {
-    return object.member(key);
-}
-
-${parserJson}
-
-std::size_t unsigned_value(const ts::JsonValue& value) {
-    const double number = value.as_number();
-    if (number < 0.0 || std::floor(number) != number) throw std::runtime_error("Expected unsigned integer.");
-    return static_cast<std::size_t>(number);
-}
-
-std::size_t unsigned_or(const ts::JsonValue& object, std::string_view key, std::size_t fallback) {
-    const auto value = optional(object, key);
-    return value ? unsigned_value(*value) : fallback;
-}
-
-bool bool_or(const ts::JsonValue& object, std::string_view key, bool fallback) {
-    const auto value = optional(object, key);
-    return value ? value->as_boolean() : fallback;
-}
-
-std::string string_or(const ts::JsonValue& object, std::string_view key, std::string fallback = {}) {
-    const auto value = optional(object, key);
-    if (value) return std::string(value->as_string_view());
-    return fallback;
-}
-
-std::vector<double> double_array(const std::optional<ts::JsonValue>& value) {
-    if (!value) return {};
-    std::vector<double> result;
-    result.reserve(value->array_size());
-    value->for_each_element([&](const ts::JsonValue& element) { result.push_back(element.as_number()); });
-    return result;
-}
-
-/**
- * The product prepare_gltf settled in \`prepared\`, taken once where
- * load_gltf uses it: a failed preparation raises its error here, in the
- * loader's order. One never prepared, or already taken, is computed here.
- */
-template <typename Prepared, typename Compute>
-auto take_prepared(Prepared* prepared, Compute compute) -> decltype(compute()) {
-    if (prepared && *prepared) return prepared->take();
-    return compute();
-}
-
-/** The product settled at \`index\` of \`prepared\`, as take_prepared takes it. */
-template <typename Prepared, typename Compute>
-auto take_prepared(std::vector<Prepared>* prepared, std::size_t index, Compute compute) -> decltype(compute()) {
-    return take_prepared(prepared && index < prepared->size() ? &(*prepared)[index] : nullptr, compute);
-}
-
-/**
- * The product prepare_gltf settled in \`prepared\`, read non-destructively so
- * multiple consumers (such as materials/variants sharing an image) share its
- * backing storage without destroying the promise or recomputing.
- */
-template <typename Prepared, typename Compute>
-auto read_prepared(const Prepared* prepared, Compute compute) -> decltype(compute()) {
-    if (prepared && *prepared) return prepared->get();
-    return compute();
-}
-
-/** The product settled at \`index\` of \`prepared\`, as read_prepared reads it. */
-template <typename Prepared, typename Compute>
-auto read_prepared(const std::vector<Prepared>* prepared, std::size_t index, Compute compute) -> decltype(compute()) {
-    return read_prepared(prepared && index < prepared->size() ? &(*prepared)[index] : nullptr, compute);
-}`;
-}
-
-export const gltfAccessorTypesCpp = `struct BufferViewInfo {
-    std::size_t offset = 0;
-    std::size_t length = 0;
-    std::size_t stride = 0;
-};
-
-struct AccessorInfo {
-    std::size_t buffer_view = std::numeric_limits<std::size_t>::max();
-    std::size_t offset = 0;
-    std::size_t count = 0;
-    std::uint32_t component_type = 0;
-    std::string type;
-    bool normalized = false;
-};
-
-using Matrix = std::array<float, 16>;`;
-
 export function gltfAccessorReadersCpp(
     lowered: GltfDocumentLoweredSegments,
 ): string {
     return `${lowered.accessorShape}
-
-template <typename T>
-T read_value(const std::uint8_t* data) {
-    T value{};
-    std::memcpy(&value, data, sizeof(T));
-    return value;
-}
 
 ${lowered.accessorNormalization}
 
@@ -349,13 +240,7 @@ TextureData image_data(
     return image_data(buffer, container, views, images.at(image_index), allow_zero_copy);
 }
 
-std::optional<ts::JsonValue> texture_transform_value(
-    const std::optional<ts::JsonValue>& texture_info) {
-    if (!texture_info) return std::nullopt;
-    const auto extensions_value = optional(*texture_info, "extensions");
-    if (!extensions_value) return std::nullopt;
-    return optional(*extensions_value, "KHR_texture_transform");
-}`;
+`;
 }
 
 export function gltfMaterialStagesCpp(
@@ -371,84 +256,6 @@ ${lowered.materialProperties}
 ${gltfMaterialProjection(animationPointerMaterials)}`;
 }
 
-export const gltfTablesCpp = `std::vector<BufferViewInfo> gltf_buffer_views(
-    const ts::JsonValue& document,
-    const upstream::ParsedGlbContainer& container) {
-    std::vector<BufferViewInfo> views;
-    const auto view_json = optional(document, "bufferViews");
-    if (!view_json) return views;
-    views.reserve(view_json->array_size());
-    view_json->for_each_element([&](const ts::JsonValue& object) {
-        const std::size_t offset =
-            unsigned_or(object, "byteOffset", 0);
-        const std::size_t length =
-            unsigned_value(required(object, "byteLength"));
-        if (
-            offset > container.bin_length ||
-            length > container.bin_length - offset) {
-            throw std::runtime_error(
-                "glTF bufferView exceeds the BIN chunk.");
-        }
-        views.push_back(BufferViewInfo{
-            offset,
-            length,
-            unsigned_or(object, "byteStride", 0),
-        });
-    });
-    return views;
-}
-
-std::vector<AccessorInfo> gltf_accessors(
-    const ts::JsonValue& document,
-    const std::vector<BufferViewInfo>& views) {
-    std::vector<AccessorInfo> accessors;
-    const auto accessor_json = optional(document, "accessors");
-    if (!accessor_json) return accessors;
-    accessors.reserve(accessor_json->array_size());
-    accessor_json->for_each_element([&](const ts::JsonValue& object) {
-        // Packaging resolves every sparse accessor through the pin's own
-        // preParse hook, so a packaged document carries none. This is the
-        // BBLITE_ASSET_DIR defense: an unpackaged asset would otherwise read
-        // its unpatched base values here, exactly as the pinned
-        // resolveAccessor would without the hook.
-        if (object.has_member("sparse")) {
-            throw std::runtime_error(
-                "glTF accessor is sparse; this asset was not packaged by "
-                "bblitec, which resolves sparse accessors at generation.");
-        }
-        const std::size_t buffer_view =
-            unsigned_or(object, "bufferView", std::numeric_limits<std::size_t>::max());
-        if (buffer_view != std::numeric_limits<std::size_t>::max() && buffer_view >= views.size()) {
-            throw std::runtime_error(
-                "glTF accessor references an invalid bufferView.");
-        }
-        const ts::JsonValue type_value = required(object, "type");
-        accessors.push_back(AccessorInfo{
-            buffer_view,
-            unsigned_or(object, "byteOffset", 0),
-            unsigned_value(required(object, "count")),
-            static_cast<std::uint32_t>(unsigned_value(required(object, "componentType"))),
-            std::string(type_value.as_string_view()),
-            bool_or(object, "normalized", false),
-        });
-    });
-    return accessors;
-}
-
-/** A file's buffer views and accessors, validated against its BIN chunk. */
-struct GltfTables {
-    std::vector<BufferViewInfo> views;
-    std::vector<AccessorInfo> accessors;
-};
-
-GltfTables gltf_tables(
-    const ts::JsonValue& document,
-    const upstream::ParsedGlbContainer& container) {
-    auto views = gltf_buffer_views(document, container);
-    auto accessors = gltf_accessors(document, views);
-    return GltfTables{std::move(views), std::move(accessors)};
-}`;
-
 /** The two joint/weight sets a primitive carries. */
 const skinSets = [0, 1] as const;
 type SkinSet = (typeof skinSets)[number];
@@ -460,6 +267,12 @@ const skinStreamPointers = (set: SkinSet): string => {
     const std::uint8_t* j${set}_u16_ptr = (joints${suffix} && weights${suffix} && !j${set}_u8_ptr) ? fast_packed_joints_stream(buffer, container, views, *joints${suffix}, 2, vertex_count) : nullptr;
     const std::uint8_t* w${set}_ptr = (joints${suffix} && weights${suffix}) ? fast_packed_float_stream(buffer, container, views, *weights${suffix}, 4, vertex_count) : nullptr;`;
 };
+
+/** The native reader of a prepared primitive's topology. */
+export const gltfTopologyReader = (nonTrianglePrimitives: boolean): string =>
+    nonTrianglePrimitives
+        ? "gltf_primitive_topology"
+        : "gltf_triangle_topology";
 
 /** One vertex's joints and weights of a set, from its packed streams or by component. */
 const skinStreamDecode = (set: SkinSet): string => {
@@ -515,78 +328,6 @@ const std::uint8_t* fast_packed_index_stream(
     return fast_packed_stream(buffer, container, views, accessor, 1, expected_component_bytes, accessor.count);
 }
 
-inline Vec2 read_packed_vec2(const std::uint8_t* base, std::size_t index) noexcept {
-    float v[2];
-    std::memcpy(v, base + index * sizeof(v), sizeof(v));
-    return Vec2{v[0], v[1]};
-}
-
-inline Vec3 read_packed_vec3(const std::uint8_t* base, std::size_t index) noexcept {
-    float v[3];
-    std::memcpy(v, base + index * sizeof(v), sizeof(v));
-    return Vec3{v[0], v[1], v[2]};
-}
-
-inline Vec4 read_packed_vec4(const std::uint8_t* base, std::size_t index) noexcept {
-    float v[4];
-    std::memcpy(v, base + index * sizeof(v), sizeof(v));
-    return Vec4{v[0], v[1], v[2], v[3]};
-}
-
-inline std::array<std::uint16_t, 4> read_packed_joints_u8(const std::uint8_t* base, std::size_t index) noexcept {
-    const std::uint8_t* p = base + index * 4u;
-    return {p[0], p[1], p[2], p[3]};
-}
-
-inline std::array<std::uint16_t, 4> read_packed_joints_u16(const std::uint8_t* base, std::size_t index) noexcept {
-    std::array<std::uint16_t, 4> v{};
-    std::memcpy(v.data(), base + index * sizeof(v), sizeof(v));
-    return v;
-}
-
-${
-    nonTrianglePrimitives
-        ? `/** The native transport of a prepared primitive's WebGPU topology. */
-MeshTopology gltf_primitive_topology(std::string_view topology) {
-    if (topology == "point-list") return MeshTopology::points;
-    if (topology == "line-list") return MeshTopology::lines;
-    if (topology == "line-strip") return MeshTopology::line_strip;
-    if (topology != "triangle-list" && topology != "triangle-strip")
-        throw std::runtime_error("Unsupported prepared glTF topology.");
-    return MeshTopology::triangles;
-}`
-        : `/** The native transport of a prepared primitive's WebGPU topology. */
-MeshTopology gltf_primitive_topology(std::string_view topology) {
-    if (topology != "triangle-list")
-        throw std::runtime_error("Only triangle-list glTF primitives are supported.");
-    return MeshTopology::triangles;
-}`
-}
-
-/** A primitive's streams, resolved in the loader's order. */
-struct GltfPrimitiveStreams {
-    const AccessorInfo* positions = nullptr;
-    const AccessorInfo* normals = nullptr;
-    bool flat_normal = false;
-    const AccessorInfo* tangents = nullptr;
-    const AccessorInfo* texcoords = nullptr;
-    const AccessorInfo* texcoords1 = nullptr;
-    const AccessorInfo* colors = nullptr;
-    const AccessorInfo* joints = nullptr;
-    const AccessorInfo* weights = nullptr;
-    const AccessorInfo* joints1 = nullptr;
-    const AccessorInfo* weights1 = nullptr;
-    std::vector<const AccessorInfo*> morph_positions;
-    std::vector<const AccessorInfo*> morph_normals;
-    /** Absent, the primitive draws its vertices in order. */
-    const AccessorInfo* indices = nullptr;
-};
-
-/** Whether the pin uploads the primitive's indices as a Uint32Array. */
-bool gltf_u32_indices(const GltfPrimitiveStreams& streams) {
-    return streams.indices ? streams.indices->component_type == 5125 : streams.positions->count > 0xffff;
-}
-
 /**
  * The CPU geometry of \`streams\` in its source winding: the vertex, morph-target
  * and index streams, validated. An absent stream keeps the zeros the pin uploads
@@ -613,7 +354,7 @@ ModelGeometry decode_gltf_primitive(
     const bool flat_normal = streams.flat_normal;
     const bool opaque_colors = colors && component_count(colors->type) < 4;
     ModelGeometry geometry;
-    geometry.topology = gltf_primitive_topology(topology);
+    geometry.topology = ${gltfTopologyReader(nonTrianglePrimitives)}(topology);
     const std::size_t vertex_count = positions.count;
     geometry.vertices.resize(vertex_count);
     const std::uint8_t* pos_ptr = fast_packed_float_stream(buffer, container, views, positions, 3, vertex_count);
@@ -803,32 +544,8 @@ ${skinSets.map(skinStreamDecode).join("\n")}
 }`;
 }
 
-export const gltfBitmapDecodeCpp = `/** A document image's bitmap for Canvas2D composition, as createImageBitmap decodes it. */
-pal::DecodedImage decode_gltf_bitmap(const TextureData& texture) {
-    if (!texture.compressed.mips.empty()) throw std::runtime_error("Canvas2D composition of compressed glTF images is unsupported.");
-    if (texture.rgba_width && texture.rgba_height) {
-        return pal::DecodedImage{
-            static_cast<int>(texture.rgba_width),
-            static_cast<int>(texture.rgba_height),
-            std::vector<std::uint8_t>(texture.bytes.begin(), texture.bytes.end())};
-    }
-    return pal::decode_image(std::span<const std::uint8_t>{texture.bytes.data(), texture.bytes.size()});
-}`;
-
 export function gltfMaterialStagingCpp(animationPointer: boolean): string {
-    return `/** The materials a load builds, as the pin's caches collapse them. */
-struct GltfMaterialSelection {
-    /** Each core material's document index; the maximum is the pin's default material. */
-    std::vector<std::size_t> cores;
-    /** Each built material's core slot. */
-    std::vector<std::size_t> materials;
-    /** The document materials whose base colour an animation pointer writes. */
-    std::set<std::size_t> base_color_definitions;
-    /** The document reached the pin's base-colour pointer module. */
-    bool base_color_module = false;
-};
-
-/**
+    return `/**
  * Build the selected MaterialRecords, off the realm thread where the caller is.
  * All temporary js::Map / GltfTextureCache state stays strictly local to this
  * function and is destroyed on the same worker thread before returning, so no

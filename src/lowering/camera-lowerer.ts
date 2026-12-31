@@ -22,7 +22,6 @@ import {
 import { recordAt } from "../compiler/record-access.js";
 import { finalReturn } from "../compiler/loop-control.js";
 import {
-    cameraControlLifecycleHelpers,
     cameraControlPublication,
     lowerCameraControlLifecycle,
 } from "./camera-control-attachment.js";
@@ -369,22 +368,6 @@ CameraHandle create_arc_rotate_camera(
         if (gltfCameras) {
             this.assertParentWorldComposition();
         }
-        const parentArm = gltfCameras
-            ? `
-// src/scene/world-matrix-state.ts getWorldMatrix: with a parent the world
-// is multiplyMat4IntoBuffer(out, 0, parent.worldMatrix, 0, local, 0) — parent
-// on the left, the camera's own look-at local on the right. The record's
-// parent_world is the imported camera's fixup-node world, written by the
-// glTF loader.
-std::array<CameraMatrixScalar, 16> camera_parented_world(
-    const CameraRecord& camera,
-    const std::array<CameraMatrixScalar, 16>& local) {
-    std::array<CameraMatrixScalar, 16> world{};
-    mat4_multiply_into(world, 0, camera.parent_world, 0, local, 0);
-    return world;
-}
-`
-            : "";
         return {
             modulePath,
             symbolName,
@@ -425,6 +408,7 @@ inline void set_mesh_camera_parent(Engine& engine, MeshHandle mesh, CameraHandle
 `,
             ),
             source: `// ${this.context.provenance(modulePath, symbolName)}
+#include <bblite/units/camera_math.hpp>
 #include <bblite/upstream/camera_math.hpp>
 #include <bblite/upstream/pinned_matrix.hpp>
 #include <bblite/runtime.hpp>
@@ -449,7 +433,7 @@ static Vec3d camera_eye_position(const CameraRecord& camera, const Vec3d& target
     return arc_rotate_local_eye_position(camera, target);
 }
 
-${parentArm}${this.lowerLookAtWorld(highPrecisionMatrix)}
+${this.lowerLookAtWorld(highPrecisionMatrix)}
 
 // The camera-to-world matrix both pinned factories write through
 // \`createWorldMatrixState\` (src/camera/arc-rotate.ts cameraLocalWorldMatrix,
@@ -810,17 +794,8 @@ ${this.lowerFreeOrientation(file, declaration)}
         static_cast<std::uint32_t>(engine.cameras.size() - 1)};
 }
 
-CameraHandle create_banked_free_camera(
-    Engine& engine,
-    Vec3d position,
-    Vec3d target,
-    Vec3d up) {
-    const CameraHandle camera = create_free_camera(engine, position, target);
-    ${recordAt("engine.cameras", "camera")}.up_vector = up;
-    return camera;
-}
-
 } // namespace bbl
+#include <bblite/detail/camera_free_impl.inl>
 `,
         };
     }
@@ -947,6 +922,7 @@ CameraHandle create_banked_free_camera(
             source: `// ${this.context.provenance(modulePath, symbolName)}
 #include <bblite/js_data.hpp>
 #include <bblite/runtime.hpp>
+#include <bblite/units/world_bounds.hpp>
 #include <bblite/upstream/pinned_matrix.hpp>
 #include <bblite/upstream/pinned_world_transform.hpp>
 #include <bblite/upstream/renderer_plan.hpp>
@@ -959,6 +935,8 @@ CameraHandle create_banked_free_camera(
 
 namespace bbl {
 namespace {
+
+using namespace world_bounds_detail;
 
 ${lowerWorldAabbHelpers(this.context, { emptyAccumulator: true })}
 
@@ -992,6 +970,7 @@ void apply_arc_rotate_inertia(CameraRecord& camera);`,
 #include <bblite/upstream/camera_controls.hpp>
 #include <bblite/js_data.hpp>
 #include <bblite/pal_dom_events.hpp>
+#include <bblite/units/camera_controls.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -1003,8 +982,6 @@ void apply_arc_rotate_inertia(CameraRecord& camera);`,
 #include <string_view>
 
 namespace bbl {
-
-${cameraControlLifecycleHelpers}
 
 void clamp_camera_to_limits(CameraRecord& camera);
 ${mutations.setters()}

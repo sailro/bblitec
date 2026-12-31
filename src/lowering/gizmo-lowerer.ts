@@ -1468,26 +1468,6 @@ MaterialHandle gizmo_material(
     return material;
 }
 
-/** A widget's root: a node at the origin, oriented onto its axis. */
-TransformNodeHandle edit_gizmo_root(
-    Engine& engine,
-    Scene& scene,
-    const std::array<double, 4>& rotation,
-    Vec3 scaling) {
-    const TransformNodeHandle root = create_transform_node(
-        engine,
-        "gizmoRoot",
-        Vec3d{0.0, 0.0, 0.0},
-        Vec4{
-            static_cast<float>(rotation[0]),
-            static_cast<float>(rotation[1]),
-            static_cast<float>(rotation[2]),
-            static_cast<float>(rotation[3])},
-        scaling);
-    add_to_scene(scene, root);
-    return root;
-}
-
 /** One rendered widget part, placed the way the pinned body places it. */
 void edit_gizmo_mesh(
     Engine& engine,
@@ -3953,14 +3933,6 @@ std::array<float, 16> bbox_mat4_from_quat(
                 "createBoundingBoxGizmo",
             )}
 
-/** The pin's AabbBounds, which its layout reads four vectors off. */
-struct BoundingBoxBounds {
-    Vec3d min{};
-    Vec3d max{};
-    Vec3d centre{};
-    Vec3d size{};
-};
-
 ${pinnedGizmoBoundsGeometry(this.context)}
 
 using upstream::mat4_multiply_into;
@@ -3972,53 +3944,6 @@ ${fromQuat}
 ${computeAabb}
 
 ${rotatePoint}
-
-/**
- * The three TRS writes a pinned placement callback performs.
- *
- * A cage handle carries no parent and is positioned directly in world
- * space, so each write is one record store and \`node_trs_written\`; the
- * quaternion's setter is both.
- */
-void bbox_set_position(
-    Engine& engine,
-    MeshHandle mesh,
-    double x,
-    double y,
-    double z) {
-    ${recordAt("engine.meshes", "mesh")}.position = Vec3d{x, y, z};
-    node_trs_written(engine, mesh);
-}
-
-void bbox_set_scaling(
-    Engine& engine,
-    MeshHandle mesh,
-    double x,
-    double y,
-    double z) {
-    ${recordAt("engine.meshes", "mesh")}.scaling = Vec3{
-        static_cast<float>(x),
-        static_cast<float>(y),
-        static_cast<float>(z)};
-    node_trs_written(engine, mesh);
-}
-
-void bbox_set_rotation(
-    Engine& engine,
-    MeshHandle mesh,
-    double x,
-    double y,
-    double z,
-    double w) {
-    set_mesh_rotation_quaternion(
-        engine,
-        mesh,
-        Vec4{
-            static_cast<float>(x),
-            static_cast<float>(y),
-            static_cast<float>(z),
-            static_cast<float>(w)});
-}
 
 // ${this.context.provenance(BOUNDING_BOX_MODULE, "buildEdge")}
 void bbox_place_edge(
@@ -4065,32 +3990,6 @@ void bbox_layout(
     Vec3d world_center{};
 ${boxAxes}
 ${layoutBody}
-}
-
-/**
- * computeBoundsRecursive's parent-chain test, over the native tables.
- *
- * Upstream one SceneNode walks its own parent link to the root; a mesh here
- * parents to a mesh or to a transform node and the two live in different
- * tables, so the walk asks each link which it has.
- */
-bool bbox_is_descendant(
-    const Engine& engine,
-    const MeshRecord& mesh,
-    TransformNodeHandle root) {
-    if (mesh.transform_parent.value >= engine.transform_nodes.size()) {
-        if (mesh.parent.value >= engine.meshes.size()) return false;
-        return bbox_is_descendant(
-            engine,
-            ${recordAt("engine.meshes", "mesh.parent")},
-            root);
-    }
-    TransformNodeHandle node = mesh.transform_parent;
-    while (node.value < engine.transform_nodes.size()) {
-        if (node.value == root.value) return true;
-        node = ${recordAt("engine.transform_nodes", "node")}.parent;
-    }
-    return false;
 }
 
 /**
@@ -5369,6 +5268,7 @@ export async function registerUtilityLayer(utility: UtilityLayer): Promise<void>
         const camera = this.reachesCameraGizmo();
         const light = this.reachesLightGizmo();
         const editing = this.reachesEditGizmos();
+        const pointerDrag = this.features.includes("gizmo:pointer-drag");
         const lightGizmo = light ? this.lightGizmoSource() : undefined;
         return {
             modulePath: CAMERA_MODULE,
@@ -5383,7 +5283,9 @@ export async function registerUtilityLayer(utility: UtilityLayer): Promise<void>
 #include <bblite/runtime.hpp>
 #include <bblite/mesh_cpu_streams.hpp>
 #include <bblite/js_data.hpp>
-#include <bblite/upstream/camera_math.hpp>
+${boundingBox ? "#include <bblite/units/bounding_box_gizmo.hpp>\n" : ""}#include <bblite/units/gizmo.hpp>
+#include <bblite/units/mat4_decompose.hpp>
+${pointerDrag ? "#include <bblite/units/pointer_drag.hpp>\n" : ""}#include <bblite/upstream/camera_math.hpp>
 #include <bblite/upstream/renderer_plan.hpp>
 #include <bblite/upstream/pinned_matrix.hpp>
 ${pinnedVec3Include}#include <bblite/upstream/pinned_world_transform.hpp>
@@ -5398,62 +5300,13 @@ ${pinnedVec3Include}#include <bblite/upstream/pinned_world_transform.hpp>
 #include <string>
 
 namespace bbl {
+using namespace gizmo_detail;
 
 namespace {
 
 ${this.mathHelpers()}
 
-UtilityLayerRecord& layer_record(
-    Engine& engine,
-    UtilityLayerHandle layer) {
-    if (layer.value >= engine.utility_layers.size()) {
-        throw std::runtime_error("Invalid utility layer handle.");
-    }
-    return *${recordAt("engine.utility_layers", "layer")};
-}
-
-${
-    camera || light
-        ? `/** One gizmo mesh: the shared material, unpickable, added to the layer. */
-MeshHandle gizmo_mesh(
-    Engine& engine,
-    Scene& scene,
-    MeshHandle mesh,
-    MaterialHandle material) {
-    ${recordAt("engine.meshes", "mesh")}.material = material;
-    ${recordAt("engine.meshes", "mesh")}.pickable = false;
-    add_to_scene(scene, mesh);
-    return mesh;
-}
-
-`
-        : ""
-}${
-                camera || light || editing
-                    ? `void place_mesh(
-    Engine& engine,
-    MeshHandle mesh,
-    Vec3d position,
-    Vec3 scaling,
-    const std::array<double, 4>& rotation,
-    TransformNodeHandle parent) {
-    MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
-    record.position = position;
-    record.scaling = scaling;
-    set_mesh_rotation_quaternion(
-        engine,
-        mesh,
-        Vec4{
-            static_cast<float>(rotation[0]),
-            static_cast<float>(rotation[1]),
-            static_cast<float>(rotation[2]),
-            static_cast<float>(rotation[3])});
-    set_mesh_transform_parent(engine, mesh, parent);
-}
-
-`
-                    : ""
-            }${pinnedGizmoGeometry(this.context, { camera, light })}
+${pinnedGizmoGeometry(this.context, { camera, light })}
 
 ${pinnedGizmoFollowGeometry(this.context, { camera, light, editing })}
 
@@ -5486,131 +5339,14 @@ UtilityLayerHandle create_utility_layer(Scene& main_scene, OverlayTargets target
         static_cast<std::uint32_t>(engine.utility_layers.size() - 1u)};
 }
 
-Scene& utility_layer_scene(Engine& engine, UtilityLayerHandle layer) {
-    return layer_record(engine, layer).scene;
-}
-
-void register_utility_layer(Engine& engine, UtilityLayerHandle layer) {
-    UtilityLayerRecord& record = layer_record(engine, layer);
-    register_scene(record.scene);
-    if (rendering_context_index(engine, *record.scene.identity()))
-        move_swapchain_overlays_after_base(*record.main_scene);
-}
-
-void dispose_utility_layer(Engine& engine, UtilityLayerHandle layer) {
-    dispose_scene(layer_record(engine, layer).scene);
-}
-
-${camera ? this.cameraGizmoSource() : ""}${lightGizmo ? lightGizmo.source : ""}${this.features.includes("gizmo:pointer-drag") ? "void initialize_pointer_gizmo(Engine&, UtilityLayerHandle, EditGizmoHandle, MaterialHandle, bool);" : ""}
+${camera ? this.cameraGizmoSource() : ""}${lightGizmo ? lightGizmo.source : ""}${pointerDrag ? "void initialize_pointer_gizmo(Engine&, UtilityLayerHandle, EditGizmoHandle, MaterialHandle, bool);" : ""}
 ${this.reachesEditGizmos() ? this.editGizmos() : ""}
 
-// ${this.context.provenance(
-                AXIS_DRAG_MODULE,
-                "attachAxisDragGizmoToNode",
-                "the three sibling widgets' identical attach bodies",
-            )}
-void attach_gizmo_to_node(
-    Engine& engine,
-    EditGizmoHandle gizmo,
-    MeshHandle node) {
-    EditGizmoRecord& record = ${recordAt("engine.edit_gizmos", "gizmo")};
-    record.attached_node = node;
-    record.attached_name = node.value != invalid_handle ? name_mesh(engine, node) : MeshName{};
-    record.enabled = node.value != invalid_handle;
-}
-
-bool pointer_drag_has_collider(
-    const Engine& engine,
-    PointerDragHandle drag,
-    MeshHandle mesh) {
-    if (
-        drag.value >= engine.edit_gizmos.size() ||
-        mesh.value >= engine.meshes.size()) {
-        return false;
-    }
-    // Visible geometry and enlarged invisible colliders share one root;
-    // both identify the widget, as in the pinned collider list.
-    return ${recordAt("engine.meshes", "mesh")}.transform_parent.value ==
-        ${recordAt("engine.edit_gizmos", "drag")}.root.value;
-}
-
-${
-    this.reachedComposites().length > 0
-        ? `
-// The pin keeps useLocalCoordinates as a plain mutable field on each
-// widget, read by its follow; this is that write. It sits inside the
-// composite gate because the composite fan-out below and the composite
-// factory bodies are its only callers -- a scene reaching the four single
-// widgets alone never sets the mode, and an emitted function nothing calls
-// is a -Werror failure.
-void set_edit_gizmo_local_coordinates(
-    Engine& engine,
-    EditGizmoHandle gizmo,
-    bool use_local) {
-    ${recordAt("engine.edit_gizmos", "gizmo")}.use_local_coordinates = use_local;
-}
-
-// ${this.context.provenance(
-              COMPOSITE_MODULE,
-              "attachPositionGizmoToNode",
-              "the composite coordinate-mode fan-out beside it",
-          )}
-void attach_composite_gizmo_to_node(
-    Engine& engine,
-    CompositeGizmoHandle gizmo,
-    MeshHandle node) {
-    for (std::uint32_t i = 0; i < gizmo.part_count; ++i) {
-        attach_gizmo_to_node(engine, gizmo.parts[i], node);
-    }
-}
-
-void set_composite_gizmo_local_coordinates(
-    Engine& engine,
-    CompositeGizmoHandle gizmo,
-    bool use_local) {
-    for (std::uint32_t i = 0; i < gizmo.local_coordinate_count; ++i) {
-        set_edit_gizmo_local_coordinates(
-            engine, gizmo.parts[i], use_local);
-    }
-}
-
-void dispose_composite_gizmo(
-    Engine& engine,
-    CompositeGizmoHandle gizmo,
-    UtilityLayerHandle layer) {
-    Scene& scene = utility_layer_scene(engine, layer);
-    for (std::uint32_t i = 0; i < gizmo.part_count; ++i) {
-        const EditGizmoHandle part = gizmo.parts[i];
-        if (part.value >= engine.edit_gizmos.size()) continue;
-        EditGizmoRecord& record = ${recordAt("engine.edit_gizmos", "part")};
-        record.dispose_pointer();
-        record.dispose_pointer = []() {};
-        std::vector<MeshHandle> meshes;
-        for (const MeshHandle mesh : scene.meshes) {
-            if (
-                mesh.value < engine.meshes.size() &&
-                ${recordAt("engine.meshes", "mesh")}.transform_parent.value ==
-                    record.root.value) {
-                meshes.push_back(mesh);
-            }
-        }
-        for (const MeshHandle mesh : meshes) {
-            remove_from_scene(scene, mesh);
-        }
-        record.attached_node = {};
-        record.attached_name.reset();
-        record.enabled = false;
-        record.dragging = false;
-        record.hovering = false;
-    }
-}
-`
-        : ""
-}
 ${boundingBox ? boundingBox.factories : ""}
-${this.features.includes("gizmo:pointer-drag") ? lowerPointerDrag(this.context, this.features.includes("gizmo:plane-rotation")) : ""}
+${pointerDrag ? lowerPointerDrag(this.context, this.features.includes("gizmo:plane-rotation")) : ""}
 } // namespace bbl
-`,
+#include <bblite/detail/gizmo_impl.inl>
+${this.reachedComposites().length > 0 ? "#include <bblite/detail/edit_gizmo_impl.inl>\n" : ""}${pointerDrag ? "#include <bblite/detail/pointer_drag_impl.inl>\n" : ""}`,
         };
     }
 }

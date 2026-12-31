@@ -671,18 +671,10 @@ export function lowerStorageBuffer(
         symbolName: "createStorageBuffer",
         header: "",
         source: `#include <bblite/pal_gpu_storage_buffer.hpp>
+#include <bblite/units/storage_buffer.hpp>
 ${readback ? "#include <bblite/pal_gpu_storage_readback.hpp>" : ""}
 namespace bbl {
 namespace upstream {${storageBufferDescriptorCpp(context)}}
-static double storage_buffer_registry_size(const Engine& engine) {
-    return static_cast<double>(std::count_if(engine.storage_buffers.begin(),engine.storage_buffers.end(),[](const auto& record){return record.registered;}));
-}
-static std::vector<StorageBufferHandle> storage_buffer_registry_snapshot(const Engine& engine) {
-    std::vector<StorageBufferHandle> result;
-    for (std::uint32_t slot=0;slot<engine.storage_buffers.size();++slot)
-        if (const auto& record = engine.storage_buffers[slot]; record.registered) result.push_back(StorageBufferHandle{slot, {}, record.generation, record.byte_length});
-    return result;
-}
 ${lowerStorageHandleCheck(context)}
 struct SourceStorageBuffer final : pal::StorageBufferOwner {
 ${ownerMethod(context, "updateStorageBuffer", readback)}

@@ -4,8 +4,10 @@ import { sharedPinnedContext } from "../src/lowering/context.js";
 import { fogFrameHeader } from "../src/lowering/fog-frame-lowerer.js";
 import { fogVolumeHeader } from "../src/lowering/fog-volume-lowerer.js";
 import { LightLowerer } from "../src/lowering/light-lowerer.js";
-import { pinnedMatrixHeader } from "../src/lowering/pinned-matrix.js";
-import { pinnedWorldTransformHeader } from "../src/lowering/pinned-world-transform.js";
+import {
+    pinnedTransformHeadersFlag,
+    runGeneratedProgram,
+} from "./native-fixture.js";
 
 /** The camera of the tests' fogs, but for its world. */
 export const CAMERA = { nearPlane: 1, farPlane: 50, fov: 1 };
@@ -29,8 +31,6 @@ const headerBody = (header: string): string =>
 const lowerFogHeaders = () => {
     const context = sharedPinnedContext();
     return {
-        transforms: `${headerBody(pinnedMatrixHeader(context))}
-${headerBody(pinnedWorldTransformHeader(context))}`,
         fog: `${headerBody(new LightLowerer(context).lowerMatrix().source)}
 ${headerBody(fogVolumeHeader(context))}
 ${headerBody(fogFrameHeader(context))}
@@ -45,7 +45,8 @@ export const fogSource = (projection: Iterable<number> = IDENTITY): string => {
 #include <bblite/runtime.hpp>
 #include <cstdio>
 #include <span>
-${fogHeaders.transforms}
+#include <bblite/upstream/pinned_matrix.hpp>
+#include <bblite/upstream/pinned_world_transform.hpp>
 /** The camera's world, moved by \`camera_x\`, its view and its projection, as the pin computes them. */
 static double camera_x = 0.0;
 using Matrix = std::array<float, 16>;
@@ -106,3 +107,12 @@ struct Rig {
 };
 `;
 };
+/** Runs a program `fogSource` starts; what it printed. */
+export const runFogProgram = (
+    tools: Parameters<typeof runGeneratedProgram>[0],
+    name: string,
+    program: string,
+): string =>
+    runGeneratedProgram(tools, name, program, {
+        flags: [pinnedTransformHeadersFlag()],
+    });

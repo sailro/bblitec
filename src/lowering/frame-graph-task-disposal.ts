@@ -24,7 +24,7 @@ export function taskDisposedCpp(record: string, taskDisposal: boolean): string {
  * through `dispose_render_target`. A refreshed task's override (`tracked`,
  * `dirty`) clears the same list.
  */
-export function lowerRenderTaskDisposal(context: LoweringContext): string {
+export function assertRenderTaskDisposal(context: LoweringContext): void {
     const dispose = context.propertyFunction(
         baseModule,
         "_createAutomaticRenderTask",
@@ -114,31 +114,6 @@ export function lowerRenderTaskDisposal(context: LoweringContext): string {
     `,
         "Refreshed task disposal",
     );
-    return `// ${context.provenance(baseModule, "_createAutomaticRenderTask dispose", `${refreshModule}#enableRenderTaskMeshRefresh`)}
-void dispose_render_task(Engine& engine, TaskHandle handle) {
-    FrameTaskRecord& task = ${recordAt("engine.frame_tasks", "handle")};
-    if (task.kind != FrameTaskKind::render) throw std::runtime_error("RenderTask.dispose requires a render task.");
-    if (task.disposed) return;
-    task.disposed = true;
-    task.render_meshes.clear();
-    ++engine.draw_list_epoch;
-    // \`_ownsTargets\`.
-    if (!task.render.shared_target) {
-        dispose_render_target(engine, task.render.target);
-        dispose_render_target(engine, task.render.resolve_target);
-    }
-    // \`drawBindingLifecycle\`, which \`enablePbrSsao\` installs, retires the
-    // task's draw bindings and the texture leases they hold; a backend's
-    // groups belong to its mesh draw states and lease nothing.
-    // Geometry depth is eager; a task-owned depth target (an overlay's) is not.
-    if (task.render.depth.target.value != invalid_handle)
-        dispose_render_target(engine, task.render.depth.target);
-    // No native target signature installs the
-    // \`_batchState\` collector. A backend keeps the task's pass block
-    // (\`_sceneUBO\`) until teardown, since task handles are never reused,
-    // and refuses to execute the disposed task.
-}
-`;
 }
 
 /**
@@ -290,20 +265,7 @@ void dispose_frame_task(Engine& engine, TaskHandle handle) {
     FrameTaskRecord& task = ${recordAt("engine.frame_tasks", "handle")};
 ${effect ? "    if (task.kind == FrameTaskKind::effect) return dispose_effect_render_task(engine, handle);\n" : ""}\
 ${render ? "    if (task.kind == FrameTaskKind::render) return dispose_render_task(engine, handle);\n" : ""}\
-    if (task.disposed) return;
-    task.disposed = true;
-    if (task.copy.owns_target) dispose_render_target(engine, task.copy.target);
-    // A pass its caller gave no target draws into its own.
-    for (const PostProcessPassOptions& pass : task.post_process.passes)
-        if (pass.target.value == invalid_handle) dispose_owned_render_target(engine, pass.output_target);
-    // The later ones are sized from the earlier.
-    for (const auto* targets : {&task.post_process.intermediates, &task.screen_space.intermediates})
-        for (auto target = targets->rbegin(); target != targets->rend(); ++target)
-            dispose_owned_render_target(engine, *target);
-    for (const RenderTargetHandle target :
-         {task.screen_space.stable, task.screen_space.history, task.msaa_resolve.output_target,
-          task.msaa_resolve.depth_target, task.ssr.output_target, task.ssr_composite.output_target})
-        dispose_owned_render_target(engine, target);
+    dispose_frame_task_targets(engine, task);
 }
 
 `;

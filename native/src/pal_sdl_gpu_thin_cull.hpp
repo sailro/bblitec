@@ -410,7 +410,7 @@ inline SdlThinCullPassOverrides run_sdl_thin_instance_cull(
         (void)allow_colors;
 #endif
         const MeshRecord& record = handle_at(engine.meshes, draw.item.mesh);
-        const bool vat = record.has_vat;
+        const bool vat = record.vat != nullptr;
         // Only the built-in PBR VAT shader decodes the compacted source-slot index (`MSH_VAT`).
         if (vat && draw.item.material_kind != upstream::RenderMaterialKind::pbr)
             continue;

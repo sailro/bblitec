@@ -310,6 +310,8 @@ export interface ParticleSprite2DBinding {
     readonly exact: boolean;
     /** Reads the frozen system's retained sheet and continuation. */
     readonly retained: boolean;
+    /** Scene code reaches its bridges. */
+    readonly bridges?: true;
     readonly autoStart: boolean;
     readonly pixelsPerUnit: number;
     readonly originPx: readonly [number, number];
@@ -346,21 +348,19 @@ const optionalCpp = (value: number | boolean | undefined): string =>
 export function particleSprite2DRegistration(
     context: LoweringContext,
     bindings: readonly ParticleSprite2DBinding[],
-): { includes: readonly string[]; header: string; source: string } {
+): { includes: readonly string[]; source: string } {
     const exact = bindings.some((binding) => binding.exact);
     const plain = bindings.some((binding) => !binding.exact);
     const retained = bindings.some((binding) => binding.retained);
-    const live = bindings.some((binding) =>
-        binding.systems.some((entry) => entry.simulation !== undefined),
-    );
+    const kept = bindings.some((binding) => binding.bridges);
     const { includes, structs, functions } = lowerRegistrars(context, {
         plain,
         exact,
     });
     const defaults = sprite2DLayerDefaults();
     const register = (name: string): string =>
-        live
-            ? `keep_live_bridges(request, bbl::${name}(target, set, options)->bridges)`
+        kept
+            ? `keep_bridges(request, bbl::${name}(target, set, options)->bridges)`
             : `static_cast<void>(bbl::${name}(target, set, options))`;
     const [plainCall, exactCall] = [
         "register_node_particle_set2_d",
@@ -368,31 +368,9 @@ export function particleSprite2DRegistration(
     ].map(register);
     return {
         includes,
-        header: `
-/**
- * registerNodeParticleSet2D, or its exact-blend form, over the systems
- * binding \`request\` walks.
- */
-void register_node_particle_set_2d(
-    Engine& engine,
-    SpriteRendererHandle renderer,
-    int request, std::optional<std::array<double, 2>> origin = {});
-${
-    live
-        ? `
-/**
- * \`bridge.originPx[axis] = value\` on a live pure-2D binding's bridge: the
- * mapping the per-frame sync reads, moved by scene code.
- */
-void set_node_particle_2d_origin(int request, int bridge, int axis, double value);
-
-/** \`bridge.system.buffer.alive\` on a live pure-2D binding's bridge. */
-double node_particle_2d_alive(int request, int bridge);
-`
-        : ""
-}`,
         source: `
 namespace bbl {
+using namespace node_particles_detail;
 namespace {
 
 /** The graph's texture, which its packaged asset or its pixels stand for. */
@@ -401,11 +379,6 @@ struct ParticleTextureView {
     const upstream::BakedSystem* baked = nullptr;
     double width = 0;
     double height = 0;
-};
-
-struct ParticleSheetView {
-    double cell_width = 0;
-    double cell_height = 0;
 };
 
 /** The pin's particle system: its baked facts, and what simulates it, if anything does. */
@@ -433,29 +406,6 @@ struct NodeParticleSetView {
     js::Array<ParticleSystemView> systems;
 };
 
-struct SpriteRendererView {
-    Engine* engine = nullptr;
-    SpriteRendererHandle renderer{};
-};
-
-struct BridgeAtlasView {
-    Engine* engine = nullptr;
-    SpriteAtlasHandle atlas{};
-};
-
-/** The pin's \`Sprite2DLayer\`, over its native record. */
-struct BridgeLayerView {
-    Engine* engine = nullptr;
-    Sprite2DLayerHandle layer{};
-    [[nodiscard]] Sprite2DLayerRecord& record() const { return ${recordAt("engine->sprite_layers", "layer")}; }
-    [[nodiscard]] BridgeAtlasView atlas() const { return {engine, record().atlas}; }
-};
-
-/** A layer's \`view\`. */
-struct BridgeLayerViewport {
-    BridgeLayerView layer;
-};
-
 ${structs}
 
 BridgeAtlasView bridge_atlas(const ParticleTextureView& texture, const BridgeAtlasOptions& options) {
@@ -481,18 +431,6 @@ BridgeLayerView bridge_layer(const BridgeAtlasView& atlas, const BridgeLayerOpti
     })};
     if (options.view) layer.record().view = js::present(options.view).layer.record().view;
     return layer;
-}
-${
-    exact
-        ? `
-void set_bridge_layer_blend(const BridgeLayerView& layer, const SpriteBlendDescriptor& blend) {
-    layer.record().blend = blend;
-}
-
-/** The generated Multiply fragment is the layer's only custom program. */
-void attach_multiply_shader(const BridgeLayerView& layer) { layer.record().custom_shader = 1u; }
-`
-        : ""
 }
 void start_bridge_system(const ParticleSystemView& system) {
     if (system.simulation) system.simulation->start();
@@ -525,14 +463,6 @@ ${
         : ""
 }\
     sync(baked.cells, !system.simulation && baked.has_cells);
-}
-
-void attach_bridge_layer(const SpriteRendererView& target, const BridgeLayerView& layer) {
-    add_sprite_renderer_layer(*target.engine, target.renderer, layer.layer);
-}
-
-void detach_bridge_layer(const SpriteRendererView& target, const BridgeLayerView& layer) {
-    static_cast<void>(remove_sprite_renderer_layer(*target.engine, target.renderer, layer.layer));
 }
 
 /** The renderer's hook, which has no work over systems nothing can move. */
@@ -595,30 +525,30 @@ ${bindings
     .join("\n")}
 };
 ${
-    live
+    kept
         ? `
-/** What scene code reaches on a live binding's bridges: their shared origin pair and their system. */
-struct LiveBridge {
+/** What scene code reaches on a binding's bridges: their shared origin pair and their system. */
+struct KeptBridge {
     js::Tuple<2> origin;
     ParticleSystemView system;
 };
 
-std::vector<LiveBridge>& live_bridges(int request) {
-    static std::array<std::vector<LiveBridge>, ${bindings.length}> bridges;
+std::vector<KeptBridge>& kept_bridges(int request) {
+    static std::array<std::vector<KeptBridge>, ${bindings.length}> bridges;
     return bridges[static_cast<std::size_t>(request)];
 }
 
 template <class Bridges>
-void keep_live_bridges(int request, const Bridges& bridges) {
-    std::vector<LiveBridge>& kept = live_bridges(request);
+void keep_bridges(int request, const Bridges& bridges) {
+    std::vector<KeptBridge>& kept = kept_bridges(request);
     kept.clear();
     for (const auto& bridge : bridges) kept.push_back({bridge->origin_px, bridge->system});
 }
 
-LiveBridge& live_bridge(int request, int bridge) {
-    std::vector<LiveBridge>& kept = live_bridges(request);
+KeptBridge& kept_bridge(int request, int bridge) {
+    std::vector<KeptBridge>& kept = kept_bridges(request);
     if (static_cast<std::size_t>(bridge) >= kept.size())
-        throw std::runtime_error("No live pure-2D bridge for this binding.");
+        throw std::runtime_error("No pure-2D bridge for this binding.");
     return kept[static_cast<std::size_t>(bridge)];
 }
 `
@@ -665,14 +595,15 @@ ${
 }
 }
 ${
-    live
+    kept
         ? `
 void set_node_particle_2d_origin(int request, int bridge, int axis, double value) {
-    live_bridge(request, bridge).origin[static_cast<std::size_t>(axis)] = value;
+    kept_bridge(request, bridge).origin[static_cast<std::size_t>(axis)] = value;
 }
 
 double node_particle_2d_alive(int request, int bridge) {
-    return live_bridge(request, bridge).system.simulation->alive();
+    const ParticleSystemView& system = kept_bridge(request, bridge).system;
+    return system.simulation ? system.simulation->alive() : static_cast<double>(system.baked->particle_count);
 }
 `
         : ""

@@ -30,15 +30,6 @@ const DECOMPOSE_MODULE = "src/math/decompose-mat4.ts";
 const DETERMINANT_MODULE = "src/math/mat4-determinant3.ts";
 const QUAT_BASIS_MODULE = "src/math/create-quat-from-rotation-mat4.ts";
 
-/** The pin's own `{x, y, z, w}`, as its math helpers return one. */
-const PINNED_QUAT_DECLARATION = `/** The pin's own \`{x, y, z, w}\`, as its math helpers return one. */
-struct PinnedQuat {
-    double x;
-    double y;
-    double z;
-    double w;
-};`;
-
 /** The name the emitted rotation fold answers to. */
 export const PINNED_DECOMPOSE_ROTATION = "pinned_mat4_decompose_rotation";
 
@@ -163,7 +154,6 @@ export function lowerMat4DecomposeRotation(context: LoweringContext): string {
     );
 
     return [
-        PINNED_QUAT_DECLARATION,
         determinant,
         basis,
         // decomposeMat4, specialized to the rotation its one caller reads.
@@ -260,27 +250,7 @@ export function lowerMat4DecomposeFull(context: LoweringContext): string {
         },
     );
 
-    return [
-        `struct PinnedParentVec3 {
-    double x;
-    double y;
-    double z;
-};`,
-        `struct PinnedParentQuat {
-    double x;
-    double y;
-    double z;
-    double w;
-};`,
-        `struct PinnedParentDecomposed {
-    PinnedParentVec3 translation;
-    PinnedParentQuat rotation;
-    PinnedParentVec3 scale;
-};`,
-        determinant,
-        basis,
-        decompose,
-    ].join("\n\n");
+    return [determinant, basis, decompose].join("\n\n");
 }
 
 /** The pin's quaternion-basis fold, projected onto a caller-owned record. */

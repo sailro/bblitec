@@ -209,10 +209,6 @@ test("glTF accessors preserve pinned widths, normalization and zero-filled stora
         };
     });
     const loader = new GltfLowerer(context).lowerLoaderAdapter().source;
-    const records = loader.slice(
-        loader.indexOf("struct BufferViewInfo {"),
-        loader.indexOf("using Matrix ="),
-    );
     const helpers =
         cppSection(
             loader,
@@ -232,13 +228,6 @@ test("glTF accessors preserve pinned widths, normalization and zero-filled stora
         .replace("component_count(", "changed_component_count(")
         .replace("component_size(", "changed_component_size(");
     const directory = resolve("artifacts/test-gltf-accessor");
-    const parserHeader = new GltfLowerer(context).lowerGlbParser().header;
-    const containerStart = parserHeader.indexOf("struct ParsedGlbContainer {");
-    assert.ok(containerStart >= 0);
-    const containerRecord = parserHeader.slice(
-        containerStart,
-        parserHeader.indexOf("\n};", containerStart) + 3,
-    );
     mkdirSync(directory, { recursive: true });
     writeFileSync(
         join(directory, "expected.json"),
@@ -249,16 +238,14 @@ test("glTF accessors preserve pinned widths, normalization and zero-filled stora
     writeFileSync(
         source,
         `#include <bblite/ts_runtime.hpp>
+#include <bblite/units/gltf_container.hpp>
+#include <bblite/units/gltf_document.hpp>
 #include <nlohmann/json.hpp>
 #include <cassert>
 #include <fstream>
 #include <unordered_map>
-namespace bbl { namespace upstream {
-${containerRecord}
-}
-${records}
-using JsonArray = ts::JsonValue::Array;
-${["ts::JsonValue required(", "std::optional<ts::JsonValue> optional("].map((signature) => cppFunction(loader, signature)).join("\n")}
+namespace bbl {
+using namespace gltf_detail;
 ${lowerGltfParserJson(context)}
 ${helpers}
 ${changedReaders.join("\n")}

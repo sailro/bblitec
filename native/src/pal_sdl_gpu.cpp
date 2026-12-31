@@ -1283,7 +1283,7 @@ struct OpaqueWorldBounds {
             world_radius = local_sphere[3] * std::sqrt(max_scale_sq);
             bounds_valid = std::isfinite(wx) && std::isfinite(wy) && std::isfinite(wz) &&
                            std::isfinite(world_radius) && !record.skinned &&
-                           !record.morph_targets_attached && !record.has_vat;
+                           !record.morph_targets_attached && !record.vat;
         }
     }
     if (out_bounds) {
@@ -3878,7 +3878,7 @@ public:
                     if (streamed[draw.item_index])
                         continue;
                     const MeshRecord& palette_mesh = handle_at(engine.meshes, draw.item.mesh);
-                    if (palette_mesh.bone_matrices.empty() && !palette_mesh.has_vat)
+                    if (palette_mesh.bone_matrices.empty() && !palette_mesh.vat)
                         continue;
                     bool skeleton_draw = false;
 #if BBLITE_STANDARD_SKELETON

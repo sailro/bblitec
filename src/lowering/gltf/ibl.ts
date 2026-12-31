@@ -1,14 +1,6 @@
 import { brdfLutShape } from "../../ibl-brdf-lut.js";
 
-/** The packaged BRDF table every loaded IBL environment reads. */
-export function gltfIblBrdfLutCpp(): string {
-    return `/** EXT_lights_image_based's split-sum BRDF table, packaged as rgba16f. */
-std::vector<std::uint8_t> gltf_ibl_brdf_lut() {
-    return pal::read_binary_file(asset_path("gltf-ibl-brdf-lut.rgba16f"));
-}`;
-}
-
-/** prepare_gltf's read of that table, for a plan that loads an IBL environment. */
+/** prepare_gltf's read of the packaged BRDF table, for a plan that loads an IBL environment. */
 export function gltfIblPreparationCpp(): string {
     return `    if (required(required(mesh_plan, "ibl"), "textures").array_size() != 0)
         file.brdf_lut = GltfLoadPromise<std::vector<std::uint8_t>>::settle(gltf_ibl_brdf_lut);`;

@@ -43,6 +43,8 @@ export interface LoweredSource {
     symbolName: string;
     /** Every pinned symbol the source cites, when it holds more than one. */
     cited?: readonly PinnedSymbol[];
+    /** One unit whatever its weight: its frame code inlines its own helpers. */
+    whole?: boolean;
 }
 
 export interface PinnedSymbol {

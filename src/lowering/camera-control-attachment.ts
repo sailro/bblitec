@@ -219,18 +219,6 @@ export function lowerCameraControlLifecycle(
     };
 }
 
-export const cameraControlLifecycleHelpers = `
-namespace {
-void camera_control_remove_callback(SnapshotList<js::Callback<void(double)>>& callbacks,
-                                    double index, double count) {
-    const auto offset = static_cast<std::size_t>(index);
-    const auto length = static_cast<std::size_t>(count);
-    callbacks.erase(callbacks.begin() + static_cast<std::ptrdiff_t>(offset),
-                    callbacks.begin() + static_cast<std::ptrdiff_t>(offset + length));
-}
-} // namespace
-`;
-
 /** Native owner transport; the supplied registration and removal bodies are pinned. */
 export function cameraControlPublication(lifecycle: {
     initialization: string;

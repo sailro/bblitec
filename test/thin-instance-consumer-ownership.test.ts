@@ -12,10 +12,12 @@ import {
 } from "../src/pinned-shader-composer.js";
 import {
     cppFunction,
+    cppRecord,
     cppSection,
     optionalNativeFixtureTools,
     runGeneratedProgram,
 } from "./native-fixture.js";
+import { nativeUnitSource } from "./unit-native-sources.js";
 
 const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 const literal = (values: ArrayLike<number>) =>
@@ -124,10 +126,12 @@ test("hierarchy bindings retain their original array while dirty/count writes ad
         `
 #include <bblite/runtime.hpp>
 #include <bblite/thin_instance.hpp>
+#include <bblite/units/mesh_hierarchy.hpp>
 #include <cassert>
 namespace bbl {
 ${cppFunction(api, "void set_thin_instances(")}
 ${cppFunction(api, "void set_thin_instance_count(")}
+using namespace scene_detail;
 ${lowerHierarchyInstanceOperations(context)}
 }
 int main() {
@@ -136,9 +140,9 @@ int main() {
     {
         const bbl::js::F32Array readonly_receiver{1,2,3,4};
         retained_identity = readonly_receiver.identity();
-        auto same = bbl::copy_hierarchy_binding_matrices(readonly_receiver,1,0,3);
+        auto same = bbl::scene_detail::copy_hierarchy_binding_matrices(readonly_receiver,1,0,3);
         assert(same.identity()==retained_identity && readonly_receiver[1]==1 && readonly_receiver[3]==3);
-        retained = bbl::copy_hierarchy_binding_matrices(bbl::js::F32Array(same),0,2,4);
+        retained = bbl::scene_detail::copy_hierarchy_binding_matrices(bbl::js::F32Array(same),0,2,4);
         assert(retained.identity()==retained_identity);
     }
     assert(retained.identity()==retained_identity && retained[0]==2 && retained[1]==3);
@@ -249,7 +253,7 @@ test("F64 thin-instance bounds and physics retain source precision through array
     const numericHelpers = cppSection(
         thin.helpers,
         "// Generated from",
-        "MeshRecord* thin_mesh(",
+        "bool thin_prepare_carrier(",
     );
     runGeneratedProgram(
         native,
@@ -264,6 +268,9 @@ namespace bbl::upstream {
 std::array<float, 16> mesh_world_matrix(const Engine&, const MeshRecord&) { return {}; }
 }
 namespace bbl {
+${cppRecord(nativeUnitSource("units/world_bounds.hpp"), "struct WorldAabbMesh {")}
+${cppFunction(nativeUnitSource("units/world_bounds.hpp"), "inline void read_thin_instance_world_bounds(")}
+${cppFunction(nativeUnitSource("units/world_bounds.hpp"), "inline WorldAabbMesh world_aabb_mesh(")}
 ${lowerWorldAabbHelpers(context, { emptyAccumulator: true })}
 struct ThinPhysicsState {
     pal::PhysicsTransform transform{};

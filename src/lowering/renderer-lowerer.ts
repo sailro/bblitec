@@ -77,10 +77,7 @@ import {
     type PinnedBinding,
 } from "./pinned-numeric-lowerer.js";
 import { packagedWgsl } from "../pinned-wgsl-build.js";
-import {
-    meshProfileBeginCpp,
-    type MeshProfileTable,
-} from "./resource-profiles.js";
+import { type MeshProfileTable } from "./resource-profiles.js";
 import { lowerStandardMeshAlpha } from "./standard-mesh-alpha.js";
 import { lowerRenderBucket } from "./render-bucket.js";
 import {
@@ -1500,6 +1497,7 @@ ${options.standardVertexAlpha ? "#include <bblite/js_data.hpp>\n" : ""}\
 #include <bblite/upstream/pinned_surface.hpp>
 // CameraMatrixScalar: the width the camera's world is kept at, which the
 // view transpose below reads it back in.
+#include <bblite/units/renderer_plan_types.hpp>
 #include <bblite/upstream/camera_math.hpp>
 #include <bblite/features/shader_external_textures.hpp>
 
@@ -1736,167 +1734,14 @@ inline void require_shader_instance_layout(const RenderItem& item, const Engine&
 void require_shader_external_textures(const Engine& engine, const RenderPlan& plan);
 #endif
 
-${options.meshProfiles ? "void begin_scene_mesh_profile(Engine& engine, std::uint32_t profile);\n" : ""}\
-RenderPlan build_render_plan(const Scene& scene, const Engine& engine);
-RenderFeatures build_render_features(
-    const Scene& scene,
-    const Engine& engine);
-RenderDrawLists build_render_draw_lists(
-    std::span<const RenderItem> items,
-    const Engine& engine);
-RenderDrawLists build_render_task_draw_lists(
-    const RenderPlan& plan,
-    const Engine& engine,
-    const FrameTaskRecord& task);
-/** The transparent list's per-frame refresh: its visible candidates, sorted
- *  back to front under the pass camera (\`sortTransparentBindings\`), which
- *  a camera-less pass skips as the pin's own early return does. */
-void sort_transparent_draws(
-    RenderDrawList& transparent,
-    const Engine& engine,
-    const CameraRecord* camera);
-RenderItem bind_render_item(
-    RenderItem item,
-    const Engine& engine,
-    MaterialHandle material);
-RenderPipelineKind render_pipeline_kind(const RenderItem& item);
-// The aspect ratio is a JavaScript number in
-// src/camera/camera.ts getEffectiveAspectRatio, and the pinned
-// projection writer divides by it before its single float32 store.
-/** The render-target ratio a camera's viewport scales, which is the ratio
- *  every projection below is built at. A camera with no viewport takes the
- *  pin's own literal 1 and reads exactly as it did. */
-double effective_aspect_ratio(
-    const CameraRecord& camera,
-    double target_width,
-    double target_height);
 ${lowerShaderSystemDependencyConstants(this.context)}
 ${lowerShaderSystemMatrixRouting(this.context)}
 ${lowerShaderSystemCache(this.context)}
 ${lowerShaderBindingUpdate(this.context)}
 ${lowerThinInstanceBindingUpdate(this.context)}
-/** The pixel rectangle a scene pass sets its viewport and scissor to. */
-PixelViewport resolve_camera_viewport(
-    const CameraRecord& camera,
-    double target_width,
-    double target_height);
-/** The perspective projection alone, which the splat stage reads beside the
- *  view and the skybox builds its own view-projection from. */
-std::array<float, 16> build_projection(
-    const CameraRecord& camera,
-    double aspect);
-/** The projection the scene's own view-projection is built from -- the same
- *  arm, so a shader material declaring the projection system uniform reads
- *  the factor of that product rather than a second answer to it. */
-std::array<float, 16> build_scene_projection(
-    const CameraRecord& camera,
-    double aspect);
-std::array<float, 16> build_view_projection(
-    const CameraRecord& camera,
-    double aspect);
-// The pin's scene.view, from the camera's own world matrix. Declared because
-// the pinned PBR variants read it out of the scene block a PAL fills, where the
-// transcribed fragment never needed it.
-std::array<float, 16> build_view_matrix(
-    const std::array<CameraMatrixScalar, 16>& camera_world);
-std::array<float, 16> build_camera_view_matrix(const CameraRecord& camera);
 ${lowerShaderSystemWriter(this.context)}
 ${lowerShaderSystemBlockFinish(this.context)}js::F32Array get_camera_view_matrix(const CameraRecord& camera);
-js::F32Array get_camera_projection_matrix(const CameraRecord& camera, double aspectRatio);
-js::F32Array get_camera_view_projection_matrix(const CameraRecord& camera, double aspectRatio);
-// One mesh's local matrix: the raw matrix setParent kept, else the pin's
-// own composeTrsLocalMatrix, both read by pinned_world_transform.hpp's
-// mesh_node_local. A plain function so a fixture can stand in for it.
-std::array<float, 16> mesh_local_matrix(const MeshRecord& mesh);
-// One mesh's \`worldMatrix\`: its own composition under its parent chain.
-//
-// world-matrix-state.ts resolves a node's world as parent.worldMatrix
-// times local, recursively. A mesh's parent is a mesh, a transform node or
-// the node world its loader recorded (\`parent_world\`, the imported root's
-// live edit on its left); a factory mesh with none is its own local matrix.
-std::array<float, 16> mesh_world_matrix(
-    const Engine& engine,
-    const MeshRecord& mesh);
-// The same world at the composition's own double width, for a consumer
-// that subtracts an eye before narrowing.
-std::array<double, 16> mesh_world_matrix_f64(
-    const Engine& engine,
-    const MeshRecord& mesh);
-// The corresponding world matrix for the parent kind setParent accepts.
-std::array<float, 16> transform_node_world(
-    const Engine& engine,
-    TransformNodeHandle node);
-
-${
-    options.mirroredMeshes
-        ? `// The mirrored-mesh watcher, run once per frame on an opted-in scene.
-//
-// std-mirrored-support.ts compares each mesh's live world determinant
-// against the sign its renderable was built at and enqueues a material
-// swap when the sign flips, because frontFace is baked into the pipeline
-// object. Returns whether any mesh flipped, which is this port's
-// equivalent of that queue: the caller rebuilds the render plan, which is
-// where a pipeline is chosen.
-bool refresh_mirrored_meshes(Scene& scene, Engine& engine);`
-        : ""
-}\
-${
-    options.floatingOrigin
-        ? `// A mesh's world matrix, eye-relative: the camera's world translation is
-// subtracted from the double composition before the single float store,
-// the precision-recovery trick of pack-mat4-with-offset.ts.
-std::array<float, 16> mesh_world_eye_relative(
-    const Engine& engine,
-    const MeshRecord& mesh,
-    Vec3d eye);`
-        : ""
-}\
-${options.gpuInstancing ? pinnedInstanceAttributesCpp(this.context) : ""}\
-${
-    options.picking
-        ? `// src/picking/gpu-picker.ts: the picker walks the scene's meshes and
-// takes the ones whose pickable flag is not false. One definition, because
-// both backends' pick passes ask it, and because the pin's own predicate has
-// arms this port has not reached yet -- a supplied pickFilter, and
-// picking-ignore.ts's PickIgnore set -- which belong beside this one rather
-// than in two hand-written guards.
-//
-// It reads the RECORD, not the render item: upstream re-walks scene.meshes on
-// every pickAsync, so a flag written after the last membership change still
-// reaches the next pick. A copy taken when the plan was built would freeze it.
-bool pick_candidate(const MeshRecord& mesh);
-`
-        : ""
-}// scene-node.ts visible: undefined or true draws, false skips. One
-// definition, because the draw-list seam and both backends' depth-only task
-// path ask it -- that path consumes no draw list, so it cannot inherit the
-// seam's answer. The seam re-runs on the visibility epoch (setMeshVisible's
-// bump), which is what makes an epoch write land the same frame while a
-// bare field write waits for the next rebuild.
-bool mesh_draws(const MeshRecord& mesh);
-bool render_item_material_draws(const RenderItem& item, const Engine& engine);
-bool render_item_draws_now(const RenderItem& item, const Engine& engine);
-// src/render/mesh-light-selection.ts lightAffectsMesh: a light applies to the meshes its
-// includedOnlyMeshIds names, or to every mesh its excludedMeshIds does
-// not. One definition, because both the Standard slot writer and the pinned
-// per-draw mesh block need the same per-mesh light set.
-bool light_affects_mesh(
-    const LightRecord& light,
-    const MeshRecord& mesh);
-// src/render/mesh-light-selection.ts writeMeshLightSelection's walk: how many
-// of the scene's lights affect a mesh, and the pin's type of the last one --
-// the single light when only one does. The PBR variant key and the group
-// widening's light paths walk it alike.
-struct MeshLightSelection {
-    std::uint32_t count = 0;
-    std::string_view single_type;
-};
-MeshLightSelection mesh_light_selection(
-    const Engine& engine,
-    const Scene& scene,
-    MeshHandle mesh);
-
-} // namespace bbl::upstream
+${options.gpuInstancing ? pinnedInstanceAttributesCpp(this.context) : ""}} // namespace bbl::upstream
 `;
     }
 
@@ -1960,6 +1805,7 @@ MeshLightSelection mesh_light_selection(
         )}
 #include <bblite/upstream/renderer_plan.hpp>
 #include <bblite/js_data.hpp>
+#include <bblite/units/renderer_plan.hpp>
 #include <bblite/upstream/pinned_matrix.hpp>
 #include <bblite/upstream/pinned_world_transform.hpp>
 #include <bblite/upstream/camera_math.hpp>
@@ -1987,6 +1833,7 @@ ${options.gpuInstancing ? "#include <bblite/upstream/pinned_mesh_features.hpp>\n
 ${options.publicCameraMatrices ? lowerCameraMatrixCaches(this.context, options.orthographicCamera === true) : ""}
 ${options.gpuInstancing ? `namespace bbl {\n${lowerThinInstanceBindingCreation(this.context)}\n}\n` : ""}
 namespace bbl::upstream {
+using namespace renderer_plan_detail;
 
 // src/camera/camera.ts getViewMatrix: the rotation is the transpose of
 // the world matrix's basis and the translation is that basis applied to
@@ -2044,81 +1891,6 @@ ${lowerRenderBucket(this.context, options)}
 
 namespace {
 
-RenderPipelineArm render_pipeline_arm(const RenderItem& item) {
-    const bool transparent =
-        item.bucket == RenderBucket::alpha_blend;
-    const bool double_sided =
-        item.cull_mode == RenderCullMode::none;
-    switch (item.material_kind) {
-        case RenderMaterialKind::pbr:
-            // buildPrimitiveState resolves the whole fixed-function
-            // state from the topology index alone, so for a non-triangle
-            // primitive the material's cull mode does not reach the
-            // pipeline: points and lines have no faces to cull.
-            switch (item.topology) {
-                case MeshTopology::points:
-                    return transparent
-                        ? RenderPipelineArm::pbr_transparent_points
-                        : RenderPipelineArm::pbr_opaque_points;
-                case MeshTopology::lines:
-                    return transparent
-                        ? RenderPipelineArm::pbr_transparent_lines
-                        : RenderPipelineArm::pbr_opaque_lines;
-                case MeshTopology::line_strip:
-                    return transparent
-                        ? RenderPipelineArm::pbr_transparent_line_strip
-                        : RenderPipelineArm::pbr_opaque_line_strip;
-                case MeshTopology::triangles:
-                    break;
-            }
-            if (transparent) {
-                return double_sided
-                    ? RenderPipelineArm::pbr_transparent_none
-                    : RenderPipelineArm::pbr_transparent_back;
-            }
-            return double_sided
-                ? RenderPipelineArm::pbr_opaque_none
-                : RenderPipelineArm::pbr_opaque_back;
-        case RenderMaterialKind::standard:
-            if (transparent) {
-                return double_sided
-                    ? RenderPipelineArm::standard_transparent_none
-                    : RenderPipelineArm::standard_transparent_back;
-            }
-            return double_sided
-                ? RenderPipelineArm::standard_opaque_none
-                : RenderPipelineArm::standard_opaque_back;
-        case RenderMaterialKind::shader:
-            return item.alpha_to_coverage
-                ? RenderPipelineArm::shader_a2c
-                : RenderPipelineArm::shader;
-        // A node graph's blend state is its own. parseNodeMaterialFromSnippet
-        // stores the graph-derived alpha-combine mode on the material, so the
-        // ordinary bucket axis selects the matching fixed-function arm.
-        case RenderMaterialKind::node:
-            if (transparent) {
-                return double_sided
-                    ? RenderPipelineArm::node_transparent_none
-                    : RenderPipelineArm::node_transparent_back;
-            }
-            return double_sided
-                ? RenderPipelineArm::node_opaque_none
-                : RenderPipelineArm::node_opaque_back;
-    }
-    return RenderPipelineArm::pbr_opaque_back;
-}
-
-} // namespace
-
-RenderPipelineKind render_pipeline_kind(const RenderItem& item) {
-    return RenderPipelineKind{
-        render_pipeline_arm(item),
-        render_pipeline_clockwise(item.material_kind, item.reverse_winding),
-    };
-}
-
-namespace {
-
 void append_draw(
     RenderDrawLists& result,
     std::uint32_t item_index,
@@ -2155,20 +1927,6 @@ ${options.shaderPrograms?.some(checksInstanceLayout) ? "    require_shader_insta
     list.commands.push_back(command);
 }
 
-// pin-adopted(opaque-order): buildBindings orders the opaque and direct
-// buckets by renderable.order and the pass draws the direct one after the
-// opaque bundle. Equal defaults preserve the source _renderables walk
-// through stable_sort; an explicit Mesh.renderOrder moves only the draws the
-// source asked it to move.
-void order_draw_lists(RenderDrawLists& lists) {
-    const auto before = [](const RenderDrawCommand& left, const RenderDrawCommand& right) {
-            if (left.item.direct != right.item.direct) return right.item.direct;
-            return left.item.order < right.item.order;
-        };
-    std::stable_sort(lists.opaque.commands.begin(), lists.opaque.commands.end(), before);
-    std::stable_sort(lists.opaque.binding_updates.begin(), lists.opaque.binding_updates.end(), before);
-}
-
 double default_render_order(const RenderItem& item) {
     if (
         item.bucket != RenderBucket::alpha_blend &&
@@ -2181,45 +1939,6 @@ double default_render_order(const RenderItem& item) {
 }
 
 } // namespace
-
-void include_material_features(
-    RenderFeatures& features,
-    const Engine& engine,
-    MaterialHandle handle,
-    bool shadow_pass = false) {
-    if (handle.value >= engine.materials.size()) return;
-    const MaterialRecord& material = ${recordAt("engine.materials", "handle")};
-    features.standard_material |= material.standard_material;
-    features.no_color_material |= material.no_color && !shadow_pass;
-    features.shader_material |= material.shader_material;
-    features.node_material |= material.node_material;
-    if (shadow_pass && material.shader_material) {
-        features.shader_shadow_variants.at(material.shader_variant) = true;
-    }
-}
-
-RenderFeatures build_render_features(
-    const Scene& scene,
-    const Engine& engine) {
-    RenderFeatures result;
-    result.shader_shadow_variants.resize(shader_variant_count());
-    for (const MeshHandle handle : scene.meshes) {
-        if (handle.value < engine.meshes.size()) {
-            include_material_features(
-                result,
-                engine,
-                ${recordAt("engine.meshes", "handle")}.material);
-        }
-    }
-    for (const FrameTaskRecord& task : engine.frame_tasks) {
-        for (const RenderTaskMesh& entry : task.render_meshes) {
-            include_material_features(
-                result, engine, render_task_mesh_material(engine, entry),
-                task.render.shadow_generator.value != invalid_handle);
-        }
-    }
-    return result;
-}
 
 const ShaderVariantInfo& shader_variant_info(std::uint32_t variant) {
 ${shaderTables}
@@ -2415,7 +2134,6 @@ void sort_transparent_draws(
         });
 }
 
-${options.meshProfiles ? meshProfileBeginCpp : ""}\
 
 RenderPlan build_render_plan(const Scene& scene, const Engine& engine) {
     RenderPlan result;
@@ -2595,32 +2313,6 @@ ${
 }
 }
 
-// Internal matrix consumers read the same cached storage as the public getter.
-std::array<float, 16> transform_node_world(
-    const Engine& engine,
-    TransformNodeHandle node) {
-    if (node.value >= engine.transform_nodes.size()) {
-        return std::array<float, 16>{
-            1.0f, 0.0f, 0.0f, 0.0f,
-            0.0f, 1.0f, 0.0f, 0.0f,
-            0.0f, 0.0f, 1.0f, 0.0f,
-            0.0f, 0.0f, 0.0f, 1.0f};
-    }
-    const auto view = transform_node_world_view(engine, node);
-    std::array<float, 16> result{};
-    std::copy_n(view.begin(), 16, result.begin());
-    return result;
-}
-
-// The root a record composes under when no mesh or transform node parents
-// it: the node world a loader recorded, with the imported root's live edit
-// on its left, or nothing at all for a factory mesh.
-std::optional<std::array<float, 16>> mesh_root_world(const MeshRecord& mesh) {
-    if (outer_transform_is_identity(mesh)) return mesh.parent_world;
-    const std::array<float, 16> outer = outer_transform_matrix(mesh);
-    return mesh.parent_world ? matrix_product(outer, *mesh.parent_world) : outer;
-}
-
 std::array<float, 16> mesh_world_matrix(
     const Engine& engine,
     const MeshRecord& mesh) {
@@ -2656,156 +2348,13 @@ std::array<float, 16> mesh_world_matrix(
     return root ? matrix_product(*root, local) : local;
 }
 
-${
-    options.mirroredMeshes
-        ? `bool refresh_mirrored_meshes(Scene& scene, Engine& engine) {
-    bool flipped = false;
-    for (const MeshHandle handle : scene.meshes) {
-        if (handle.value >= engine.meshes.size()) continue;
-        MeshRecord& mesh = ${recordAt("engine.meshes", "handle")};
-        // The pin compares the live determinant to its authored sign. A
-        // loader reconciled its indices and front face against the world it
-        // loaded, and recorded the baseline that world's handedness XORs
-        // back to that state, so an imported mesh keeps its winding and a
-        // procedural one still flips.
-        const bool transform_mirrored =
-            pinned_mat4_determinant3(mesh_world_matrix(engine, mesh)) < 0.0;
-        const bool clockwise_front_face =
-            mesh.authored_clockwise_front_face != transform_mirrored;
-        if (
-            mesh.mirrored_seen &&
-            mesh.clockwise_front_face == clockwise_front_face) {
-            continue;
-        }
-        // The winding itself is not the watcher's: the pin's mesh-feature
-        // hook sets it from the live determinant every time a renderable
-        // composes, so a mesh mirrored BEFORE its renderable was built
-        // carries it from the first frame. What the watcher adds is the
-        // rebuild, and only a mesh it has already seen can have flipped.
-        const bool seen = mesh.mirrored_seen;
-        mesh.clockwise_front_face = clockwise_front_face;
-        mesh.mirrored_seen = true;
-        if (seen) flipped = true;
-    }
-    return flipped;
-}
-`
-        : ""
-}std::array<float, 16> mesh_local_matrix(const MeshRecord& mesh) {
-    return mesh_node_local(mesh);
-}
-
-// The same world at the composition's own double width: the record's TRS in
-// double under its loaded parent world, the imported root's outer transform
-// on the left through the pinned writer's F64 arm. A mesh under a mesh or a
-// transform node reads the stored f32 chain. Shadow fitting and
-// floating-origin packing share it, and both subtract an eye from the result
-// before narrowing.
-std::array<double, 16> mesh_world_matrix_f64(
-    const Engine& engine,
-    const MeshRecord& mesh) {
-    std::array<double, 16> world{};
-    if (
-        mesh.parent.value < engine.meshes.size() ||
-        mesh.transform_parent.value < engine.transform_nodes.size() ||
-        mesh.provider_world) {
-        const std::array<float, 16> parented = mesh_world_matrix(engine, mesh);
-        std::copy(parented.begin(), parented.end(), world.begin());
-        return world;
-    }
-    const std::array<double, 16> local = mesh_node_local_f64(mesh);
-    if (!mesh.parent_world) return outer_transform_product(mesh, local);
-    std::array<double, 16> root{};
-    std::copy(mesh.parent_world->begin(), mesh.parent_world->end(), root.begin());
-    root = outer_transform_product(mesh, root);
-    mat4_multiply_into_f64(world, 0, root, 0, local, 0);
-    return world;
-}
-
-${
-    options.floatingOrigin
-        ? `// The eye-relative world of one mesh, declared above.
-//
-// packMat4IntoF32WithOffset over the double composition: the offset is the
-// active camera's world translation, taken off the same matrix the view
-// transpose reads, and large - large = small runs at full double width
-// before the single float store rounds the small remainder.
-std::array<float, 16> mesh_world_eye_relative(
-    const Engine& engine,
-    const MeshRecord& mesh,
-    Vec3d eye) {
-    std::array<double, 16> world = mesh_world_matrix_f64(engine, mesh);
-    world[12] -= eye.x;
-    world[13] -= eye.y;
-    world[14] -= eye.z;
-    return narrow_mat4(world);
-}
-
-`
-        : ""
-}\
-${
-    options.picking
-        ? `// src/picking/gpu-picker.ts: mesh.pickable !== false, where an
-// unwritten flag is pickable -- which the record's flag projects.
-bool pick_candidate(const MeshRecord& mesh) {
-    return mesh.pickable;
-}
-
-`
-        : ""
-}// scene-node.ts visible, written by scene code and materialized per mesh by
-// the KHR_node_visibility loader and the animation pointer, exactly as the
-    // pinned setSubtreeVisible materializes it per node. Instance count belongs
-    // to draw encoding; zero-count bindings still synchronize before visibility.
-    bool mesh_draws(const MeshRecord& mesh) {
-        return mesh.visible;
-    }
-
-bool render_item_material_draws(const RenderItem& item, const Engine& engine) {
-    return !item.material_guard || item.material_guard(${recordAt("engine.meshes", "item.mesh")}.material, item.material, item.material_override);
-}
-
-bool render_item_draws_now(const RenderItem& item, const Engine& engine) {
-    if (!item.material_guard || item.material_override) return true;
-    // Ordinary opaque commands replay the source bundle. Direct and transparent
-    // bindings evaluate their captured-material guard on every source draw.
-    const auto& mesh = ${recordAt("engine.meshes", "item.mesh")};
-    return (item.bucket != RenderBucket::alpha_blend && !item.transmissive &&
-        !(mesh.thin_instances && mesh.thin_instances->gpu_culling_enabled)) || render_item_material_draws(item, engine);
-}
-
-// src/render/mesh-light-selection.ts lightAffectsMesh.
-bool light_affects_mesh(
-    const LightRecord& light,
-    const MeshRecord& mesh) {
-    if (!light.included_mesh_ids.empty())
-        return !mesh.id.empty() && light.included_mesh_ids.contains(mesh.id);
-    return mesh.id.empty() || !light.excluded_mesh_ids.contains(mesh.id);
-}
-
-// src/render/mesh-light-selection.ts writeMeshLightSelection's walk.
-MeshLightSelection mesh_light_selection(
-    const Engine& engine,
-    const Scene& scene,
-    MeshHandle mesh) {
-    MeshLightSelection selection;
-    const MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
-    for (const LightHandle handle : scene.lights) {
-        const LightRecord* light = handle_find(engine.lights, handle);
-        if (!light || !light_affects_mesh(*light, record)) continue;
-        ++selection.count;
-        selection.single_type = pinned_light_type(light->kind);
-    }
-    return selection;
-}
-
 } // namespace bbl::upstream
 
 namespace bbl {
 ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.context) : "void initialize_shader_packet_camera_cache(const Scene&, const MaterialRecord&) {}"}
 } // namespace bbl
-`;
+#include <bblite/detail/renderer_plan_impl.inl>
+${options.floatingOrigin ? "#include <bblite/detail/renderer_plan_eye_relative_impl.inl>\n" : ""}`;
     }
 
     public lowerShaders(

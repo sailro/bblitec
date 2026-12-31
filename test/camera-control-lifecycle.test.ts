@@ -7,13 +7,13 @@ import { CameraLowerer } from "../src/lowering/camera-lowerer.js";
 import { lowerSceneBeforeRenderDispatch } from "../src/lowering/camera-control-attachment.js";
 import { lowerCameraMatrixCaches } from "../src/lowering/camera-matrix-cache.js";
 import { LoweringContext } from "../src/lowering/context.js";
-import { pinnedMatrixHeader } from "../src/lowering/pinned-matrix.js";
 import { SceneLowerer } from "../src/lowering/scene-lowerer.js";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
 import {
     cppFunction,
     optionalNativeFixtureTools,
     runGeneratedProgram,
+    pinnedTransformHeadersFlag,
 } from "./native-fixture.js";
 
 interface Input {
@@ -316,10 +316,6 @@ on_before_render(scene, self_remove);`);
         mkdirSync(headers, { recursive: true });
         writeFileSync(join(headers, "camera_math.hpp"), arcSource.header);
         writeFileSync(join(headers, "camera_controls.hpp"), controls.header);
-        writeFileSync(
-            join(headers, "pinned_matrix.hpp"),
-            pinnedMatrixHeader(context),
-        );
         const result = runGeneratedProgram(
             native,
             `camera-control-lifecycle-${kind}`,
@@ -371,7 +367,7 @@ int main() {
     ${cpp.join("\n")}
 }
 `,
-            { flags: [`/I${directory}`] },
+            { flags: [`/I${directory}`, pinnedTransformHeadersFlag()] },
         );
         const actual = result.trim().split(/\s+/).map(Number);
         assert.equal(actual.length, expected.length);

@@ -223,6 +223,13 @@
       "variants": ["all"]
     },
     {
+      "library": "labsound",
+      "file": "native/patches/labsound/0010-sampled-source-playback.patch",
+      "purpose": "A sampled source plays the frames a browser plays: its start, offset and duration to a fraction of a frame, its rate by linear interpolation, backwards too, its whole-bus loop",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["all"]
+    },
+    {
       "library": "sdl3",
       "file": "native/vcpkg-overlay-ports/sdl3/fix-freebsd.patch",
       "purpose": "vcpkg's FreeBSD pkg-config install path; no effect on the trimmed builds",
@@ -532,6 +539,13 @@
       "library": "recastnavigation",
       "file": "native/vcpkg-overlay-ports/recastnavigation/checked-allocations.patch",
       "purpose": "Allocation-failure handling that keeps partial Recast/Detour objects destructible",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg"]
+    },
+    {
+      "library": "recastnavigation",
+      "file": "native/vcpkg-overlay-ports/recastnavigation/wasm-sort-order.patch",
+      "purpose": "Equal sort keys keep the order the pinned WASM's qsort gives them",
       "upstream": { "state": "unsubmitted" },
       "variants": ["vcpkg"]
     }

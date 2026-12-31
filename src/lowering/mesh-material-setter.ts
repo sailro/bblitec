@@ -269,13 +269,7 @@ export function lowerMeshMaterialSetter(
         module,
         "markMeshRenderableDirty",
     ).declaration;
-    return `void insert_mesh_material_scene(MeshMaterialSceneOwners& owners, const std::shared_ptr<SceneState>& scene) {
-    if (std::none_of(owners.begin(), owners.end(), [&](const auto& owner) { return owner.lock() == scene; })) owners.push_back(scene);
-}
-void erase_mesh_material_scene(MeshMaterialSceneOwners& owners, const std::shared_ptr<SceneState>& scene) {
-    std::erase_if(owners, [&](const auto& owner) { const auto live = owner.lock(); return !live || live == scene; });
-}
-// ${context.provenance(module, "registerMeshScene")}
+    return `// ${context.provenance(module, "registerMeshScene")}
 void register_mesh_material_scene(Scene& scene, MeshHandle mesh) {
     Engine& engine = *scene.engine;
 ${body(register, register.body!.statements)}

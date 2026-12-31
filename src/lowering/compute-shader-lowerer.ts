@@ -284,7 +284,7 @@ function scope(
                 ) {
                     const cpp = limits[arg.name.text];
                     if (!cpp) return undefined;
-                    return `js::or_number(engine->offscreen_run->device().compute_shader_limits().${cpp}.value_or(std::numeric_limits<double>::quiet_NaN()), ${lowerer.expression(node.right)})`;
+                    return `js::number_or(engine->offscreen_run->device().compute_shader_limits().${cpp}.value_or(std::numeric_limits<double>::quiet_NaN()), ${lowerer.expression(node.right)})`;
                 }
             }
             if (
@@ -377,7 +377,7 @@ function scope(
                             ts.isBinaryExpression(expression) &&
                             expression.operatorToken.kind ===
                                 ts.SyntaxKind.BarBarToken
-                                ? `js::or_number(${l.expression(expression.left)}, ${l.expression(expression.right)})`
+                                ? `js::number_or(${l.expression(expression.left)}, ${l.expression(expression.right)})`
                                 : undefined,
                     }).expression(compare.body);
                     return [
