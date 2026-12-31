@@ -10,6 +10,7 @@
 #include <string>
 
 namespace bbl {
+namespace {
 
 inline Engine::DeviceRecoveryState& recovery_state(Engine& engine) {
     if (!engine.device_recovery)
@@ -24,4 +25,5 @@ gpu_error_listeners(const GpuDeviceIdentity& device) {
     return recovery_state(*device.engine).error_listeners[device.generation];
 }
 
+} // namespace
 } // namespace bbl

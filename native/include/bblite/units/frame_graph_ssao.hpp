@@ -10,6 +10,7 @@
 #include <utility>
 
 namespace bbl::frame_graph_ssao_detail {
+namespace {
 
 /** `SsaoGpuParameters`: the frame's parameters, explicit data as the pin keeps them. */
 struct SsaoGpuParameters {
@@ -28,6 +29,7 @@ struct SsaoGpuParameters {
     std::string quality;
 };
 
+} // namespace
 } // namespace bbl::frame_graph_ssao_detail
 
 namespace bbl::upstream {

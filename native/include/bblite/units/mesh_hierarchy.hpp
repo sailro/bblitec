@@ -12,6 +12,7 @@
 #include <vector>
 
 namespace bbl::scene_detail {
+namespace {
 
 // A typed-array handle copy retains its view identity, including for const or temporary receivers.
 inline js::F32Array copy_hierarchy_binding_matrices(js::F32Array matrices, double target,
@@ -52,4 +53,5 @@ inline std::array<float, 16> hierarchy_instance_matrix(const std::vector<float>&
     return result;
 }
 
+} // namespace
 } // namespace bbl::scene_detail

@@ -23,6 +23,7 @@ struct PackedAtlasTexture {
 } // namespace bbl
 
 namespace bbl::sprite_2d_detail {
+namespace {
 
 inline std::size_t checked_sprite_floats(double value) {
     const std::size_t count = gpu_size(value);
@@ -32,4 +33,5 @@ inline std::size_t checked_sprite_floats(double value) {
     return count;
 }
 
+} // namespace
 } // namespace bbl::sprite_2d_detail

@@ -8,6 +8,7 @@
 #include <memory>
 
 namespace bbl {
+namespace {
 
 // Native representation of the pin's per-engine WeakMap<Engine, Set<Resource>>.
 inline void register_compute_resource(const std::shared_ptr<Engine>& engine,
@@ -23,4 +24,5 @@ inline void register_compute_resource(const std::shared_ptr<Engine>& engine,
     registry->resources.insert(resource);
 }
 
+} // namespace
 } // namespace bbl

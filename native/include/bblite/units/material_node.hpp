@@ -9,6 +9,7 @@
 #include <variant>
 
 namespace bbl {
+namespace {
 
 inline FileTexture bound_node_texture(const StoredTexture& texture) {
     return std::visit(
@@ -40,4 +41,5 @@ inline FileTexture bound_node_texture(const StoredTexture& texture) {
         texture);
 }
 
+} // namespace
 } // namespace bbl

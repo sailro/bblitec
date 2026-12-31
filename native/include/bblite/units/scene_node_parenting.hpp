@@ -13,6 +13,7 @@
 #include <type_traits>
 
 namespace bbl::scene_detail {
+namespace {
 
 inline MeshRecord& scene_node_record(Engine& engine, MeshHandle node) {
     return bbl::handle_at(engine.meshes, node);
@@ -163,4 +164,5 @@ inline std::array<float, 16> scene_node_matrix_product(const std::array<float, 1
     return product;
 }
 
+} // namespace
 } // namespace bbl::scene_detail

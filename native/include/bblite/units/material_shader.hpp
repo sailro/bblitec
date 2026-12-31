@@ -17,6 +17,7 @@
 #include <vector>
 
 namespace bbl::material_shader_detail {
+namespace {
 
 inline std::vector<std::string_view> shader_sampler_names(const upstream::ShaderVariantInfo& info) {
     return {info.samplers.begin(), info.samplers.end()};
@@ -72,9 +73,11 @@ void move_own_shader_slots(std::vector<Value>& list, const std::vector<std::uint
     list = std::move(placed);
 }
 
+} // namespace
 } // namespace bbl::material_shader_detail
 
 namespace bbl {
+namespace {
 
 inline ShaderUniformSlot* find_shader_uniform(ShaderUniformState& state, std::string_view name) {
     return state.find_by_name(name);
@@ -96,4 +99,5 @@ inline void copy_shader_uniform_slot(const MaterialRecord& material,
     }
 }
 
+} // namespace
 } // namespace bbl

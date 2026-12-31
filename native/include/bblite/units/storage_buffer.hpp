@@ -9,6 +9,7 @@
 #include <vector>
 
 namespace bbl {
+namespace {
 
 inline double storage_buffer_registry_size(const Engine& engine) {
     return static_cast<double>(std::count_if(engine.storage_buffers.begin(),
@@ -24,4 +25,5 @@ inline std::vector<StorageBufferHandle> storage_buffer_registry_snapshot(const E
     return result;
 }
 
+} // namespace
 } // namespace bbl

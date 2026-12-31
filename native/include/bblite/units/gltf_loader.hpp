@@ -29,6 +29,7 @@
 #include <vector>
 
 namespace bbl::gltf_detail {
+namespace {
 
 inline void set_gltf_camera_parent_world(CameraRecord& camera, const Matrix& parent_world) {
     if (camera.has_parent_world && camera.parent_world == parent_world)
@@ -322,4 +323,5 @@ struct GltfContainerProfile {
     std::uint32_t meshes;
 };
 
+} // namespace
 } // namespace bbl::gltf_detail

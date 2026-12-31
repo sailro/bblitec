@@ -12,6 +12,7 @@
 #include <variant>
 
 namespace bbl::scene_detail {
+namespace {
 
 inline void link_cloned_child(Engine& engine, MeshHandle child, MeshHandle parent) {
     link_mesh_parent(engine, child, parent);
@@ -53,4 +54,5 @@ inline void detach_scene_node_parent(Engine& engine, const SceneNodeHandle& node
         node);
 }
 
+} // namespace
 } // namespace bbl::scene_detail

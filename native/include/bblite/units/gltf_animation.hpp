@@ -21,6 +21,7 @@
 #include <vector>
 
 namespace bbl::gltf_detail {
+namespace {
 
 struct GltfAnimationSkeletonBinding {
     std::vector<std::size_t> meshes;
@@ -337,9 +338,11 @@ inline Matrix gltf_animation_matrix(const GltfAnimationFloats& values, std::size
     return result;
 }
 
+} // namespace
 } // namespace bbl::gltf_detail
 
 namespace bbl {
+namespace {
 
 inline BoneHandle gltf_bone_named(const std::unordered_map<std::string, BoneHandle>& bones,
                                   const std::string& name) {
@@ -347,9 +350,11 @@ inline BoneHandle gltf_bone_named(const std::unordered_map<std::string, BoneHand
     return found == bones.end() ? BoneHandle{} : found->second;
 }
 
+} // namespace
 } // namespace bbl
 
 namespace bbl::gltf_detail {
+namespace {
 
 inline double weighted_mask_name_index(const std::vector<std::string>& names,
                                        const std::string& name) {
@@ -385,4 +390,5 @@ struct AnimatedLightBinding {
     std::size_t node = 0;
 };
 
+} // namespace
 } // namespace bbl::gltf_detail

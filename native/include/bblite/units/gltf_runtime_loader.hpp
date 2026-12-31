@@ -20,6 +20,7 @@
 #include <vector>
 
 namespace bbl::gltf_runtime_loader_detail {
+namespace {
 using namespace gltf_detail;
 
 [[noreturn]] inline void refuse_runtime_gltf(const std::string& what) {
@@ -123,4 +124,5 @@ public:
     }
 };
 
+} // namespace
 } // namespace bbl::gltf_runtime_loader_detail

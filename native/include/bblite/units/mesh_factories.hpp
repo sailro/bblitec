@@ -12,6 +12,7 @@
 #include <vector>
 
 namespace bbl {
+namespace {
 
 // The common return shape of the pinned typed-array builders. Their
 // bodies below are translated from the pinned AST by PinnedNumericLowerer;
@@ -51,4 +52,5 @@ inline void retain_replacement_geometry_bounds(Engine& engine, MeshHandle mesh, 
     record.retains_u32_gpu_indices = true;
 }
 
+} // namespace
 } // namespace bbl

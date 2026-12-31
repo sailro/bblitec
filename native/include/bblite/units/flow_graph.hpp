@@ -13,6 +13,7 @@
 #include <vector>
 
 namespace bbl::flow_graph_detail {
+namespace {
 
 /** What a graph's accessors resolve against: the engine and its asset. */
 struct FlowGraphHost {
@@ -94,4 +95,5 @@ struct FlowGraphAttachmentState {
     FlowGraphRuntimes active;
 };
 
+} // namespace
 } // namespace bbl::flow_graph_detail

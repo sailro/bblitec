@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 namespace bbl::frame_graph_context_detail {
+namespace {
 
 inline void require_context_engine(const FrameGraphContext& context) {
     if (!context.engine) {
@@ -21,4 +22,5 @@ inline void require_context_task(const FrameGraphContext& context, TaskHandle ta
     }
 }
 
+} // namespace
 } // namespace bbl::frame_graph_context_detail

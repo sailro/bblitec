@@ -15,6 +15,7 @@
 #include <variant>
 
 namespace bbl::upstream {
+namespace {
 
 inline pal::PhysicsShapeHandle thin_find_scaled_shape(const ThinScaledShapes& shapes,
                                                       const std::array<double, 3>& key) {
@@ -64,4 +65,5 @@ inline double thin_pose_value(const ThinPhysicsState& state, const ThinPoseSourc
                                                        : state.scratch[element];
 }
 
+} // namespace
 } // namespace bbl::upstream

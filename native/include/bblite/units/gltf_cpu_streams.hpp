@@ -16,6 +16,7 @@
 #include <vector>
 
 namespace bbl::gltf_detail {
+namespace {
 
 struct PreparedCpuAccessorRef {
     std::size_t accessor_index = 0;
@@ -90,4 +91,5 @@ struct GltfCpuStreamCache {
     }
 };
 
+} // namespace
 } // namespace bbl::gltf_detail

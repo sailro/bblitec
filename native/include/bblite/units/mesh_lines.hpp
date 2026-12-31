@@ -12,6 +12,7 @@
 #include <vector>
 
 namespace bbl::mesh_lines_detail {
+namespace {
 
 template <class T> js::Array<js::Array<T>> line_rows(const std::vector<std::vector<T>>& rows) {
     js::Array<js::Array<T>> result;
@@ -57,4 +58,5 @@ struct LineMeshView {
     }
 };
 
+} // namespace
 } // namespace bbl::mesh_lines_detail

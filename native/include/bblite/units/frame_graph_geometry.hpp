@@ -9,6 +9,7 @@
 #include <utility>
 
 namespace bbl::frame_graph_geometry_detail {
+namespace {
 
 inline FrameTaskRecord& task_record(Engine& engine, TaskHandle handle) {
     if (handle.value >= engine.frame_tasks.size()) {
@@ -17,9 +18,11 @@ inline FrameTaskRecord& task_record(Engine& engine, TaskHandle handle) {
     return bbl::handle_at(engine.frame_tasks, handle);
 }
 
+} // namespace
 } // namespace bbl::frame_graph_geometry_detail
 
 namespace bbl {
+namespace {
 
 // src/frame-graph/render-task-mesh-refresh.ts#enableRenderTaskMeshRefresh (src/frame-graph/render-task.ts#queueMesh)
 inline void order_render_task_generation(FrameTaskRecord& task) {
@@ -42,4 +45,5 @@ inline void insert_render_task_mesh(FrameTaskRecord& task, RenderTaskMesh entry)
     task.render_meshes.insert(queue, std::move(entry));
 }
 
+} // namespace
 } // namespace bbl

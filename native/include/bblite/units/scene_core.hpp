@@ -31,6 +31,7 @@ inline void erase_mesh_material_scene(MeshMaterialSceneOwners& owners,
 } // namespace bbl
 
 namespace bbl::scene_detail {
+namespace {
 
 inline void require_scene_engine(const Scene& scene) {
     if (!scene.engine)
@@ -94,4 +95,5 @@ inline AssetRecord& asset_record(Engine& engine, std::uint32_t asset) {
     return engine.assets[asset];
 }
 
+} // namespace
 } // namespace bbl::scene_detail

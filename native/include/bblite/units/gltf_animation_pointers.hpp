@@ -23,6 +23,7 @@
 #include <vector>
 
 namespace bbl::gltf_detail {
+namespace {
 
 inline GltfPbrValue gltf_pointer_material_value(const ts::JsonValue& value) {
     const ts::JsonValue kind_value = required(value, "kind");
@@ -281,4 +282,5 @@ read_gltf_animation_pointer_capture(const ts::JsonValue& source,
     throw std::runtime_error("Unrepresented source pointer capture kind.");
 }
 
+} // namespace
 } // namespace bbl::gltf_detail

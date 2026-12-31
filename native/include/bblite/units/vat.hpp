@@ -88,6 +88,7 @@ inline js::Nullable<VatBindingView> vat_binding_of(const VatGroupView& group,
 } // namespace bbl
 
 namespace bbl::vat_detail {
+namespace {
 
 inline VatData& vat_data(const VatHandle& handle) {
     if (!handle.vat) {
@@ -186,4 +187,5 @@ inline std::uint64_t vat_payload_key(std::uint32_t width, std::span<const std::u
         hash_bytes(interior.data(), sizeof(interior), hash_bytes(bytes.data(), edge, seed)));
 }
 
+} // namespace
 } // namespace bbl::vat_detail

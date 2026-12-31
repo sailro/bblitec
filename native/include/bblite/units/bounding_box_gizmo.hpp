@@ -5,6 +5,7 @@
 #include <bblite/runtime.hpp>
 
 namespace bbl::gizmo_detail {
+namespace {
 
 /** The pin's AabbBounds, which its layout reads four vectors off. */
 struct BoundingBoxBounds {
@@ -62,4 +63,5 @@ inline bool bbox_is_descendant(const Engine& engine, const MeshRecord& mesh,
     return false;
 }
 
+} // namespace
 } // namespace bbl::gizmo_detail

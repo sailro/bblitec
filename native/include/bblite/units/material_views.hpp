@@ -8,6 +8,7 @@
 #include <utility>
 
 namespace bbl::material_views_detail {
+namespace {
 
 // The record every material view starts from: its source's own, naming the
 // material the chain of views begins at.
@@ -52,4 +53,5 @@ inline MaterialHandle create_esm_shadow_material_view(Engine& engine, MaterialHa
     return store_material_record(engine, std::move(view));
 }
 
+} // namespace
 } // namespace bbl::material_views_detail

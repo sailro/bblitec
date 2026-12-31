@@ -10,6 +10,7 @@
 #include <vector>
 
 namespace bbl::frame_graph_resources_detail {
+namespace {
 
 struct SurfaceResizeObserver {
     std::function<void()> callback;
@@ -26,4 +27,5 @@ struct SurfaceResizeState {
     std::shared_ptr<pal::GpuRetirementState> engine;
 };
 
+} // namespace
 } // namespace bbl::frame_graph_resources_detail

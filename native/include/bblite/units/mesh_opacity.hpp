@@ -5,6 +5,7 @@
 #include <bblite/runtime.hpp>
 
 namespace bbl::mesh_opacity_detail {
+namespace {
 
 // The scenes that own a mesh rebuild their render plans.
 inline void rebuild_mesh_render_plans(Engine& engine, MeshHandle mesh) {
@@ -21,4 +22,5 @@ inline void rebuild_mesh_render_plans(Engine& engine, MeshHandle mesh) {
     }
 }
 
+} // namespace
 } // namespace bbl::mesh_opacity_detail

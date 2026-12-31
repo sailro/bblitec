@@ -12,6 +12,7 @@
 #include <vector>
 
 namespace bbl::light_hierarchy_detail {
+namespace {
 
 // The invalidation registry of the node a light is parented to.
 inline std::vector<LightHandle>* light_parent_registry(Engine& engine,
@@ -53,4 +54,5 @@ inline std::function<std::array<float, 16>()> light_parent_world(Engine& engine,
     throw std::runtime_error("Parenting a light to another light is not supported.");
 }
 
+} // namespace
 } // namespace bbl::light_hierarchy_detail

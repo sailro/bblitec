@@ -5,6 +5,7 @@
 #include <bblite/runtime.hpp>
 
 namespace bbl::gizmo_detail {
+namespace {
 
 struct DragStep {
     Vec3d delta;
@@ -42,4 +43,5 @@ inline void drag_end(PointerDragDispatcher& state) {
     state.pick_pending = false;
 }
 
+} // namespace
 } // namespace bbl::gizmo_detail

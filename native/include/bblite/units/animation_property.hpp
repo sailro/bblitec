@@ -9,6 +9,7 @@
 #include <stdexcept>
 
 namespace bbl::animation_property_detail {
+namespace {
 
 inline bool same_animation_weight_fade_target(const AnimationWeightFadeTarget& left,
                                               const AnimationWeightFadeTarget& right) {
@@ -81,4 +82,5 @@ struct PropertyTrackSampler {
     double interpolation = 0.0;
 };
 
+} // namespace
 } // namespace bbl::animation_property_detail

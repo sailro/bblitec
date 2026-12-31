@@ -20,6 +20,7 @@
 #include <vector>
 
 namespace bbl::babylon_detail {
+namespace {
 
 struct BabylonHierarchyNode {
     std::string id;
@@ -251,4 +252,5 @@ inline std::vector<std::string> babylon_material_ids(const Json& values) {
     return result;
 }
 
+} // namespace
 } // namespace bbl::babylon_detail

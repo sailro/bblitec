@@ -11,6 +11,7 @@
 #include <cstdint>
 
 namespace bbl::gltf_detail {
+namespace {
 
 inline void gltf_animation_compose(GltfAnimationFloats& out, double offset, double tx, double ty,
                                    double tz, double rx, double ry, double rz, double rw, double sx,
@@ -28,4 +29,5 @@ inline void gltf_animation_multiply(GltfAnimationFloats& out, double offset,
     std::copy(matrix.begin(), matrix.end(), out.begin() + static_cast<std::size_t>(offset));
 }
 
+} // namespace
 } // namespace bbl::gltf_detail

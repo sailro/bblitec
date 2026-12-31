@@ -10,6 +10,7 @@
 #include <vector>
 
 namespace bbl::frame_graph_screen_space_detail {
+namespace {
 
 struct ScreenSpaceResetDecision {
     bool invalidate_history = false;
@@ -24,6 +25,7 @@ inline Vec3d screen_space_light_direction(const Engine& engine,
     return bbl::handle_at(engine.lights, task.light_direction.light).direction;
 }
 
+} // namespace
 } // namespace bbl::frame_graph_screen_space_detail
 
 namespace bbl {

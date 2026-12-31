@@ -29,6 +29,7 @@
 #include <vector>
 
 namespace bbl::gltf_detail {
+namespace {
 
 class GltfPbrValue;
 struct GltfPbrObject;
@@ -774,4 +775,5 @@ inline GltfMaterialSelection planned_gltf_materials(const ts::JsonValue& mesh_pl
     return selection;
 }
 
+} // namespace
 } // namespace bbl::gltf_detail

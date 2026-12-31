@@ -89,3 +89,15 @@ test("every native unit file is reached by a lowerer or another native file", ()
         });
     assert.deepEqual(orphans, []);
 });
+
+test("the helpers of one unit have internal linkage", () => {
+    // Several generated units include these, which share one definition.
+    const shared = ["env_parse.hpp", "export_gltf.hpp", "world_bounds.hpp"];
+    const external = natives
+        .filter(({ file }) => file.endsWith(".hpp"))
+        .filter(({ source }) =>
+            /^namespace bbl::\w+_detail \{\n(?!namespace \{\n)/m.test(source),
+        )
+        .map(({ file }) => file.replace(/^.*\//, ""));
+    assert.deepEqual(external, shared);
+});

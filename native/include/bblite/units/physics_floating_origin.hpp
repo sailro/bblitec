@@ -11,6 +11,7 @@
 #include <stdexcept>
 
 namespace bbl::upstream {
+namespace {
 
 /**
  * A region the pin reads a member off. A body created before the world
@@ -43,4 +44,5 @@ inline void set_physics_node_rotation(Engine& engine, PhysicsNodeRef node, doubl
                          static_cast<float>(w)});
 }
 
+} // namespace
 } // namespace bbl::upstream

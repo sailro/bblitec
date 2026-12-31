@@ -9,6 +9,7 @@
 #include <cstdint>
 
 namespace bbl {
+namespace {
 
 // src/sprite/billboard-sprite.ts#writeInstance, growCapacity, setBillboardSpriteFrameIndex
 inline void resize_billboard_storage(BillboardSystemRecord& system, double value) {
@@ -30,4 +31,5 @@ inline void resize_billboard_storage(BillboardSystemRecord& system, double value
 // `markDirty`: the native upload compares the version stamp and keeps no range.
 inline void mark_billboard_dirty(BillboardSystemRecord& system) { system.instance_version += 1u; }
 
+} // namespace
 } // namespace bbl

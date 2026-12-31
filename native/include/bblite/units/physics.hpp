@@ -22,6 +22,7 @@
 #include <vector>
 
 namespace bbl::upstream {
+namespace {
 
 inline PhysicsWorld& physics_world_record(const PhysicsWorldHandle& handle) {
     const auto world = handle.ownership.lock();
@@ -146,4 +147,5 @@ inline std::array<float, 16> physics_matrix_product(const std::array<float, 16>&
     return result;
 }
 
+} // namespace
 } // namespace bbl::upstream

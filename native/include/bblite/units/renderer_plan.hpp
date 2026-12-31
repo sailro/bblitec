@@ -13,6 +13,7 @@
 #include <optional>
 
 namespace bbl::upstream::renderer_plan_detail {
+namespace {
 
 inline RenderPipelineArm render_pipeline_arm(const RenderItem& item) {
     const bool transparent = item.bucket == RenderBucket::alpha_blend;
@@ -81,6 +82,7 @@ inline void order_draw_lists(RenderDrawLists& lists) {
                      before);
 }
 
+} // namespace
 } // namespace bbl::upstream::renderer_plan_detail
 
 namespace bbl::upstream {

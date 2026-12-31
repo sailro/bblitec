@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 namespace bbl::picking_detail {
+namespace {
 
 inline GpuPickerRecord& picker_record(Engine& engine, GpuPickerHandle picker) {
     if (picker.value >= engine.gpu_pickers.size()) {
@@ -15,4 +16,5 @@ inline GpuPickerRecord& picker_record(Engine& engine, GpuPickerHandle picker) {
     return bbl::handle_at(engine.gpu_pickers, picker);
 }
 
+} // namespace
 } // namespace bbl::picking_detail

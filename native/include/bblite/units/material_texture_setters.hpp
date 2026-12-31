@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 namespace bbl::material_texture_setters_detail {
+namespace {
 
 inline MaterialRecord& standard_slot_material(Engine& engine, MaterialHandle material) {
     if (!handle_names_record(engine.materials, material)) {
@@ -32,4 +33,5 @@ inline TextureData& take_standard_diffuse_slot(Engine& engine, MaterialHandle ma
     return record.base_color_texture;
 }
 
+} // namespace
 } // namespace bbl::material_texture_setters_detail

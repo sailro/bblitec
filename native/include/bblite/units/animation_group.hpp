@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 namespace bbl::animation_group_detail {
+namespace {
 
 inline const AnimationGroupRecord& group_record(Engine& engine, AnimationGroupHandle group) {
     if (group.value >= engine.animation_groups.size()) {
@@ -22,4 +23,5 @@ inline AssetRecord& group_asset(Engine& engine, const AnimationGroupRecord& reco
     return engine.assets[record.asset];
 }
 
+} // namespace
 } // namespace bbl::animation_group_detail

@@ -13,6 +13,7 @@
 #include <string_view>
 
 namespace bbl::node_particles_detail {
+namespace {
 
 /** Which systems one registerNodeParticleSet call walked, as it walked them. */
 struct RegisteredSystem {
@@ -96,4 +97,5 @@ template <class Cells> double particle_sprite_cell(const Cells& cells, std::size
     return static_cast<double>(cells[index]);
 }
 
+} // namespace
 } // namespace bbl::node_particles_detail

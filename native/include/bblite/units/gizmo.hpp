@@ -11,6 +11,7 @@
 #include <string>
 
 namespace bbl::gizmo_detail {
+namespace {
 
 /** A widget's root: a node at the origin, oriented onto its axis. */
 inline TransformNodeHandle edit_gizmo_root(Engine& engine, Scene& scene,
@@ -60,4 +61,5 @@ struct GizmoHemisphereGeometry {
     bbl::js::F32Array uvs;
 };
 
+} // namespace
 } // namespace bbl::gizmo_detail

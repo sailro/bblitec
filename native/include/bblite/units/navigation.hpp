@@ -34,6 +34,8 @@ struct NavStraightPathResult {
     bool success = false;
 };
 
+namespace {
+
 inline std::array<double, 3> query_lanes(Vec3d value) { return {value.x, value.y, value.z}; }
 
 inline Vec3d query_point(const NavQueryResult& result) {
@@ -100,10 +102,14 @@ inline NavStraightPathResult query_find_straight_path(bbl::pal::NavigationHandle
     return result;
 }
 
+} // namespace
+
 struct NavComputedPath {
     std::vector<Vec3d> path;
     bool success = false;
 };
+
+namespace {
 
 inline MeshCpuStreamsView navigation_mesh_cpu_streams(const Engine& engine, MeshHandle handle) {
     const auto& mesh = bbl::handle_at(engine.meshes, handle);
@@ -111,5 +117,7 @@ inline MeshCpuStreamsView navigation_mesh_cpu_streams(const Engine& engine, Mesh
         mesh.geometry < engine.geometries.size() ? &engine.geometries[mesh.geometry] : nullptr;
     return MeshCpuStreamsView(mesh, geometry);
 }
+
+} // namespace
 
 } // namespace bbl::upstream

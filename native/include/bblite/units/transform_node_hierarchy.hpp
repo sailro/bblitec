@@ -11,6 +11,7 @@
 #include <vector>
 
 namespace bbl::scene_detail {
+namespace {
 
 inline void set_scene_child_parent(Engine& engine, const TransformNodeChild& child,
                                    const TransformNodeHandle& parent) {
@@ -66,4 +67,5 @@ inline void validate_transform_node_traversal(const Engine& engine, TransformNod
     active[node.value] = false;
 }
 
+} // namespace
 } // namespace bbl::scene_detail

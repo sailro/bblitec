@@ -24,6 +24,7 @@
 #include <vector>
 
 namespace bbl::gltf_detail {
+namespace {
 
 template <class T> class GltfLoadPromise {
     std::variant<std::monostate, T, std::exception_ptr> result_;
@@ -427,4 +428,5 @@ inline MeshTopology gltf_triangle_topology(std::string_view topology) {
     return MeshTopology::triangles;
 }
 
+} // namespace
 } // namespace bbl::gltf_detail
