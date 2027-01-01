@@ -305,3 +305,38 @@ test("a compile's attempts share their program's subclass index and evaluation-o
         order,
     );
 });
+
+test("which variables code writes asks nothing of the engine's bodies", () => {
+    const { program, checker, sourceFile } = createCompilerProgram(
+        `import { createBox, createEngine, onBeforeRender, createSceneContext } from "babylon-lite";
+const engine = await createEngine(document.getElementById("view") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+let boxes = 0;
+let frames = 0;
+function make(): void { createBox(engine, 1); boxes++; }
+function count(): void { onBeforeRender(scene, () => { frames++; }); }`,
+        resolve("evaluation-order.ts"),
+    );
+    const order = new EvaluationOrder(
+        checker,
+        new ClassHierarchy(checker, program),
+        () => assert.fail("the engine's bodies were read"),
+    );
+    const named = (name: string): { node: ts.Node; symbol: ts.Symbol } => {
+        const symbol = checker
+            .getSymbolsInScope(
+                sourceFile,
+                ts.SymbolFlags.Variable | ts.SymbolFlags.Function,
+            )
+            .find((each) => each.name === name);
+        assert.ok(symbol?.valueDeclaration, name);
+        return { node: symbol.valueDeclaration, symbol };
+    };
+    const writes = (fn: string, variable: string): boolean =>
+        order.writesVariable({ node: named(fn).node }, named(variable).symbol);
+    assert.ok(writes("make", "boxes"));
+    assert.ok(!writes("make", "frames"));
+    // A function the engine is handed may run.
+    assert.ok(writes("count", "frames"));
+    assert.ok(!writes("count", "boxes"));
+});

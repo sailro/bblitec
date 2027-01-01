@@ -362,14 +362,27 @@ interface DirectAccess extends Access {
     /** It awaits: any other job may run before it resumes. */
     suspends: boolean;
     /**
-     * What library code does that only its result shows: the engine's own
-     * code from its pinned bodies, an asynchronous operation's work.
+     * What library code does that only its result shows, which only the
+     * operand question reads: an asynchronous operation's work, and the
+     * engine's own code from its pinned bodies once `engineCalls` is read.
      */
     readonly library: Access;
+    /** The engine's calls whose pinned bodies are still to be read into `library`. */
+    readonly engineCalls: EngineCall[];
+    /** What records the arguments engine calls write, which their pinned bodies tell, until it is run. */
+    readonly engineWrites: (() => void)[];
 }
 
-/** The question an access answers: evaluating operands, or the order JavaScript defers code in. */
-type View = "operands" | "order";
+/** A call that may run the engine's own code. */
+type EngineCall =
+    ts.CallExpression | ts.NewExpression | ts.TaggedTemplateExpression;
+
+/**
+ * The question an access answers: evaluating operands, the order JavaScript
+ * defers code in, or which variables of the program it touches, which no
+ * code of the engine's does itself.
+ */
+type View = "operands" | "order" | "variables";
 
 /** Record program code the analysis cannot follow. */
 function cannotFollow(access: DirectAccess): void {
@@ -460,14 +473,6 @@ function merge(into: Storage, from: Storage): void {
 function mergeAccess(into: Access, from: Access): void {
     merge(into.reads, from.reads);
     merge(into.writes, from.writes);
-}
-
-/** What one body's own work touches, as `view` sees it. */
-function mergeDirect(into: Access, direct: DirectAccess, view: View): void {
-    mergeAccess(into, direct);
-    if (view === "order") return;
-    mergeAccess(into, direct.library);
-    if (direct.suspends) touchEverything(into);
 }
 
 /** Whether the later operand's evaluation must not overtake the earlier one's. */
@@ -953,12 +958,17 @@ const programOrders = new WeakMap<ts.TypeChecker, EvaluationOrder>();
 export class EvaluationOrder {
     /** A cache of one unit's own accesses, from its source alone. */
     private readonly direct = new Map<Unit, DirectAccess>();
-    /** A cache of one unit's reachable accesses, from source alone. */
-    private readonly summaries = new Map<Unit, Access>();
-    /** `summaries` as the order question sees them, from source alone. */
-    private readonly orderSummaries = new Map<Unit, Access>();
-    /** A cache of one region's footprint, from source alone. */
-    private readonly regions = new WeakMap<ts.Node, Access>();
+    /** A cache of one unit's reachable accesses by the question, from source alone. */
+    private readonly summaries = {
+        operands: new Map<Unit, Access>(),
+        order: new Map<Unit, Access>(),
+        variables: new Map<Unit, Access>(),
+    } satisfies Record<View, Map<Unit, Access>>;
+    /** A cache of one region's footprint by the question, from source alone. */
+    private readonly regions = {
+        order: new WeakMap<ts.Node, Access>(),
+        variables: new WeakMap<ts.Node, Access>(),
+    };
     /** A cache of one node's reachable accesses, from source alone. */
     private readonly accesses = new WeakMap<ts.Node, Access>();
     /** The library's `any[]` (`mayHoldArray`), null without one. */
@@ -1015,7 +1025,7 @@ export class EvaluationOrder {
         if (known) return known;
         const direct = this.walk([node], undefined);
         const access = emptyAccess();
-        mergeDirect(access, direct, "operands");
+        this.mergeDirect(access, direct, "operands");
         direct.callees.forEach((callee) =>
             mergeAccess(access, this.summary(callee)),
         );
@@ -1031,22 +1041,32 @@ export class EvaluationOrder {
      */
     public footprint(parts: readonly CodePart[]): Access {
         const total = emptyAccess();
-        for (const part of parts) mergeAccess(total, this.partFootprint(part));
+        for (const part of parts)
+            mergeAccess(total, this.partFootprint(part, "order"));
         return total;
     }
 
-    private partFootprint(part: CodePart): Access {
+    /** Whether `part` or the functions it runs may write a variable of the program. */
+    public writesVariable(part: CodePart, variable: ts.Symbol): boolean {
+        const { writes } = this.partFootprint(part, "variables");
+        return writes.any || writes.variables.has(variable);
+    }
+
+    private partFootprint(
+        part: CodePart,
+        view: Exclude<View, "operands">,
+    ): Access {
         const region = !part.owner && !part.without;
-        if (region && isUnit(part.node))
-            return this.summary(part.node, "order");
-        const known = region ? this.regions.get(part.node) : undefined;
+        if (region && isUnit(part.node)) return this.summary(part.node, view);
+        const regions = this.regions[view];
+        const known = region ? regions.get(part.node) : undefined;
         if (known) return known;
         const owner = part.owner && isUnit(part.owner) ? part.owner : undefined;
         const direct = this.walk([part.node], owner, part.without);
         const footprint = emptyAccess();
-        mergeDirect(footprint, direct, "order");
+        this.mergeDirect(footprint, direct, view);
         for (const callee of direct.callees)
-            mergeAccess(footprint, this.summary(callee, "order"));
+            mergeAccess(footprint, this.summary(callee, view));
         // The variables of the run `part` belongs to are that run's own.
         if (owner)
             for (const storage of [footprint.reads, footprint.writes])
@@ -1057,7 +1077,7 @@ export class EvaluationOrder {
                     )
                         storage.variables.delete(variable);
                 });
-        if (region) this.regions.set(part.node, footprint);
+        if (region) regions.set(part.node, footprint);
         return footprint;
     }
 
@@ -1116,8 +1136,7 @@ export class EvaluationOrder {
      * closes over.
      */
     private summary(unit: Unit, view: View = "operands"): Access {
-        const cache =
-            view === "operands" ? this.summaries : this.orderSummaries;
+        const cache = this.summaries[view];
         const known = cache.get(unit);
         if (known) return known;
         const summary = emptyAccess();
@@ -1125,7 +1144,7 @@ export class EvaluationOrder {
         const pending: Unit[] = [unit];
         for (let next = pending.pop(); next; next = pending.pop()) {
             const direct = this.directAccess(next);
-            mergeDirect(summary, direct, view);
+            this.mergeDirect(summary, direct, view);
             if (summary.reads.any && summary.writes.any) break;
             direct.callees.forEach((callee) => {
                 if (reached.has(callee)) return;
@@ -1147,6 +1166,18 @@ export class EvaluationOrder {
         }
         cache.set(unit, summary);
         return summary;
+    }
+
+    /** What one body's own work touches, as `view` sees it. */
+    private mergeDirect(into: Access, direct: DirectAccess, view: View): void {
+        if (view !== "variables")
+            for (const record of direct.engineWrites.splice(0)) record();
+        mergeAccess(into, direct);
+        if (view !== "operands") return;
+        for (const call of direct.engineCalls.splice(0))
+            mergeAccess(direct.library, this.engineCode(call));
+        mergeAccess(into, direct.library);
+        if (direct.suspends) touchEverything(into);
     }
 
     private directAccess(unit: Unit): DirectAccess {
@@ -1173,6 +1204,8 @@ export class EvaluationOrder {
             opaque: false,
             suspends: false,
             library: emptyAccess(),
+            engineCalls: [],
+            engineWrites: [],
         };
         const visit = (current: ts.Node): "skip" | void => {
             if (current === without) return "skip";
@@ -1472,7 +1505,7 @@ export class EvaluationOrder {
     ): void {
         const declaration = calledDeclaration(this.checker, node);
         if (declaration && isEngineDeclaration(declaration)) {
-            mergeAccess(access.library, this.engineCode(node));
+            access.engineCalls.push(node);
             return;
         }
         const tag = unwrapExpression(node.tag);
@@ -1492,10 +1525,7 @@ export class EvaluationOrder {
      * bodies cannot follow, otherwise the objects and engine state they
      * read and write. Nothing for a construction, or without the pin.
      */
-    private engineCode(
-        call:
-            ts.CallExpression | ts.NewExpression | ts.TaggedTemplateExpression,
-    ): Access {
+    private engineCode(call: EngineCall): Access {
         const access = emptyAccess();
         if (!this.engine || ts.isNewExpression(call)) return access;
         const declaration = calledDeclaration(this.checker, call);
@@ -1544,8 +1574,7 @@ export class EvaluationOrder {
         const checker = this.checker;
         const declaration = calledDeclaration(checker, call);
         const origin = declaration && declarationOrigin(declaration);
-        if (origin === "babylon")
-            mergeAccess(access.library, this.engineCode(call));
+        if (origin === "babylon") access.engineCalls.push(call);
         const callee = ts.isCallExpression(call)
             ? namedMember(checker, unwrapExpression(call.expression))
             : undefined;
@@ -1608,13 +1637,15 @@ export class EvaluationOrder {
         }
         if (!ts.isCallExpression(call)) return;
         if (origin === "babylon") {
-            const target = callTarget(checker, call);
-            call.arguments.forEach((argument, index) => {
-                if (
-                    target.kind !== "bodies" ||
-                    engineCallMutatesArgument(checker, call, index, target)
-                )
-                    change(argument);
+            access.engineWrites.push(() => {
+                const target = callTarget(checker, call);
+                call.arguments.forEach((argument, index) => {
+                    if (
+                        target.kind !== "bodies" ||
+                        engineCallMutatesArgument(checker, call, index, target)
+                    )
+                        change(argument);
+                });
             });
             return;
         }

@@ -149,15 +149,15 @@ export class Reentry {
             new ClassHierarchy(this.checker, this.program),
             engineBodies,
         );
-        const { writes } = this.order.footprint([
+        return this.order.writesVariable(
             {
                 node: pause,
                 without: ts.isForOfStatement(pause)
                     ? pause.statement
                     : undefined,
             },
-        ]);
-        return writes.any || writes.variables.has(variable);
+            variable,
+        );
     }
 
     /**
