@@ -375,6 +375,7 @@ changes("a type said of another", {
     "a date's, by a parameter": `${DEFS} const f = (bag: any) => { bag.of = defs; bag.of.N = 8; }; f(new Date());`,
     "a typed array's": `${DEFS} const all = new Float32Array(3); (all as any).of = defs; const held: any = { all }; held.all.of.N = 8;`,
     "a date's, by Object.assign": `${DEFS} const bag: any = new Date(); Object.assign(bag, { of: defs }); bag.of.N = 8;`,
+    "a record's said to be a view of bytes, then a typed array": `${DEFS} const view = defs as unknown as ArrayBufferView; (view as unknown as Record<string, number>).N = 8;`,
     "a record's said to be a date": `${DEFS} const o = { of: defs }; const date = o as unknown as Date; (date as any).of.N = 8;`,
     "a record's said to be the platform's": `${DEFS} const o = { of: defs }; const element = o as unknown as HTMLElement; (element as any).of.N = 8;`,
     "an accessor's, by a loop over names": `${DEFS} const o: any = { get of() { return defs; } }; for (const name in o) o[name].N = 8;`,
@@ -435,6 +436,8 @@ test("generation keeps a constant only read, copied or passed beside a change", 
         "a bound function that reads": `${DEFS} function f(this: Held) { return this.N; } console.log(f.bind(defs)());`,
         "a parameter given another literal": `${DEFS} function look(o: { h: Held }): number { const h = o.h; return h.N; } const two = { h: { N: 1 } }; two.h.N = 8; console.log(look(two), look({ h: defs }));`,
         "a constructor's name": `${DEFS} class Box { constructor(readonly of: Held) {} } const box = new Box({ N: 1 }); console.log(box.constructor.name, defs.N);`,
+        "a value tested to be a typed array": `${DEFS} const clear = (of: unknown) => { if (ArrayBuffer.isView(of)) (of as unknown as Float32Array)[0] = 8; }; clear(new Float32Array(1)); clear(defs);`,
+        "an object tested to be a typed array": `${DEFS} const isObject = (of: unknown): of is Record<string, unknown> => typeof of === "object" && of !== null; const clear = (of: unknown) => { if (isObject(of) && ArrayBuffer.isView(of)) (of as unknown as Float32Array)[0] = 8; }; clear(new Float32Array(1)); clear(defs);`,
         "a list beside": `${DEFS} const all = [[{ N: 1 }], [{ N: 2 }]]; all[1]![0]!.N = 8;`,
     })) {
         assert.equal(inNode(source), "4.0", title);

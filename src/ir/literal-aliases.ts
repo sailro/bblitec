@@ -4,6 +4,7 @@ import { STRUCTURED_CLONE_PROPERTIES } from "../compiler/library-call-facts.js";
 import {
     declaredInDefaultLibrary,
     declaredInDomLibrary,
+    libraryName,
     prototypeMethodName,
 } from "../compiler/symbols.js";
 import {
@@ -337,6 +338,16 @@ const isUntyped = (type: ts.Type): boolean =>
         (member) =>
             valueKindOf(member) === "unknown" ||
             Boolean(member.flags & ts.TypeFlags.TypeParameter),
+    );
+
+/** Whether a test found the value of a local to be a view of bytes (`ArrayBuffer.isView`), which no object of the program's is. */
+const isFoundView = (read: IrExpression): boolean =>
+    read.kind === "local" &&
+    read.type !== read.local.type &&
+    unionMembers(read.type).every((member) =>
+        (member.isIntersection() ? member.types : [member]).some(
+            (each) => libraryName(each) === "ArrayBufferView",
+        ),
     );
 
 /** The key of a class's `prototype`, which no copy of the class takes. */
@@ -1007,8 +1018,12 @@ export function literalAliases(
     /** Whether the source says that a value of a type of the program's own is a host's (`record as unknown as Date`). */
     const saysHosts = (value: IrExpression): boolean => {
         if (value.kind !== "view") return false;
-        const { type } = unview(value);
-        return holdingOf(type) === "plain" && !isUntyped(type);
+        const read = unview(value);
+        return (
+            holdingOf(read.type) === "plain" &&
+            !isUntyped(read.type) &&
+            !isFoundView(read)
+        );
     };
     const expression = (value: IrExpression): Place | undefined => {
         const held = flowOf(value);
