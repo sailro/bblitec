@@ -18,6 +18,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -43,6 +44,25 @@ static_assert(offsetof(ThinCullParams, local_sphere) == 160);
 static_assert(offsetof(ThinCullParams, count) == 176);
 static_assert(offsetof(ThinCullParams, bounds_pad) == 180);
 static_assert(offsetof(ThinCullParams, vat) == 184);
+
+/**
+ * The block culling `count` instances of a mesh by the box of its positions, as the pin's
+ * `computeLocalSphere` does; nothing where the mesh has no box.
+ */
+[[nodiscard]] inline std::optional<ThinCullParams>
+thin_cull_params(const Scene& scene, const Engine& engine, const MeshRecord& record,
+                 const ThinInstancePoolData& pool, const std::array<float, 24>& planes,
+                 std::uint32_t count) {
+    ThinCullParams params{};
+    if (!compute_local_bounding_sphere(mesh_position_bounds(engine, record), params.local_sphere))
+        return std::nullopt;
+    params.planes = planes;
+    params.mesh_world = mesh_block_world(scene, engine, record);
+    params.count = count;
+    params.bounds_pad = static_cast<float>(pool.cull_bounds_pad);
+    params.vat = record.vat ? 1u : 0u;
+    return params;
+}
 
 /**
  * One mesh's cull outputs, shared by every pass that culls it. A pass's cull and the draws
@@ -431,17 +451,11 @@ inline SdlThinCullPassOverrides run_sdl_thin_instance_cull(
             continue;
         }
 
-        std::array<float, 4> local_sphere{};
-        if (!compute_mesh_local_bounding_sphere(engine, record, local_sphere))
+        const std::optional<ThinCullParams> culled =
+            thin_cull_params(draw_context, engine, record, *mesh.thin_pool, planes, instance_count);
+        if (!culled)
             continue;
-
-        ThinCullParams params{};
-        params.planes = planes;
-        params.mesh_world = mesh_block_world(draw_context, engine, record);
-        params.local_sphere = local_sphere;
-        params.count = instance_count;
-        params.bounds_pad = static_cast<float>(mesh.thin_pool->cull_bounds_pad);
-        params.vat = vat ? 1u : 0u;
+        const ThinCullParams& params = *culled;
         const double pool_version = mesh.thin_pool->version;
         const double color_version = has_color ? mesh.thin_pool->color_version : 0.0;
 

@@ -441,3 +441,90 @@ ${boxes
         assert.deepEqual(rows(output), expected);
     },
 );
+
+test(
+    "instances cull by the box of their mesh's positions, and opaque draws sort by the bounds assigned to it",
+    { skip: !nativeTools },
+    async () => {
+        assert.ok(nativeTools);
+        const { computeLocalSphere } = await importPinnedModuleWithExports<{
+            computeLocalSphere(
+                this: void,
+                mesh: object,
+                out: Float32Array,
+            ): boolean;
+        }>("mesh/thin-instance-gpu-culling.js", ["computeLocalSphere"]);
+        // The program's bounds hold every instance, or where a shader moves the mesh.
+        const positions = [-1, 0, -2, 1, 4, 2];
+        const assigned = { boundMin: [-90, -1, 30], boundMax: [50, 9, 80] };
+        const sphere = (mesh: object): number[] => {
+            const out = new Float32Array(4);
+            assert.ok(computeLocalSphere(mesh, out));
+            return [...out];
+        };
+        const culled = sphere({
+            _cpuPositions: Float32Array.from(positions),
+            ...assigned,
+        });
+        const sorted = sphere(assigned);
+        assert.notDeepEqual(culled, sorted);
+        const native = (name: string): string =>
+            readFileSync(`native/src/${name}`, "utf8");
+        const scene = native("pal_sdl_gpu_scene.hpp");
+        const cull = native("pal_sdl_gpu_thin_cull.hpp");
+        const sort = native("pal_sdl_gpu.cpp");
+        const output = runGeneratedProgram(
+            nativeTools,
+            "mesh-bounding-spheres",
+            `#include <bblite/runtime.hpp>
+#include <bit>
+#include <cstdio>
+#include <optional>
+${body(thinInstanceCullHeader(new LoweringContext()))}
+${PRINT}
+using namespace bbl;
+std::array<float, 16> mesh_block_world(const Scene&, const Engine&, const MeshRecord&) {
+    return {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+}
+struct GpuMesh { std::shared_ptr<ThinInstancePoolData> thin_pool; };
+bool compute_thin_pool_local_bounding_sphere(const GpuMesh&, const std::array<float, 4>&, std::array<float, 4>&) {
+    return false;
+}
+inline namespace sdl_scene {
+${cppFunction(scene, "inline bool compute_local_bounding_sphere(")}
+${cppFunction(cull, "struct ThinCullParams {")};
+${cppFunction(cull, "inline std::optional<ThinCullParams> thin_cull_params(")}
+}
+${cppFunction(sort, "struct OpaqueWorldBounds {")};
+${cppFunction(sort, "std::uint16_t compute_opaque_depth_bucket(")}
+int main() {
+    Engine engine;
+    const Scene scene;
+    ModelGeometry geometry;
+    geometry.vertices.resize(2);
+    geometry.bounds_min = {${positions.slice(0, 3).join(", ")}};
+    geometry.bounds_max = {${positions.slice(3).join(", ")}};
+    engine.geometries.push_back(geometry);
+    MeshRecord mesh;
+    mesh.geometry = 0;
+    mesh.has_bounds = true;
+    mesh.bounds_min_override = Vec3{${assigned.boundMin.join(", ")}};
+    mesh.bounds_max_override = Vec3{${assigned.boundMax.join(", ")}};
+    ThinInstancePoolData pool;
+    pool.cull_bounds_pad = 2.5;
+    const auto params = thin_cull_params(scene, engine, mesh, pool, {}, 3u);
+    print(params.value().local_sphere);
+    print(std::array{params->bounds_pad, static_cast<float>(params->count)});
+    OpaqueWorldBounds bounds;
+    (void)compute_opaque_depth_bucket(scene, engine, mesh, GpuMesh{}, nullptr, &bounds);
+    print(std::array{bounds.cx, bounds.cy, bounds.cz, bounds.radius});
+    mesh.geometry = 7;
+    mesh.has_bounds = false;
+    mesh.bounds_max_override = {};
+    std::printf("%d\\n", thin_cull_params(scene, engine, mesh, pool, {}, 3u).has_value());
+}
+`,
+        );
+        assert.deepEqual(rows(output), [culled, [2.5, 3], sorted, [0]]);
+    },
+);

@@ -1259,7 +1259,9 @@ struct OpaqueWorldBounds {
     float wz = world[14];
     float world_radius = 0.0f;
     std::array<float, 4> local_sphere{};
-    bool has_sphere = sdl_scene::compute_mesh_local_bounding_sphere(engine, record, local_sphere);
+    // The assigned bounds say where a vertex shader moves the mesh, which its positions do not.
+    bool has_sphere =
+        sdl_scene::compute_local_bounding_sphere(mesh_local_bounds(engine, record), local_sphere);
     if (mesh.thin_pool && mesh.thin_pool->count > 0.0) {
         std::array<float, 4> pooled_sphere{};
         if (compute_thin_pool_local_bounding_sphere(mesh, local_sphere, pooled_sphere)) {
