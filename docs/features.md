@@ -92,6 +92,7 @@ Rules:
 - ArcRotate limits read back as `setCameraLimits` wrote them (`undefined` until set).
 - `shouldHandlePointerDown` receives the press's `PointerEvent` (mouse or touch) in DOM spelling.
 - Window realms route keys to camera controls after a primary press focuses the canvas.
+- Escape in page fullscreen is the page's key and leaves the window fullscreen. On a desktop an F11 the page does not cancel enters or leaves fullscreen, as `document.fullscreenElement` and `fullscreenchange` tell.
 - `attachGeospatialControls` runs the pinned drag, tilt, wheel, pinch, keyboard and double-click fly-to with every option, and `flyGeospatialCameraToAsync` flies with or without them; the controls refuse high-precision matrices.
 - Parented cameras, high-precision matrices, and floating origin refuse public matrix caches; post-setup orthographic plane writes refuse.
 

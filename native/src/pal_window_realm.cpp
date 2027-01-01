@@ -176,8 +176,11 @@ struct WindowRequest final : CompletionEvent {
     WindowRequest(std::uint64_t id, WindowWork work)
         : CompletionEvent(id), perform(std::move(work)) {}
 };
-/** The display ended page fullscreen itself: Escape, or the system left window fullscreen. */
-struct WindowFullscreenExit final : ExternalEvent {};
+/** The display changed page fullscreen itself: F11, or the system left window fullscreen. */
+struct WindowFullscreenChange final : ExternalEvent {
+    explicit WindowFullscreenChange(bool active) : active(active) {}
+    bool active;
+};
 /** A tape entry the document answers (`PlatformInputReplay::is_document_entry`). */
 struct WindowReplayEntry final : ExternalEvent {
     std::string code;
@@ -751,6 +754,14 @@ struct PageFullscreen {
         active = false;
         return std::exchange(restore_windowed, false) ? set_window(window, false) : std::string();
     }
+    /** Leaves a fullscreen window, whoever made it so, or enters. */
+    std::string toggle(SDL_Window* window) {
+        if (!window_fullscreen(window))
+            return enter(window);
+        active = false;
+        restore_windowed = false;
+        return set_window(window, false);
+    }
 };
 
 /** The display released pointer lock; the owning realm observes the same transition. */
@@ -815,29 +826,35 @@ void dispatch_window_file_action(WindowServices& host, std::function<void(Engine
 }
 #endif
 
-/**
- * The display ending page fullscreen itself, as browsers do: an Escape press (consumed) or the
- * window leaving fullscreen. True when `event` was consumed.
- */
-bool end_page_fullscreen(WindowServices& services, SDL_Window* window, PageFullscreen& fullscreen,
+/** The system left the window's fullscreen, which ends the page's. */
+void end_page_fullscreen(WindowServices& services, SDL_Window* window, PageFullscreen& fullscreen,
                          const SDL_Event& event) {
-    if (!fullscreen.active)
-        return false;
-    const bool escape =
-        event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE && !event.key.repeat;
     // A leave event left behind by an earlier exit arrives after a later enter; the window's
     // present state tells them apart.
-    const bool left = event.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN &&
-                      !PageFullscreen::window_fullscreen(window);
-    if (!escape && !left)
-        return false;
-    if (escape) {
-        if (const auto error = fullscreen.leave(window); !error.empty())
-            throw std::runtime_error("Leaving page fullscreen failed: " + error);
-    } else
-        fullscreen = {};
-    services.inbox->post(std::make_unique<WindowFullscreenExit>());
-    return escape;
+    if (event.type != SDL_EVENT_WINDOW_LEAVE_FULLSCREEN || !fullscreen.active ||
+        PageFullscreen::window_fullscreen(window))
+        return;
+    fullscreen = {};
+    services.inbox->post(std::make_unique<WindowFullscreenChange>(false));
+}
+
+/**
+ * The default action of an F11 press alone on a desktop: the window enters or leaves
+ * fullscreen, and the page's follows. Escape is the page's own key, as in a desktop shell.
+ */
+void toggle_page_fullscreen([[maybe_unused]] WindowServices& services,
+                            [[maybe_unused]] SDL_Window* window,
+                            [[maybe_unused]] PageFullscreen& fullscreen,
+                            [[maybe_unused]] const SDL_Event& event) {
+#if !defined(__ANDROID__) && !defined(SDL_PLATFORM_IOS)
+    constexpr SDL_Keymod chord = SDL_KMOD_CTRL | SDL_KMOD_SHIFT | SDL_KMOD_ALT | SDL_KMOD_GUI;
+    if (event.type != SDL_EVENT_KEY_DOWN || event.key.key != SDLK_F11 || event.key.repeat ||
+        (event.key.mod & chord) != 0)
+        return;
+    if (const auto error = fullscreen.toggle(window); !error.empty())
+        std::fprintf(stderr, "F11 could not change fullscreen: %s\n", error.c_str());
+    services.inbox->post(std::make_unique<WindowFullscreenChange>(fullscreen.active));
+#endif
 }
 
 /** The display's latest pointer states on the current realm's document. */
@@ -1805,12 +1822,16 @@ void queue_fullscreen_change() {
         dispatch_platform_event(EventLoop::current(), current_document().fullscreen_listeners);
     });
 }
-/** The display ended page fullscreen: the document fully exits it. */
-void exit_page_fullscreen() {
-    auto& stack = current_document().fullscreen;
-    if (stack.empty())
+/** The display changed page fullscreen: the document element enters it, or the document fully exits. */
+void follow_page_fullscreen(bool active) {
+    auto& doc = current_document();
+    if (doc.fullscreen.empty() != active)
         return;
-    stack.clear();
+    if (active)
+        doc.fullscreen.push_back(
+            ui_element_ref(doc.engine, ui_document_root(doc.engine, UiDocumentPart::Html)));
+    else
+        doc.fullscreen.clear();
     queue_fullscreen_change();
 }
 /**
@@ -2713,8 +2734,9 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                                 [&] { answer_replay_entry(entry->code); });
                             return;
                         }
-                        if (dynamic_cast<WindowFullscreenExit*>(packet.get())) {
-                            exit_page_fullscreen();
+                        if (const auto* fullscreen =
+                                dynamic_cast<WindowFullscreenChange*>(packet.get())) {
+                            follow_page_fullscreen(fullscreen->active);
                             return;
                         }
                         if (dynamic_cast<WindowPointerLockExit*>(packet.get())) {
@@ -3340,8 +3362,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                         continue;
                     if (!page_platform_event(display, event))
                         continue;
-                    if (end_page_fullscreen(*services, window.get(), page_fullscreen, event))
-                        continue;
+                    end_page_fullscreen(*services, window.get(), page_fullscreen, event);
                     if (display.pointer_locked && ((event.type == SDL_EVENT_KEY_DOWN &&
                                                     event.key.scancode == SDL_SCANCODE_ESCAPE) ||
                                                    event.type == SDL_EVENT_WINDOW_FOCUS_LOST)) {
@@ -3398,6 +3419,7 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                             continue;
                         }
                     }
+                    toggle_page_fullscreen(*services, window.get(), page_fullscreen, event);
                     const auto focused = display.ui_focused_element;
                     const bool focus_visible = display.ui_focus_visible;
                     const bool focus_modality = display.ui_focus_modality_keyboard;

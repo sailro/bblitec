@@ -17,6 +17,20 @@ const listener = (): void => {
     log.push("change:" + (document.fullscreenElement === root));
 };
 document.addEventListener("fullscreenchange", listener);
+let keys = 0;
+let preventing = false;
+document.addEventListener("keydown", (event) => {
+    keys++;
+    log.push(event.key);
+    if (preventing) event.preventDefault();
+});
+async function until(reached: () => boolean, what: string): Promise<void> {
+    for (let tries = 0; !reached(); tries++) {
+        if (tries > 2000) fail(what);
+        await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    }
+    await tick();
+}
 const tick = (): Promise<void> =>
     new Promise<void>((resolve) => setTimeout(resolve, 0));
 async function fullscreen(): Promise<void> {
@@ -26,13 +40,10 @@ async function fullscreen(): Promise<void> {
     await tick();
     await root.requestFullscreen();
     await tick();
+    // Escape is the page's key: each press reaches it, and the window stays fullscreen.
     show("escape");
-    for (let tries = 0; document.fullscreenElement !== null; tries++) {
-        if (tries > 2000) fail("Escape kept fullscreen");
-        await new Promise<void>((resolve) => setTimeout(resolve, 1));
-    }
-    await root.requestFullscreen();
-    await tick();
+    await until(() => keys === 3, "Escape presses");
+    if (document.fullscreenElement !== root) fail("Escape left fullscreen");
     await document.exitFullscreen();
     log.push("exited:" + (document.fullscreenElement === null));
     await tick();
@@ -42,6 +53,19 @@ async function fullscreen(): Promise<void> {
     } catch (error) {
         log.push("exit:" + nameOf(error));
     }
+    // F11 is the window's, unless the page cancels it.
+    show("f11");
+    await until(() => document.fullscreenElement === root, "F11 enters");
+    show("f11");
+    await until(() => document.fullscreenElement === null, "F11 leaves");
+    preventing = true;
+    show("f11 prevented");
+    await until(() => keys === 6, "a canceled F11");
+    if (document.fullscreenElement !== null) fail("a canceled F11 entered");
+    await root.requestFullscreen();
+    await tick();
+    show("system-leave");
+    await until(() => document.fullscreenElement === null, "the system leaves");
     const panel = document.createElement("div");
     document.body.append(panel);
     try {
@@ -68,7 +92,7 @@ async function fullscreen(): Promise<void> {
     }
     await tick();
     const expected =
-        "resolved:true,change:true,change:false,change:true,exited:true,change:false,exit:TypeError,element:NotSupportedError,refused:TypeError:true";
+        "resolved:true,change:true,Escape,Escape,Escape,exited:true,change:false,exit:TypeError,F11,change:true,F11,change:false,F11,change:true,change:false,element:NotSupportedError,refused:TypeError:true";
     if (log.join(",") !== expected || deleted !== 1)
         fail("fullscreen sequence " + log.join(","));
     show("done");
