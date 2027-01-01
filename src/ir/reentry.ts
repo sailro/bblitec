@@ -55,16 +55,25 @@ const runsFirst = (parent: ts.Node, child: ts.Node): boolean => {
     );
 };
 
+/** Whether evaluating the node itself may run code of the program. */
+const runsCode = (node: ts.Node): boolean =>
+    ts.isCallLikeExpression(node) ||
+    isMemberAccess(node) ||
+    ts.isSpreadElement(node) ||
+    ts.isForOfStatement(node) ||
+    convertedOperands(node).length > 0 ||
+    // A setter.
+    (ts.isBinaryExpression(node) &&
+        isMemberAccess(unwrapExpression(node.left)) &&
+        writeSiteOf(unwrapExpression(node.left)) !== undefined);
+
 /**
  * Whether another run of a function may come between two of its statements: it
  * waits there, or calls code that may call it again.
  */
 export class Reentry {
     private order: EvaluationOrder | undefined;
-    private readonly openings = new Map<
-        ts.Node,
-        Map<ts.Symbol, readonly ts.Node[]>
-    >();
+    private readonly pauses = new Map<ts.Node, readonly ts.Node[]>();
 
     constructor(
         private readonly program: ts.Program,
@@ -83,8 +92,8 @@ export class Reentry {
         variable: ts.Symbol,
         narrowings: readonly ts.Expression[],
     ): boolean {
-        const openings = this.openingsOf(fn, variable);
-        if (openings.length === 0) return false;
+        const pauses = this.pausesOf(fn);
+        if (pauses.length === 0) return false;
         const at = read.getStart();
         let narrowed: { readonly node: ts.Node; readonly at: number } = {
             node: fn,
@@ -103,51 +112,38 @@ export class Reentry {
                 narrowed = { node, at: done };
         }
         const loops = this.loopsWithout(narrowed.node, read, fn);
-        return openings.some(
-            (opening) =>
-                (doneAt(opening) > narrowed.at && doneAt(opening) <= at) ||
-                loops.some((loop) => encloses(loop, opening)),
+        return pauses.some(
+            (pause) =>
+                ((doneAt(pause) > narrowed.at && doneAt(pause) <= at) ||
+                    loops.some((loop) => encloses(loop, pause))) &&
+                this.opens(pause, variable),
         );
     }
 
-    /** What in a run of `fn` itself, no function in it, may let another run write `variable`. */
-    private openingsOf(fn: ts.Node, variable: ts.Symbol): readonly ts.Node[] {
-        return memo(
-            memo(
-                this.openings,
-                fn,
-                () => new Map<ts.Symbol, readonly ts.Node[]>(),
-            ),
-            variable,
-            () => {
-                const openings: ts.Node[] = [];
-                ts.forEachChild(fn, (part) =>
-                    forEachAnalysisNode(
-                        part,
-                        (node) => {
-                            if (this.opens(node, variable)) openings.push(node);
-                        },
-                        { functions: "skip", types: "skip" },
-                    ),
-                );
-                return openings;
-            },
-        );
+    /** What in a run of `fn` itself, no function in it, waits or may run code of the program. */
+    private pausesOf(fn: ts.Node): readonly ts.Node[] {
+        return memo(this.pauses, fn, () => {
+            const pauses: ts.Node[] = [];
+            ts.forEachChild(fn, (part) =>
+                forEachAnalysisNode(
+                    part,
+                    (node) => {
+                        if (
+                            isSuspensionPoint(node, { yield: true }) ||
+                            runsCode(node)
+                        )
+                            pauses.push(node);
+                    },
+                    { functions: "skip", types: "skip" },
+                ),
+            );
+            return pauses;
+        });
     }
 
-    private opens(node: ts.Node, variable: ts.Symbol): boolean {
-        if (isSuspensionPoint(node, { yield: true })) return true;
-        const runsCode =
-            ts.isCallLikeExpression(node) ||
-            isMemberAccess(node) ||
-            ts.isSpreadElement(node) ||
-            ts.isForOfStatement(node) ||
-            convertedOperands(node).length > 0 ||
-            // A setter.
-            (ts.isBinaryExpression(node) &&
-                isMemberAccess(unwrapExpression(node.left)) &&
-                writeSiteOf(unwrapExpression(node.left)) !== undefined);
-        if (!runsCode) return false;
+    /** Whether another run may write `variable` at `pause` (`pausesOf`). */
+    private opens(pause: ts.Node, variable: ts.Symbol): boolean {
+        if (isSuspensionPoint(pause, { yield: true })) return true;
         this.order ??= EvaluationOrder.ofProgram(
             this.checker,
             new ClassHierarchy(this.checker, this.program),
@@ -155,8 +151,10 @@ export class Reentry {
         );
         const { writes } = this.order.footprint([
             {
-                node,
-                without: ts.isForOfStatement(node) ? node.statement : undefined,
+                node: pause,
+                without: ts.isForOfStatement(pause)
+                    ? pause.statement
+                    : undefined,
             },
         ]);
         return writes.any || writes.variables.has(variable);

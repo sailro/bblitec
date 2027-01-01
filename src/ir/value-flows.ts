@@ -165,6 +165,8 @@ export class Place {
     is?: Place;
     /** Its turn among the places that flow to one another, the first to give first. */
     turn = 0;
+    /** The number `unite` last met it under. */
+    met = -1;
 
     /** `admits`: the objects it may hold; any, where absent. */
     constructor(readonly admits?: (object: MadeObject) => boolean) {}
@@ -221,6 +223,8 @@ export class ValueFlows {
     private filled: Place[] = [];
     private arrivals = 0;
     private unitedAt = FIRST_UNITED;
+    /** How many numbers `unite` gave. */
+    private numbered = 0;
     /** Every place and object made until a question is asked. */
     private made: { readonly places: Place[]; readonly objects: MadeObject[] } =
         { places: [], objects: [] };
@@ -630,7 +634,8 @@ export class ValueFlows {
      * and gives each its turn, before the ones it flows to.
      */
     private unite(): void {
-        const numbers = new Map<Place, number>();
+        const first = this.numbered;
+        // By a place's number, from `first` on.
         const lowest: number[] = [];
         const open: Place[] = [];
         const isOpen: boolean[] = [];
@@ -639,15 +644,15 @@ export class ValueFlows {
             (place.admits ? [] : (place.to ?? []))[Symbol.iterator]();
         this.filled = this.filled.filter((place) => !place.is);
         for (const root of this.filled) {
-            if (numbers.has(root)) continue;
+            if (root.met >= first) continue;
             const path: {
                 place: Place;
                 number: number;
                 to: Iterator<Place>;
             }[] = [];
             const enter = (place: Place): void => {
-                const number = numbers.size;
-                numbers.set(place, number);
+                const number = this.numbered - first;
+                place.met = this.numbered++;
                 lowest[number] = number;
                 isOpen[number] = true;
                 open.push(place);
@@ -659,8 +664,8 @@ export class ValueFlows {
                 if (!next.done) {
                     const target = placeOf(next.value);
                     if (target.admits || !target.held) continue;
-                    const met = numbers.get(target);
-                    if (met === undefined) enter(target);
+                    const met = target.met - first;
+                    if (met < 0) enter(target);
                     else if (isOpen[met])
                         lowest[at.number] = Math.min(lowest[at.number]!, met);
                     continue;
@@ -676,7 +681,7 @@ export class ValueFlows {
                 const group: Place[] = [];
                 while (isOpen[at.number]) {
                     const place = open.pop()!;
-                    isOpen[numbers.get(place)!] = false;
+                    isOpen[place.met - first] = false;
                     place.turn = -groups.length;
                     group.push(place);
                 }

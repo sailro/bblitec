@@ -676,8 +676,10 @@ export function engineStage(
     if (unrollParticleSystemLoops(program, checker)) recordValues();
     if (unrollLiteralForEach(program)) recordValues();
     if (unrollLiteralMap(program)) recordValues();
-    if (inlineHelpers(program, checker)) recordValues();
-    if (inlinePassedCallbacks(program, checker)) recordValues();
+    // What each call passes is all the callbacks' pass reads.
+    const inlined = inlineHelpers(program, checker);
+    if (inlined) recordParameterArguments(program, checker);
+    if (inlinePassedCallbacks(program, checker) || inlined) recordValues();
     // A canvas helper's data URL is generation's, each unrolled or inlined
     // call's its own; the helper then goes.
     if (foldBrowserGeneratedStrings(program, checker)) {
