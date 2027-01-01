@@ -73,7 +73,7 @@ import {
     propertyWrites,
 } from "./defined-properties.js";
 import { spellEmptyMarkupTests } from "./empty-markup.js";
-import { refuseHostPropertyWrites } from "./host-properties.js";
+import { replaceHostProperties } from "./host-properties.js";
 import { refuseSceneListWrites } from "./scene-lists.js";
 import { bakeCanvasReadbackCalls } from "./canvas-readbacks.js";
 import {
@@ -282,7 +282,7 @@ function lowerIr(
             bakedReadbacks,
         ),
     );
-    refusalOrigin("browser", () => refuseHostPropertyWrites(ir, checker));
+    refusalOrigin("browser", () => replaceHostProperties(ir, checker));
     refusalOrigin("engine", () => refuseSceneListWrites(ir));
     spellEmptyMarkupTests(ir, checker);
     spellPromises(ir, checker);

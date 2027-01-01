@@ -126,6 +126,7 @@ import {
     closedPropertyNames,
     admitsUndefined,
     holdsOnly,
+    isWindowMeasure,
     mayBeFunction,
     presentMembers,
     unionMembers,
@@ -12140,8 +12141,9 @@ function inlineGlobalAliases(
 }
 
 /**
- * The members of the global object no library declares, which only the
- * program names: natively nothing else defines one. One it never writes
+ * The members of the global object which only the program names, none a
+ * measure of the Window (`isWindowMeasure`): natively nothing else defines
+ * one. One it never writes
  * (`(globalThis as { __DEMO_ENGINE_KB?: number }).__DEMO_ENGINE_KB`, a value
  * a browser page injects) reads undefined. One it writes and reads
  * (`(window as Hooks).ccPerf = { track }`) is a variable of the program's
@@ -12183,6 +12185,7 @@ function settleGlobalExpandos(
             return undefined;
         }
         named.add(unview(place.object));
+        if (isWindowMeasure(checker, place.name)) return undefined;
         if (startup.has(fn.declaration.getSourceFile()))
             excluded.add(place.name);
         return place.name;
@@ -12321,7 +12324,8 @@ function settleGlobalExpandos(
             if (
                 expression.kind !== "property" ||
                 !isGlobalObject(expression.object) ||
-                written.has(expression.name)
+                written.has(expression.name) ||
+                isWindowMeasure(checker, expression.name)
             )
                 return undefined;
             folded = true;

@@ -4019,6 +4019,35 @@ globalThis.close();`,
     runWindowUi(t, "ui-empty-markup", cpp);
 });
 
+test("reads of a measure of the Window give what the program puts in its place", (t) => {
+    const { cpp } = compileIrSource(
+        `const report = (label: string, value: unknown, expected: unknown): void => {
+    if (value !== expected) throw new Error(label + ": " + String(value));
+};
+const page: any = window;
+const wide = (): number => window.innerWidth;
+report("host", wide() + page.innerHeight, 1120);
+Object.defineProperties(window, {
+    innerWidth: { configurable: true, writable: true, value: 1024 },
+    innerHeight: { configurable: true, value: 800 },
+});
+report("defined", wide(), 1024);
+report("bare", innerWidth + innerHeight, 1824);
+report("another type", (window as any).innerHeight, 800);
+(window as any).innerWidth = 7;
+report("stored", wide(), 7);
+page.innerWidth = 8;
+report("alias", page.innerWidth + wide(), 16);
+Object.assign(window, { innerWidth: 9 });
+report("assigned", innerWidth, 9);
+Object.defineProperty(window, "innerHeight", { get: () => wide() + 1 });
+report("getter", window.innerHeight, 10);
+globalThis.close();`,
+        { fileName: "window-measures.ts" },
+    );
+    runWindowUi(t, "ui-window-measures", cpp);
+});
+
 test("refuses a write to a host property of the Window, an innerHTML read and a stream source's start", () => {
     const refusal = (source: string, message: RegExp) =>
         assert.throws(
@@ -4029,18 +4058,11 @@ test("refuses a write to a host property of the Window, an innerHTML read and a 
         );
     const own = /write to the Window's own property (?:innerWidth|onresize)/;
     for (const source of [
-        "(window as any).innerWidth = 3;",
-        '(globalThis as any)["innerWidth"] = 3;',
         "(window as any).innerWidth += 3;",
+        "const page: any = window; page.innerWidth++;",
         "delete (window as any).innerWidth;",
-        "const page: any = window; page.innerWidth = 3;",
         "window.onresize = () => { document.title = 'resized'; };",
-        "Object.assign(window, { innerWidth: 3 });",
-        'Object.defineProperty(window, "innerWidth", { value: 3 });',
-        `import { createEngine } from "babylon-lite";
-const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-void createEngine(canvas);
-(window as any).innerWidth = 3;`,
+        "Object.assign(window, { onresize: null });",
     ])
         refusal(source, own);
     // A property of the program's own is the program's.

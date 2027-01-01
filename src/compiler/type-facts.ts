@@ -1,6 +1,10 @@
 import ts from "typescript";
 import { typedArrayClassElementCpp } from "./data-types/typed-arrays.js";
-import { declaredInDefaultLibrary, libraryName } from "./symbols.js";
+import {
+    declaredInDefaultLibrary,
+    declaredInDomLibrary,
+    libraryName,
+} from "./symbols.js";
 
 /**
  * What a value of one member of a type is at run time. `void` is its own
@@ -78,6 +82,24 @@ export function holdsOnly(type: ts.Type, kinds: readonly ValueKind[]): boolean {
         unionMembers(type).every((member) =>
             kinds.includes(valueKindOf(member)),
         )
+    );
+}
+
+/** Whether `name` is a measure of the Window (`innerWidth`), a number the host answers. */
+export function isWindowMeasure(
+    checker: ts.TypeChecker,
+    name: string,
+): boolean {
+    const symbol = checker.resolveName(
+        name,
+        undefined,
+        ts.SymbolFlags.Value,
+        false,
+    );
+    return (
+        symbol !== undefined &&
+        declaredInDomLibrary(symbol) &&
+        holdsOnly(checker.getTypeOfSymbol(symbol), ["number"])
     );
 }
 
