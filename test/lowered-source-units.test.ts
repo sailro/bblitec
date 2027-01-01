@@ -4,7 +4,10 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import test from "node:test";
 import { renderLoweredSourceUnits } from "../src/compiler/lowered-source-units.js";
-import { cppTokens } from "../src/compiler/cpp-identifiers.js";
+import {
+    cppTokens,
+    cppWithoutPayloads,
+} from "../src/compiler/cpp-identifiers.js";
 import { scanCode } from "../src/compiler/source-units.js";
 import { outlineLoweredBody } from "../src/compiler/lowered-body.js";
 import { LoweringContext } from "../src/lowering/context.js";
@@ -36,6 +39,17 @@ test("unit weights count repeated names, not quoted data, comments or numeric su
     const { identifiers, weight } = scanCode(source);
     assert.deepEqual([...identifiers], [...new Set(names)]);
     assert.equal(weight, names.length);
+});
+
+test("quoted payloads are emptied, not what only looks quoted", () => {
+    assert.equal(
+        cppWithoutPayloads(
+            String.raw`f(1'000, "a\"b", '"', "c"); // it's "kept"
+        /* "kept" */ d = u8R"tag(a "quoted" b)tag"; VAR"e";`,
+        ),
+        String.raw`f(1'000, "", '"', ""); // it's "kept"
+        /* "kept" */ d = ""; VAR"";`,
+    );
 });
 
 test("a module that includes its fixed C++ is one unit", () => {

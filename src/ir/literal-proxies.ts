@@ -33,7 +33,7 @@ import type {
 import { endedChain } from "./optional-links.js";
 import { isFollowed } from "../compiler/library-call-facts.js";
 import { unionMembers } from "../compiler/type-facts.js";
-import { solveStorageFlow, type StorageFlowResult } from "./storage-flow.js";
+import type { ProgramFlow, StorageFlowResult } from "./storage-flow.js";
 import { isDictionarySite, isLayout } from "./storage-types.js";
 import { readsThis, rewriter, walkFunction } from "./walk.js";
 
@@ -211,14 +211,15 @@ function answeringLayouts(
 const keepsAsIs = (name: string): boolean =>
     isFollowed(name) && name !== "Array.prototype.concat";
 
-/** Writes the program's proxies as literals, where all it does is read, copy and keep them. */
+/** Writes the program's proxies as literals, where all it does is read, copy and keep them; whether it changed the program. */
 export function spellLiteralProxies(
     program: IrProgram,
     checker: ts.TypeChecker,
-): void {
+    flow: ProgramFlow,
+): boolean {
     const candidates = literalProxies(program, checker);
-    if (candidates.length === 0) return;
-    const { nodes, fields } = solveStorageFlow(program, checker);
+    if (candidates.length === 0) return false;
+    const { nodes, fields } = flow();
     const byNode = new Map(
         candidates.map((each) => [each.construction.node, each]),
     );
@@ -323,9 +324,9 @@ export function spellLiteralProxies(
             },
         );
     // One held where a copy or a read names its properties otherwise stays.
-    if (kept.size === 0) return;
+    if (kept.size === 0) return false;
     const closureType = functionType(checker);
-    if (!closureType) return;
+    if (!closureType) return false;
     const created = new CreatedFunctions(program);
     const keptAt = (value: IrExpression): readonly LiteralProxy[] =>
         proxiesAt(value).filter((each) => kept.has(each));
@@ -541,4 +542,5 @@ export function spellLiteralProxies(
     const rewrite = rewriter(replace);
     for (const fn of program.functions) rewrite.rewriteOf(fn);
     created.add();
+    return true;
 }

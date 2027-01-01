@@ -1371,6 +1371,12 @@ class SceneEnvironments {
     }
 }
 
+/** What gives the program's scenes their environment, looked for once a question asks it. */
+export function sceneEnvironments(state: ReachState): () => SceneEnvironments {
+    let scenes: SceneEnvironments | undefined;
+    return () => (scenes ??= new SceneEnvironments(state, environmentGift));
+}
+
 /** The expressions of the program that may give a mesh a material, however they are written. */
 export const materialWrites = (state: ReachState): readonly IrExpression[] =>
     new SceneEnvironments(state, environmentGift).materialWrites;
@@ -1382,7 +1388,10 @@ export const materialWrites = (state: ReachState): readonly IrExpression[] =>
  * else the program does, where it makes the scene on the way to the change
  * (`SceneEnvironments.changedBeforeRegistered`).
  */
-export function settleLateChanges(state: ReachState): void {
+export function settleLateChanges(
+    state: ReachState,
+    environments: () => SceneEnvironments,
+): void {
     const { lateEnvironments, lateFogs, lateToneMappings } = state;
     const changes = [lateEnvironments, lateFogs, lateToneMappings];
     for (const late of changes)
@@ -1395,7 +1404,7 @@ export function settleLateChanges(state: ReachState): void {
             )
                 late.delete(site);
     if (changes.every(({ size }) => size === 0)) return;
-    const scenes = new SceneEnvironments(state, environmentGift);
+    const scenes = environments();
     for (const late of changes)
         for (const site of late.keys())
             if (scenes.changedBeforeRegistered(site)) late.delete(site);
@@ -1417,7 +1426,10 @@ export function settleLateChanges(state: ReachState): void {
  * those of a program that makes several, or one whose environment comes once
  * it is registered. An asset may bring the environment the program draws with.
  */
-export function recordEnvironmentlessScenes(state: ReachState): void {
+export function recordEnvironmentlessScenes(
+    state: ReachState,
+    environments: () => SceneEnvironments,
+): void {
     const registrations = [...state.sceneRegistrationTopologies];
     const { registeredTopologies } = state;
     const several = state.scenes.length > 1;
@@ -1425,7 +1437,7 @@ export function recordEnvironmentlessScenes(state: ReachState): void {
         ({ unlit }) => unlit.size > 0,
     );
     if ((!several && !late) || registeredTopologies.length === 0) return;
-    const scenes = new SceneEnvironments(state, environmentGift);
+    const scenes = environments();
     const guessed = several && scenes.guesses(true);
     // The one scene registered may be any of them, whose lights differ.
     if (

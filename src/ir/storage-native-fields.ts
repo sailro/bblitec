@@ -357,18 +357,26 @@ export function resolveNativeStructFields(
         readonly held: readonly Allocation[];
         readonly stores: readonly IrExpression[];
     }
-    const fieldSlots = new Map<string, FieldSlots>();
+    const fieldSlots = new Map<IrLayout, Map<string, FieldSlots>>();
     const slotsOf = (root: IrLayout, name: string): FieldSlots =>
-        memo(fieldSlots, `${root.id}.${name}`, () => {
-            const slots = members(root)
-                .filter(isLayout)
-                .flatMap((layout) => fields.get(`${layout.id}.${name}`) ?? []);
-            return {
-                slots,
-                held: slots.flatMap((slot) => [...slot.values]),
-                stores: slots.flatMap((slot) => placeStores.get(slot) ?? []),
-            };
-        });
+        memo(
+            memo(fieldSlots, root, () => new Map<string, FieldSlots>()),
+            name,
+            () => {
+                const slots = members(root)
+                    .filter(isLayout)
+                    .flatMap(
+                        (layout) => fields.get(`${layout.id}.${name}`) ?? [],
+                    );
+                return {
+                    slots,
+                    held: slots.flatMap((slot) => [...slot.values]),
+                    stores: slots.flatMap(
+                        (slot) => placeStores.get(slot) ?? [],
+                    ),
+                };
+            },
+        );
 
     // A field holds a native group's values, a value as its stores
     // hold it (by its key, `heldKey`), or a dynamic value.
@@ -378,6 +386,10 @@ export function resolveNativeStructFields(
         if (key !== undefined) heldFields.set(key, held);
         return key ?? "dynamic";
     };
+
+    /** The key of how a value of type `type` is held. */
+    const typeKey = (type: ts.Type): string =>
+        heldKey(representationOf(checker, type, bakedVideos));
 
     const fieldKinds = new Map<string, string>();
     // What a dynamic field's stores give (`IrStorage.report`).
@@ -579,7 +591,39 @@ export function resolveNativeStructFields(
         };
     });
     const layoutsByRoot = new Map<IrLayout, IrLayout[]>();
-    const fieldNamesByRoot = new Map<IrLayout, readonly string[]>();
+    /** What a field is decided from that no pass changes. */
+    interface FieldFacts extends FieldSlots {
+        /** What parsed JSON, or an object held dynamically, gives it, as its type says. */
+        readonly told: readonly string[];
+        /** Whether a literal lacks it, which reads it undefined. */
+        readonly lacking: boolean;
+    }
+    const factsOf = (
+        layouts: readonly IrLayout[],
+        name: string,
+        slots: FieldSlots,
+    ): FieldFacts => ({
+        ...slots,
+        told: [
+            ...layouts.flatMap((layout) =>
+                [...(parsedTypes.get(layout) ?? [])].map((type) =>
+                    parsedMemberType(checker, type, name),
+                ),
+            ),
+            ...slots.slots.map((slot) => storedUnfollowed.get(slot)?.type),
+        ].flatMap((type) => (type ? [typeKey(type)] : [])),
+        lacking: lacked(layouts, name),
+    });
+    /**
+     * Each group's fields the passes still decide, by key, with their facts
+     * once one reached them: a field found dynamic, or to hold a native
+     * group, stays so. Each is decided in its turn, which the copies and the
+     * reads of it wait for.
+     */
+    const openFields = new Map<
+        IrLayout,
+        Map<string, { readonly name: string; facts?: FieldFacts }>
+    >();
     const fieldNameSetByRoot = new Map<IrLayout, ReadonlySet<string>>();
     const literalOnlyByRoot = new Map<IrLayout, boolean>();
     const layoutFieldSet = new Map<IrLayout, ReadonlySet<string>>();
@@ -587,7 +631,10 @@ export function resolveNativeStructFields(
         const groupLayouts = members(root).filter(isLayout);
         const names = fieldNames(groupLayouts);
         layoutsByRoot.set(root, groupLayouts);
-        fieldNamesByRoot.set(root, names);
+        openFields.set(
+            root,
+            new Map(names.map((name) => [`${root.id}.${name}`, { name }])),
+        );
         fieldNameSetByRoot.set(root, new Set(names));
         literalOnlyByRoot.set(
             root,
@@ -606,47 +653,34 @@ export function resolveNativeStructFields(
         for (const root of roots) {
             const groupLayouts = layoutsByRoot.get(root)!;
             const literalOnly = literalOnlyByRoot.get(root)!;
-            for (const name of fieldNamesByRoot.get(root)!) {
-                const each = { name };
-                const key = `${root.id}.${each.name}`;
-                if (fieldKinds.get(key) === "value") continue;
-                const { slots, held, stores } = slotsOf(root, name);
-                if (
-                    slots.some(
+            const open = openFields.get(root)!;
+            for (const [key, field] of open) {
+                if (!field.facts) {
+                    const found = slotsOf(root, field.name);
+                    const native = found.held.find(isCandidate);
+                    const decided = found.slots.some(
                         (slot) => slot.values.length > 0 && opaque.has(slot),
                     )
-                ) {
-                    fieldKinds.set(key, "value");
-                    storeKinds.set(key, ["a value held dynamically"]);
-                    changed = true;
-                    continue;
-                }
-                const native = held.find(isCandidate);
-                if (native && groups.has(native)) {
-                    if (fieldKinds.get(key) !== "group") {
-                        fieldKinds.set(key, "group");
+                        ? "value"
+                        : native && groups.has(native)
+                          ? "group"
+                          : undefined;
+                    if (decided) {
+                        fieldKinds.set(key, decided);
+                        if (decided === "value")
+                            storeKinds.set(key, ["a value held dynamically"]);
+                        open.delete(key);
                         changed = true;
+                        continue;
                     }
-                    continue;
+                    field.facts = factsOf(groupLayouts, field.name, found);
                 }
+                const { slots, held, stores, told, lacking } = field.facts;
                 const storeKeys = stores.map(resolveStoreKey);
                 const kinds = new Set(storeKeys);
                 // What the document, or a spread, gives it, as their types say.
-                const copied = new Set<string>();
-                // Parsed JSON, or an object held dynamically, gives each field as its type says.
-                const parsedAs = (type: ts.Type | undefined): void => {
-                    if (!type) return;
-                    const kind = heldKey(
-                        representationOf(checker, type, bakedVideos),
-                    );
-                    kinds.add(kind);
-                    copied.add(kind);
-                };
-                for (const layout of groupLayouts)
-                    for (const type of parsedTypes.get(layout) ?? [])
-                        parsedAs(parsedMemberType(checker, type, name));
-                for (const slot of slots)
-                    parsedAs(storedUnfollowed.get(slot)?.type);
+                const copied = new Set(told);
+                for (const kind of told) kinds.add(kind);
                 // A spread's copy gives its object's field's kind; of a
                 // field its literals lack, which copies only where set,
                 // its set kind where a member sets the field anyway.
@@ -666,12 +700,15 @@ export function resolveNativeStructFields(
                                 : undefined;
                         if (from && isLayout(from)) fromRoots.add(from);
                         else
-                            for (const { fields: typed } of groupLayouts)
-                                parsedAs(
-                                    typed.find(
-                                        (field) => field.name === copy.name,
-                                    )?.type,
-                                );
+                            for (const { fields: typed } of groupLayouts) {
+                                const type = typed.find(
+                                    (each) => each.name === copy.name,
+                                )?.type;
+                                if (!type) continue;
+                                const kind = typeKey(type);
+                                kinds.add(kind);
+                                copied.add(kind);
+                            }
                     }
                     for (const from of fromRoots) {
                         if (!fieldNameSetByRoot.get(from)?.has(copy.name))
@@ -728,16 +765,14 @@ export function resolveNativeStructFields(
                         );
                     }
                 }
-                // A literal lacking the field reads it undefined.
-                const isLacked = lacked(groupLayouts, name);
-                const decidedKinds = withAbsent(kinds, isLacked);
+                const decidedKinds = withAbsent(kinds, lacking);
                 const [kind] = decidedKinds;
                 const isNeverSet =
                     held.length === 0 &&
                     decidedKinds.size === 0 &&
                     kinds.size === 0 &&
                     !deferred &&
-                    isLacked &&
+                    lacking &&
                     literalOnly &&
                     // Code the analysis does not follow may write it.
                     slots.every((slot) => slot.unknown === undefined);
@@ -759,9 +794,10 @@ export function resolveNativeStructFields(
                 if (deferred && decided === "value") continue;
                 const typed =
                     decided === "value" && held.length === 0
-                        ? typedKind(stores, storeKeys, copied, isLacked)
+                        ? typedKind(stores, storeKeys, copied, lacking)
                         : undefined;
                 if (typed !== undefined) typedKinds.set(key, typed);
+                if (decided === "value") open.delete(key);
                 if (fieldKinds.get(key) !== decided) {
                     fieldKinds.set(key, decided);
                     changed = true;

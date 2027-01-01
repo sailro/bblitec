@@ -5,7 +5,6 @@
  * the same one, and what holds literals then holds it. A property defined
  * read-only is the literal's where nothing in the program writes it.
  */
-import type ts from "typescript";
 import {
     definedProperties,
     fieldSlot,
@@ -14,7 +13,7 @@ import {
     namedFields,
     usedLocals,
 } from "./literals.js";
-import { solveStorageFlow } from "./storage-flow.js";
+import type { ProgramFlow } from "./storage-flow.js";
 import { readsThis, walkFunction } from "./walk.js";
 import { frozenArgument, unview } from "./model.js";
 import type {
@@ -94,12 +93,22 @@ function definition(
 const DEFINITION_CALLS =
     /^(?:Object|Reflect)\.(?:assign|set|deleteProperty|define\w+|getOwnPropertyDescriptors?|isFrozen|isSealed)$/;
 
-/** Whether the program may write property `name` of a literal's objects, or ask how it is defined, but by the call `definedBy`. */
-function writesOf(
+/**
+ * Whether the program may write property `name` of a literal's objects, or
+ * ask how it is defined, but by the call `definedBy`. A rewrite that adds no
+ * write leaves the answers as they are, each write known by its source.
+ */
+export type PropertyWrites = (
+    layout: IrLayout,
+    name: string,
+    definedBy: IrExpression,
+) => boolean;
+
+/** The property writes of the program as it is, whose flow `flow` is. */
+export function propertyWrites(
     program: IrProgram,
-    checker: ts.TypeChecker,
-): (layout: IrLayout, name: string, definedBy: IrExpression) => boolean {
-    const { nodes } = solveStorageFlow(program, checker);
+    flow: ProgramFlow,
+): PropertyWrites {
     const writes: {
         readonly by: IrExpression;
         readonly object: IrExpression;
@@ -132,9 +141,9 @@ function writesOf(
     return (layout, name, definedBy) =>
         writes.some(
             (write) =>
-                write.by !== definedBy &&
+                write.by.node !== definedBy.node &&
                 (write.name === undefined || write.name === name) &&
-                nodes.get(write.object)?.values.includes(layout),
+                flow().nodes.get(write.object)?.values.includes(layout),
         );
 }
 
@@ -154,12 +163,12 @@ function definedMember(
         : { kind: "field", field, value: given.value };
 }
 
-/** Writes the properties each function defines on a literal of its own as the literal's. */
+/** Writes the properties each function defines on a literal of its own as the literal's; whether it changed the program. */
 export function mergeDefinedProperties(
     program: IrProgram,
-    checker: ts.TypeChecker,
-): void {
-    let written: ReturnType<typeof writesOf> | undefined;
+    written: PropertyWrites,
+): boolean {
+    let changed = false;
     const mergeInto = ({ statements }: IrBlock): void => {
         for (let at = 1; at < statements.length; at++) {
             const statement = statements[at]!;
@@ -198,16 +207,13 @@ export function mergeDefinedProperties(
                     return given &&
                         (!given.fixed ||
                             frozen ||
-                            !(written ??= writesOf(program, checker))(
-                                layout,
-                                name,
-                                unview(statement.value),
-                            ))
+                            !written(layout, name, unview(statement.value)))
                         ? ([name, given] as const)
                         : undefined;
                 },
             );
             if (!members.every((each) => each !== undefined)) continue;
+            changed = true;
             const merged = [
                 ...literal.members,
                 ...members.map(([name, given]) =>
@@ -235,4 +241,5 @@ export function mergeDefinedProperties(
         }
     };
     for (const fn of program.functions) mergeInto(fn.body);
+    return changed;
 }

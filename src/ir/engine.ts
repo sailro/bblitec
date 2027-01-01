@@ -48,6 +48,7 @@ import {
     liftShaderSourceBuilders,
 } from "./shader-builders.js";
 import { literalAliases, type LiteralAliases } from "./literal-aliases.js";
+import { memo } from "./memo.js";
 import { StaticAccess } from "./static-access.js";
 import { PURE_STRING_METHODS } from "./string-methods.js";
 import {
@@ -1871,54 +1872,125 @@ function recordCallSite<T extends IrFunction | IrLocal>(
     owners?.set(expression, caller);
 }
 
+/** Finds the calls of some of a program's functions, as a walk of each of them goes on. */
+interface CallIndexer {
+    readonly expression: (value: IrExpression, caller: IrFunction) => void;
+    readonly statement: (value: IrStatement) => void;
+    readonly found: () => Map<IrFunction, IrExpression[]>;
+}
+
+/** What a walk of a function visits. */
+interface FunctionWalk {
+    readonly expressions: readonly IrExpression[];
+    readonly statements: readonly IrStatement[];
+}
+
+/**
+ * The walks a pass keeps to index the calls again after each of its
+ * rewrites: it deletes those of the functions it rewrote.
+ */
+export type KeptWalks = Map<IrFunction, FunctionWalk>;
+
+function walkOf(fn: IrFunction): FunctionWalk {
+    const expressions: IrExpression[] = [];
+    const statements: IrStatement[] = [];
+    walkFunction(
+        fn,
+        (expression) => void expressions.push(expression),
+        (statement) => void statements.push(statement),
+    );
+    return { expressions, statements };
+}
+
+/** What each indexer finds in one walk of the program. */
+function indexedCalls(
+    program: IrProgram,
+    indexers: readonly CallIndexer[],
+    kept?: KeptWalks,
+): Map<IrFunction, IrExpression[]>[] {
+    for (const fn of program.functions) {
+        const expression = (value: IrExpression): void => {
+            for (const each of indexers) each.expression(value, fn);
+        };
+        const statement = (value: IrStatement): void => {
+            for (const each of indexers) each.statement(value);
+        };
+        if (kept) {
+            const walk = memo(kept, fn, () => walkOf(fn));
+            walk.expressions.forEach(expression);
+            walk.statements.forEach(statement);
+        } else walkFunction(fn, expression, statement);
+    }
+    return indexers.map((each) => each.found());
+}
+
+/** What `directCalls` and `localCalledFunctions` find, in one walk. */
+export function callSites(
+    program: IrProgram,
+    owners?: Map<IrExpression, IrFunction>,
+    kept?: KeptWalks,
+): {
+    readonly direct: Map<IrFunction, IrExpression[]>;
+    readonly local: Map<IrFunction, IrExpression[]>;
+} {
+    const [direct, local] = indexedCalls(
+        program,
+        [directCallIndexer(program, owners), localCallIndexer(owners)],
+        kept,
+    );
+    return { direct: direct!, local: local! };
+}
+
 /**
  * The functions a local never reassigned is declared with, every read of
  * the local a call of it (`const plane = (...) => ...; plane(a);`): their
  * calls are all direct, as a declared function's. Each with its calls.
  */
-export function localCalledFunctions(
+export const localCalledFunctions = (
     program: IrProgram,
     owners?: Map<IrExpression, IrFunction>,
-): Map<IrFunction, IrExpression[]> {
+): Map<IrFunction, IrExpression[]> =>
+    indexedCalls(program, [localCallIndexer(owners)])[0]!;
+
+function localCallIndexer(owners?: Map<IrExpression, IrFunction>): CallIndexer {
     const reads = new Map<IrLocal, number>();
     const calls = new Map<IrLocal, IrExpression[]>();
     const declared = new Map<IrLocal, IrFunction>();
-    for (const fn of program.functions)
-        walkFunction(
-            fn,
-            (expression) => {
-                if (expression.kind === "local")
-                    reads.set(
-                        expression.local,
-                        (reads.get(expression.local) ?? 0) + 1,
-                    );
-                const callee =
-                    expression.kind === "call" &&
-                    expression.callee.kind === "value"
-                        ? unview(expression.callee.value)
-                        : undefined;
-                if (callee?.kind === "local")
-                    recordCallSite(calls, callee.local, expression, fn, owners);
-            },
-            (statement) => {
-                const initializer =
-                    statement.kind === "declare" && statement.initializer
-                        ? unview(statement.initializer)
-                        : undefined;
-                if (
-                    statement.kind === "declare" &&
-                    !statement.local.reassigned &&
-                    initializer?.kind === "closure"
-                )
-                    declared.set(statement.local, initializer.function);
-            },
-        );
-    const called = new Map<IrFunction, IrExpression[]>();
-    for (const [local, fn] of declared) {
-        const sites = calls.get(local) ?? [];
-        if (reads.get(local) === sites.length) called.set(fn, sites);
-    }
-    return called;
+    return {
+        expression: (expression, fn) => {
+            if (expression.kind === "local")
+                reads.set(
+                    expression.local,
+                    (reads.get(expression.local) ?? 0) + 1,
+                );
+            const callee =
+                expression.kind === "call" && expression.callee.kind === "value"
+                    ? unview(expression.callee.value)
+                    : undefined;
+            if (callee?.kind === "local")
+                recordCallSite(calls, callee.local, expression, fn, owners);
+        },
+        statement: (statement) => {
+            const initializer =
+                statement.kind === "declare" && statement.initializer
+                    ? unview(statement.initializer)
+                    : undefined;
+            if (
+                statement.kind === "declare" &&
+                !statement.local.reassigned &&
+                initializer?.kind === "closure"
+            )
+                declared.set(statement.local, initializer.function);
+        },
+        found: () => {
+            const called = new Map<IrFunction, IrExpression[]>();
+            for (const [local, fn] of declared) {
+                const sites = calls.get(local) ?? [];
+                if (reads.get(local) === sites.length) called.set(fn, sites);
+            }
+            return called;
+        },
+    };
 }
 
 /**
@@ -1928,10 +2000,16 @@ export function localCalledFunctions(
  * nothing reads that local or writes it, and its class held as a value does
  * not give it (`StaticAccess`): `C.m()` calls the function itself.
  */
-export function directCalls(
+export const directCalls = (
     program: IrProgram,
     owners?: Map<IrExpression, IrFunction>,
-): Map<IrFunction, IrExpression[]> {
+): Map<IrFunction, IrExpression[]> =>
+    indexedCalls(program, [directCallIndexer(program, owners)])[0]!;
+
+function directCallIndexer(
+    program: IrProgram,
+    owners?: Map<IrExpression, IrFunction>,
+): CallIndexer {
     const calls = new Map<IrFunction, IrExpression[]>();
     const closures: (IrExpression & { kind: "closure" })[] = [];
     const statics = new Set(
@@ -1940,51 +2018,51 @@ export function directCalls(
     const access = new StaticAccess(program);
     const definitions = new Map<IrExpression, IrLocal>();
     const readStatics = new Set<IrLocal>();
-    for (const fn of program.functions)
-        walkFunction(
-            fn,
-            (expression) => {
-                access.visit(expression);
-                if (expression.kind === "closure") closures.push(expression);
-                else if (
-                    expression.kind === "local" &&
-                    statics.has(expression.local)
-                )
-                    readStatics.add(expression.local);
-                else if (
-                    expression.kind === "call" &&
-                    expression.callee.kind === "function"
-                ) {
-                    recordCallSite(
-                        calls,
-                        expression.callee.function,
-                        expression,
-                        fn,
-                        owners,
-                    );
-                }
-            },
-            (statement) => {
-                const initializer =
-                    statement.kind === "declare"
-                        ? statement.initializer
-                        : undefined;
-                if (
-                    statement.kind === "declare" &&
-                    initializer?.kind === "closure" &&
-                    statics.has(statement.local) &&
-                    !statement.local.reassigned
-                )
-                    definitions.set(initializer, statement.local);
-            },
-        );
-    const given = access.given();
-    for (const closure of closures) {
-        const local = definitions.get(closure);
-        if (!local || readStatics.has(local) || given.has(local))
-            calls.delete(closure.function);
-    }
-    return calls;
+    return {
+        expression: (expression, fn) => {
+            access.visit(expression);
+            if (expression.kind === "closure") closures.push(expression);
+            else if (
+                expression.kind === "local" &&
+                statics.has(expression.local)
+            )
+                readStatics.add(expression.local);
+            else if (
+                expression.kind === "call" &&
+                expression.callee.kind === "function"
+            ) {
+                recordCallSite(
+                    calls,
+                    expression.callee.function,
+                    expression,
+                    fn,
+                    owners,
+                );
+            }
+        },
+        statement: (statement) => {
+            const initializer =
+                statement.kind === "declare"
+                    ? statement.initializer
+                    : undefined;
+            if (
+                statement.kind === "declare" &&
+                initializer?.kind === "closure" &&
+                statics.has(statement.local) &&
+                !statement.local.reassigned
+            )
+                definitions.set(initializer, statement.local);
+        },
+        found: () => {
+            const given = access.given();
+            for (const closure of closures) {
+                const local = definitions.get(closure);
+                if (!local || readStatics.has(local) || given.has(local))
+                    calls.delete(closure.function);
+            }
+            return calls;
+        },
+    };
 }
 
 function recordParameterArguments(
@@ -1992,9 +2070,9 @@ function recordParameterArguments(
     checker: ts.TypeChecker,
 ): void {
     knownArgumentCache = new WeakMap();
-    const direct = directCalls(program);
+    const { direct, local } = callSites(program);
     // A function a local holds, called only through it, as a declared one.
-    for (const [fn, list] of [...direct, ...localCalledFunctions(program)]) {
+    for (const [fn, list] of [...direct, ...local]) {
         // What the source does with a parameter is asked of the source's own
         // function, of which a copy's is another node (`specializeGenerics`).
         const declaration = ts.getOriginalNode(fn.declaration);

@@ -68,7 +68,10 @@ import { spellRestTuples } from "./rest-tuples.js";
 import { spellPromises } from "./settled-promises.js";
 import { callLiteralMembers } from "./literal-accessors.js";
 import { spellLiteralProxies } from "./literal-proxies.js";
-import { mergeDefinedProperties } from "./defined-properties.js";
+import {
+    mergeDefinedProperties,
+    propertyWrites,
+} from "./defined-properties.js";
 import { spellEmptyMarkupTests } from "./empty-markup.js";
 import { refuseHostPropertyWrites } from "./host-properties.js";
 import { refuseSceneListWrites } from "./scene-lists.js";
@@ -93,7 +96,7 @@ import {
     type IrRefusal,
     type RecordedRefusal,
 } from "./refusal.js";
-import { buildStorageFlow } from "./storage-flow.js";
+import { buildStorageFlow, programFlow } from "./storage-flow.js";
 import { analyzeStorage } from "./storage.js";
 import { validatePickInputs } from "./pick-discard.js";
 import { registerSourceFiles } from "./shader-builders.js";
@@ -202,6 +205,22 @@ function entryFileName(options: CompileOptions): string {
     return options.fileName ?? "input.ts";
 }
 
+/** Gives literals what the program reads through a proxy, a definition or a getter. */
+function rewriteLiterals(ir: IrProgram, checker: ts.TypeChecker): void {
+    const flow = programFlow(ir, checker);
+    // A proxy written as a literal is one nothing writes: the writes stay those of before.
+    const written = propertyWrites(ir, flow);
+    const rewritten = [
+        spellLiteralProxies(ir, checker, flow),
+        mergeDefinedProperties(ir, written),
+    ].includes(true);
+    callLiteralMembers(
+        ir,
+        checker,
+        rewritten ? programFlow(ir, checker) : flow,
+    );
+}
+
 /** The stages after the frontend, over its IR. */
 function lowerIr(
     { program, checker, sourceFile, localFiles }: CompilerProgram,
@@ -218,9 +237,7 @@ function lowerIr(
     loopOverEntries(ir, checker);
     fillDictionaries(ir, checker);
     createCallbacks(ir, checker);
-    spellLiteralProxies(ir, checker);
-    mergeDefinedProperties(ir, checker);
-    callLiteralMembers(ir, checker);
+    rewriteLiterals(ir, checker);
     const fileName = entryFileName(options);
     const resolved: IrEntryOptions = {
         ...entryOptions(options, fileName),

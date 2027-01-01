@@ -100,6 +100,7 @@ import {
 import {
     recordEnvironmentlessScenes,
     recordToneMappingCurves,
+    sceneEnvironments,
     settleLateChanges,
 } from "./scene-environments.js";
 import { childPush, childrenMutation } from "./scene-node-reads.js";
@@ -833,8 +834,9 @@ function reachOnce(
         settleComposedOptions(state);
         eraseGenerated(state);
     }
-    settleLateChanges(state);
-    recordEnvironmentlessScenes(state);
+    const environments = sceneEnvironments(state);
+    settleLateChanges(state, environments);
+    recordEnvironmentlessScenes(state, environments);
     recordToneMappingCurves(state);
     state.sceneManifest.settle();
     // The KTX2 images the program's packaged bytes hold, where a load

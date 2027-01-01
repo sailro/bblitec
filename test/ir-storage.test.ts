@@ -7,6 +7,7 @@ import type { IrExpression, IrLayout, IrLocal } from "../src/ir/model.js";
 import { lowerProgram } from "../src/ir/frontend.js";
 import { compileIrSource } from "../src/ir/compile.js";
 import { spellLiteralProxies } from "../src/ir/literal-proxies.js";
+import { programFlow } from "../src/ir/storage-flow.js";
 import { specializeGenerics } from "../src/ir/specialize.js";
 import { analyzeStorage, representationOf } from "../src/ir/storage.js";
 import { walkFunction } from "../src/ir/walk.js";
@@ -4002,7 +4003,7 @@ console.log(view.cx, view.name, save.cx, other.cx, other.name);
             resolve("proxied-literal.ts"),
         );
         const ir = lowerProgram(program, checker, sourceFile);
-        spellLiteralProxies(ir, checker);
+        spellLiteralProxies(ir, checker, programFlow(ir, checker));
         let found = 0;
         for (const fn of ir.functions)
             walkFunction(fn, (value) => {

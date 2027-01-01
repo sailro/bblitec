@@ -38,7 +38,7 @@ import type {
 } from "./model.js";
 import { memo } from "./memo.js";
 import { endedChain } from "./optional-links.js";
-import { solveStorageFlow } from "./storage-flow.js";
+import type { ProgramFlow } from "./storage-flow.js";
 import {
     engineHandleKind,
     isLayout,
@@ -135,6 +135,7 @@ const mayCallCollection = (value: IrExpression): boolean =>
 export function callLiteralMembers(
     program: IrProgram,
     checker: ts.TypeChecker,
+    flow: ProgramFlow,
 ): void {
     const getters = plainGetters(program, checker);
     const iterable = program.layouts.some(
@@ -146,7 +147,7 @@ export function callLiteralMembers(
         !someExpression(program, mayCallCollection)
     )
         return;
-    const { nodes } = solveStorageFlow(program, checker);
+    const { nodes } = flow();
     const layoutsAt = (object: IrExpression): readonly IrLayout[] =>
         (nodes.get(object)?.values ?? []).filter(isLayout);
     const getterAt = (layout: IrLayout, name: string) =>

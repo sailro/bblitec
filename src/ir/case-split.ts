@@ -31,7 +31,8 @@ import {
 } from "../compiler/type-facts.js";
 import { isGenerationScalar, madeAs, madeBy, takesRight } from "./fold.js";
 import {
-    directCalls,
+    callSites,
+    type KeptWalks,
     engineCallName,
     evalPureCallee,
     generationValue,
@@ -384,12 +385,11 @@ interface ForwardedCallSiteInfo {
 function indexSplitCalls(
     program: IrProgram,
     owners: Map<IrExpression, IrFunction>,
+    kept?: KeptWalks,
 ): Map<IrFunction, IrExpression[]> {
     owners.clear();
-    const sites = directCalls(program, owners);
-    for (const [fn, calls] of localCalledFunctions(program, owners))
-        sites.set(fn, calls);
-    return sites;
+    const { direct, local } = callSites(program, owners, kept);
+    return new Map([...direct, ...local]);
 }
 
 function splitCallSites(
@@ -4998,11 +4998,12 @@ function splitCreationsByCallSites(
     depsCache: Map<IrFunction, ReadonlyMap<IrLocal, readonly IrExpression[]>>,
 ): void {
     let nextId = freshLocalId(program);
+    const walks: KeptWalks = new Map();
 
     for (let pass = 0; pass < 2; pass++) {
         let changed = false;
         const callOwners = new Map<IrExpression, IrFunction>();
-        let sites = indexSplitCalls(program, callOwners);
+        let sites = indexSplitCalls(program, callOwners, walks);
         const candidates = [...sites.keys()];
         for (const fn of candidates) {
             const calls = sites.get(fn);
@@ -6073,7 +6074,13 @@ function splitCreationsByCallSites(
                     );
                 });
             }
-            sites = indexSplitCalls(program, callOwners);
+            // The split rewrote these functions, and the calls of this one.
+            for (const rewritten of [
+                ...ownerReplacements.keys(),
+                ...calls.map((call) => callOwners.get(call)!),
+            ])
+                walks.delete(rewritten);
+            sites = indexSplitCalls(program, callOwners, walks);
         }
         if (!changed) break;
     }

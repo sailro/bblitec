@@ -851,6 +851,18 @@ interface FlowInput {
     readonly asyncFacts: ReturnType<typeof nativeAsyncCandidates>;
 }
 
+/** What each place of a program holds (`solveStorageFlow`), solved when a pass first asks. */
+export type ProgramFlow = () => Pick<StorageFlowResult, "nodes" | "fields">;
+
+/** The flow of the program as it is, for the passes up to the next that rewrites it. */
+export function programFlow(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): ProgramFlow {
+    let solved: ReturnType<ProgramFlow> | undefined;
+    return () => (solved ??= solveStorageFlow(program, checker));
+}
+
 /**
  * Builds and solves the whole-program inclusion-based flow graph to a fixed
  * point: what each place holds, which is all a rewrite of the program asks.

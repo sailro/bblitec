@@ -3952,6 +3952,23 @@ function indexGroups({
         }
         return memberLists.get(root) ?? [];
     };
+    const slotsByRoot = new Map<Native, Map<string, readonly FlowNode[]>>();
+    /** The slots the plain objects of a group hold field `name` in. */
+    const slotsNamed = (root: Native, name: string): readonly FlowNode[] =>
+        memo(
+            memo(
+                slotsByRoot,
+                root,
+                () => new Map<string, readonly FlowNode[]>(),
+            ),
+            name,
+            () =>
+                members(root)
+                    .filter(isLayout)
+                    .flatMap(
+                        (layout) => fields.get(`${layout.id}.${name}`) ?? [],
+                    ),
+        );
     const storedByRoot = new Map<
         Native,
         readonly (readonly [string, readonly Allocation[]])[]
@@ -3961,9 +3978,7 @@ function indexGroups({
         memo(storedByRoot, root, () => {
             const layouts = members(root).filter(isLayout);
             return fieldNames(layouts).flatMap((name) => {
-                const slots = layouts.flatMap(
-                    (layout) => fields.get(`${layout.id}.${name}`) ?? [],
-                );
+                const slots = slotsNamed(root, name);
                 return slots.some(
                     (slot) => placeStores.has(slot) || spreadCopies.has(slot),
                 )
@@ -4042,6 +4057,7 @@ function indexGroups({
     return {
         all,
         members,
+        slotsNamed,
         storedFields,
         reachesGroup,
         reachesItself,
@@ -6428,6 +6444,7 @@ function settleSpreads({
     unsetFields,
     unescaped,
     boxable,
+    slotsNamed,
     storedFields,
     boxPlace,
     escapeAll,
@@ -6539,7 +6556,8 @@ function settleSpreads({
         source: IrExpression,
         leftOut: (name: string) => boolean = () => false,
     ): void => {
-        const targetLayouts = members(find(target)).filter(isLayout);
+        const into = find(target);
+        let at: string | undefined;
         for (const root of layoutRoots(source)) {
             if (escaped.has(root)) continue;
             for (const [name, values] of storedFields(root)) {
@@ -6552,11 +6570,10 @@ function settleSpreads({
                         ))
                 )
                     continue;
-                for (const layout of targetLayouts)
-                    boxPlace(
-                        fields.get(`${layout.id}.${name}`),
-                        `field ${name} receives a dynamic copy at ${site(source.node)}`,
-                    );
+                const slots = slotsNamed(into, name);
+                if (slots.length === 0) continue;
+                const why = `field ${name} receives a dynamic copy at ${(at ??= site(source.node))}`;
+                for (const slot of slots) boxPlace(slot, why);
             }
         }
     };
