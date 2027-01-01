@@ -121,6 +121,7 @@ function shaderMark(
     inner: string,
     mark: string,
     fileName = "generation-values.ts",
+    options = "",
 ): string {
     const { manifest } = compileIrSource(
         helpers +
@@ -135,6 +136,7 @@ function shaderMark(
 @fragment fn mainFragment(input:VertexOutput)->@location(0) vec4<f32>{return vec4<f32>(1.0);}\`,
         attributes: ["position"],
         uniforms: ["worldViewProjection"],
+        ${options}
     });
     addToScene(scene, ball);`,
                 {
@@ -166,6 +168,69 @@ function shaderMark(
 const mend = (test: string): string =>
     `function mend(value: unknown): void { if (value === null || typeof value !== "object") return; const record = value as Record<string, unknown>; for (const key of Object.keys(record)) { const child = record[key]; if (typeof child === "number") { if (!${test}(child)) record[key] = 0; } else mend(child); } }`;
 const UNKNOWN_SOURCE = /vertexSource is not a value generation knows here/;
+
+/** A record compared with others by a function that reads two byte views as typed arrays. */
+const COMPARED = `const look = { glow: "1.0", clear: false };
+function isObject(of: unknown): of is Record<string, unknown> { return typeof of === "object" && of !== null; }
+function equal(a: unknown, b: unknown): boolean {
+    if (!isObject(a) || !isObject(b)) return a === b;
+    if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
+        if (!ArrayBuffer.isView(a) || !ArrayBuffer.isView(b)) return false;
+        const x = a as unknown as Float32Array, y = b as unknown as Float32Array;
+        return x.length === y.length && x[0] === y[0];
+    }
+    return Object.keys(b).every((key) => equal(a[key], b[key]));
+}
+const numbers = new Float32Array(2);
+numbers[Math.floor(Math.random() * 2)] = 1;
+console.log(equal(look, { glow: "1.0" }), equal(numbers, numbers));
+`;
+
+test("a shader source reads a record compared with typed arrays", () => {
+    assert.equal(shaderMark(COMPARED, "", "look.glow"), "1.0");
+});
+
+test("a material's options a call chooses read a record compared with typed arrays", () => {
+    const material = (clear: string): string =>
+        `make(engine, { clear: ${clear} })`;
+    const { manifest } = compileIrSource(
+        `${COMPARED}
+function make(engine: EngineContext, opts: { readonly clear?: boolean }): { material: ShaderMaterial } {
+    const source = "let mark = " + look.glow + ";";
+    const material = createShaderMaterial({
+        name: "mark",
+        vertexSource: \`struct VertexOutput{@builtin(position) position:vec4<f32>,};
+@vertex fn mainVertex(input:VertexInput)->VertexOutput{var out:VertexOutput;out.position=shaderSystem.worldViewProjection*vec4<f32>(input.position,1.0);\${source}return out;}\`,
+        fragmentSource: \`struct VertexOutput{@builtin(position) position:vec4<f32>,};
+@fragment fn mainFragment(input:VertexOutput)->@location(0) vec4<f32>{return vec4<f32>(1.0);}\`,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+        ...(opts.clear ? { needAlphaBlending: true } : {}),
+    });
+    return { material };
+}
+` +
+            engineProgram(
+                `    const ball = createSphere(engine, { segments: 8 });
+    ball.material = ${material("true")}.material;
+    const other = createSphere(engine, { segments: 8 });
+    other.material = ${material("false")}.material;
+    addToScene(scene, ball);
+    addToScene(scene, other);`,
+                {
+                    imports: [
+                        "addToScene",
+                        "createShaderMaterial",
+                        "createSphere",
+                        "type EngineContext",
+                        "type ShaderMaterial",
+                    ],
+                },
+            ),
+        { fileName: "generation-values.ts" },
+    );
+    assert.match(JSON.stringify(manifest), /let mark = 1\.0;/);
+});
 
 test("a shader source reads a literal as the program leaves it, or is refused", () => {
     const n = "defs.N.toFixed(1)";
