@@ -380,7 +380,8 @@ export class PinnedProgram implements PinnedNames {
     /**
      * The checker that answers type questions about a node: a program
      * rooted at the node's module, built on the first question about that
-     * module (or that tree of it). A node of the package's declarations is
+     * module (or that tree of it), or the one over every source where it is
+     * built already. A node of the package's declarations is
      * answered by the program over every source; a node of no pinned
      * module refuses.
      */
@@ -400,14 +401,16 @@ export class PinnedProgram implements PinnedNames {
         let checker = this.rooted.get(file);
         if (!checker) {
             checker =
-                file === this.sources.getSourceFile(file.fileName)
-                    ? this.modules([file.fileName]).checker
-                    : programChecker(
-                          this.createProgram(
-                              [file.fileName, this.webGpu],
-                              file,
-                          ),
-                      );
+                this.whole?.program.getSourceFile(file.fileName) === file
+                    ? this.whole.checker
+                    : file === this.sources.getSourceFile(file.fileName)
+                      ? this.modules([file.fileName]).checker
+                      : programChecker(
+                            this.createProgram(
+                                [file.fileName, this.webGpu],
+                                file,
+                            ),
+                        );
             this.rooted.set(file, checker);
         }
         return checker;

@@ -169,12 +169,12 @@ export function engineFlows(
     };
 
     const typeOf = (node: ts.Node): ts.Type => checker.getTypeAtLocation(node);
-    /** What a value of a type is, where it holds an object. */
+    /** What a node gives by its type, where that holds an object. */
     const typed = (
-        type: ts.Type,
+        node: ts.Node,
         held: () => Place | undefined,
     ): Place | undefined => {
-        const holding = holdingOf(type);
+        const holding = holdingOf(typeOf(node));
         if (holding === "none") return undefined;
         if (holding === "leaf") return leaves;
         if (holding === "platform") return platform;
@@ -187,7 +187,7 @@ export function engineFlows(
             const { valueDeclaration } = symbol;
             variables.set(
                 symbol,
-                valueDeclaration && typed(typeOf(valueDeclaration), place),
+                valueDeclaration && typed(valueDeclaration, place),
             );
         }
         return variables.get(symbol);
@@ -274,7 +274,7 @@ export function engineFlows(
         const file = declaration.getSourceFile();
         if (file.isDeclarationFile)
             return declaredIn(symbol, "default-lib", "dom", "webgpu")
-                ? typed(typeOf(declaration), () => undefined)
+                ? typed(declaration, () => undefined)
                 : hidden;
         loads(file);
         if (ts.isFunctionDeclaration(declaration)) {
@@ -611,16 +611,18 @@ export function engineFlows(
         (args ?? []).map((each) => {
             const spread = ts.isSpreadElement(each);
             const value = spread ? each.expression : each;
-            const type = typeOf(value);
             return {
                 held: expression(value),
-                type,
+                // Most of what is passed is never asked its type, which is long to find.
+                get type() {
+                    return typeOf(value);
+                },
                 spread,
                 form: () => ({
                     names: pinnedKeyNames(value),
                     elements:
                         ts.isArrayLiteralExpression(value) &&
-                        checker.isTupleType(type) &&
+                        checker.isTupleType(typeOf(value)) &&
                         !value.elements.some(ts.isSpreadElement)
                             ? value.elements.map(typeOf)
                             : undefined,
@@ -635,7 +637,6 @@ export function engineFlows(
         given: readonly Passed[],
     ): Place | undefined => {
         const callee = unwrapExpression(call.expression);
-        const type = typeOf(call);
         const member = namedMember(checker, callee);
         const own = libraryStaticMember(checker, callee);
         const owner = declaration.parent;
@@ -649,7 +650,7 @@ export function engineFlows(
                 : undefined;
         // The device copies the descriptors it is given.
         if (declarationOrigin(declaration) === "webgpu")
-            return typed(type, () => platform);
+            return typed(call, () => platform);
         const name = own
             ? `${own.owner}.${own.name}`
             : member && ts.isInterfaceDeclaration(owner)
@@ -661,7 +662,7 @@ export function engineFlows(
                 call,
                 "A library call the engine's flows cannot name.",
             );
-        return typed(type, () => library(name, receiver, given, type));
+        return typed(call, () => library(name, receiver, given, typeOf(call)));
     };
 
     const call = (node: ts.CallExpression): Place | undefined => {
@@ -699,12 +700,12 @@ export function engineFlows(
             ts.isElementAccessExpression(callee)
                 ? expression(callee.expression)
                 : undefined;
-        const type = typeOf(node);
         const answer = run(expression(callee), member, given);
         if (declaration || !member || !ts.isPropertyAccessExpression(callee))
-            return typed(type, () => answer);
+            return typed(node, () => answer);
         // The pin has types that lack a member its code calls, which may be
         // the library's; what the platform's answers holds nothing of a program.
+        const type = typeOf(node);
         return flows.either(
             answer,
             ...untypedMethods(callee.name.text).map((name) =>
@@ -720,13 +721,15 @@ export function engineFlows(
 
     const construct = (node: ts.NewExpression): Place | undefined => {
         const given = passed(node.arguments);
-        const type = typeOf(node);
         const name = libraryGlobal(checker, node.expression);
         if (name === undefined)
-            return typed(type, () =>
+            return typed(node, () =>
                 run(expression(node.expression), undefined, given),
             );
-        return typed(type, () => construction(name, given, type) ?? platform);
+        return typed(
+            node,
+            () => construction(name, given, typeOf(node)) ?? platform,
+        );
     };
 
     const objectLiteral = (node: ts.ObjectLiteralExpression): Place => {
@@ -834,17 +837,14 @@ export function engineFlows(
             // A library's global holds nothing of the engine's.
             if (symbol && declaredIn(symbol, "default-lib")) return undefined;
             const object = expression(node.expression);
-            return (
-                object &&
-                typed(typeOf(node), () => read(object, node.name.text))
-            );
+            return object && typed(node, () => read(object, node.name.text));
         }
         if (ts.isElementAccessExpression(node)) {
             const object = expression(node.expression);
             expression(node.argumentExpression);
             return (
                 object &&
-                typed(typeOf(node), () =>
+                typed(node, () =>
                     flows.either(
                         ...(
                             accessNames(node) ?? [
