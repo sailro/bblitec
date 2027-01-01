@@ -80,6 +80,7 @@ test("retained UI documents built through the native interface", async (t) => {
         "ui-link-activation",
         "ui-media-input",
         "ui-media-motion",
+        "ui-placeholder-cursor",
         "ui-presentation",
         "ui-range-parts",
         "ui-shrink-to-fit",

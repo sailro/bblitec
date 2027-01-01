@@ -4,7 +4,7 @@ scrollbar buttons, paging and thumb travel, stable scrollbar-gutter, stacking-co
 clip-path, projected overflow clips and rounded box hit testing, outline clip ownership, decorator fill ownership, select option ownership, cached transform-layer hints, inline style-attribute updates and transitions,
 animation update scheduling, CSS zoom ratio propagation, object-fit and
 pixel-snapped images with CSS sampling, range layout, keyboard paging and step alignment, font-relative single-line input, fallback baselines and fractional textarea
-leading metrics, and search fields with Chromium's cancel button part.
+leading metrics, text cursors that stay in the value while a placeholder shows, and search fields with Chromium's cancel button part.
 
 diff --git a/Include/RmlUi/Core/Context.h b/Include/RmlUi/Core/Context.h
 index bf73811..09b98cb 100644
@@ -4100,7 +4100,7 @@ index ae7393c..9a5a63a 100644
  
  } // namespace Rml
 diff --git a/Source/Core/Elements/WidgetTextInput.cpp b/Source/Core/Elements/WidgetTextInput.cpp
-index 1ff0750..55afa7e 100644
+index 1ff0750..c373d6a 100644
 --- a/Source/Core/Elements/WidgetTextInput.cpp
 +++ b/Source/Core/Elements/WidgetTextInput.cpp
 @@ -1,11 +1,12 @@
@@ -4125,7 +4125,20 @@ index 1ff0750..55afa7e 100644
  #include "ElementTextSelection.h"
  #include <algorithm>
  #include <limits.h>
-@@ -584,6 +586,12 @@ void WidgetTextInput::ProcessEvent(Event& event)
+@@ -54,6 +56,12 @@ static bool ClampValue(String& value, int max_length)
+ 	return false;
+ }
+ 
++// The part of a line which 'text' holds. The lines describe the placeholder while it shows, and the previous value until the next layout.
++static StringView GetEditableLine(const String& text, int value_offset, int editable_length)
++{
++	return StringView(text, Math::Min((size_t)value_offset, text.size()), (size_t)editable_length);
++}
++
+ class WidgetTextInputContext final : public TextInputContext {
+ public:
+ 	WidgetTextInputContext(TextInputHandler* handler, WidgetTextInput* _owner, ElementFormControl* _element);
+@@ -584,6 +592,12 @@ void WidgetTextInput::ProcessEvent(Event& event)
  		case Input::KI_RETURN:
  		{
  			LineBreak();
@@ -4138,7 +4151,7 @@ index 1ff0750..55afa7e 100644
  		}
  		break;
  
-@@ -633,6 +641,13 @@ void WidgetTextInput::ProcessEvent(Event& event)
+@@ -633,6 +647,13 @@ void WidgetTextInput::ProcessEvent(Event& event)
  		// Ignore tabs so input fields can be navigated through with keys.
  		case Input::KI_TAB: return;
  
@@ -4152,7 +4165,7 @@ index 1ff0750..55afa7e 100644
  		default: break;
  		}
  
-@@ -1024,6 +1039,7 @@ void WidgetTextInput::SetValueOrPlaceholder(const String& value, const String& p
+@@ -1024,6 +1045,7 @@ void WidgetTextInput::SetValueOrPlaceholder(const String& value, const String& p
  	}
  
  	parent->SetPseudoClass("placeholder-shown", showing_placeholder);
@@ -4160,7 +4173,28 @@ index 1ff0750..55afa7e 100644
  	text_element->SetText(showing_placeholder ? placeholder : value);
  
  	ForceFormattingOnNextLayout();
-@@ -1238,6 +1254,19 @@ void WidgetTextInput::FormatElement()
+@@ -1095,7 +1117,7 @@ float WidgetTextInput::GetAlignmentSpecificTextOffset(const Line& line) const
+ 	};
+ 
+ 	const String& value = text_element->GetText();
+-	StringView editable_line_string(value, line.value_offset, line.editable_length);
++	StringView editable_line_string = GetEditableLine(value, line.value_offset, line.editable_length);
+ 
+ 	switch (parent->GetComputedValues().text_align())
+ 	{
+@@ -1125,8 +1147,9 @@ int WidgetTextInput::CalculateCharacterIndex(int line_index, float position)
+ 	ideal_cursor_position_to_the_right_of_cursor = true;
+ 
+ 	const Line& line = lines[line_index];
+-	const char* p_begin = GetValue().data() + line.value_offset;
+-	const char* p_end = p_begin + line.editable_length;
++	const StringView editable_line_string = GetEditableLine(GetValue(), line.value_offset, line.editable_length);
++	const char* p_begin = editable_line_string.begin();
++	const char* p_end = editable_line_string.end();
+ 
+ 	position -= GetAlignmentSpecificTextOffset(line);
+ 
+@@ -1238,6 +1261,19 @@ void WidgetTextInput::FormatElement()
  	scroll->FormatScrollbars();
  }
  
@@ -4180,7 +4214,7 @@ index 1ff0750..55afa7e 100644
  Vector2f WidgetTextInput::FormatText(float height_constraint)
  {
  	Vector2f content_area(0, 0);
-@@ -1256,8 +1285,11 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
+@@ -1256,8 +1292,11 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
  	// Determine the line-height of the text element.
  	const float line_height = GetLineHeight();
  
@@ -4194,7 +4228,7 @@ index 1ff0750..55afa7e 100644
  
  	// When the selection contains endlines, we expand the selection area by this width.
  	const int endline_font_width = int(0.4f * parent->GetComputedValues().font_size());
-@@ -1327,7 +1359,7 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
+@@ -1327,7 +1366,7 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
  		// the beginning of this line, then this will be empty).
  		if (!pre_selection.empty())
  		{
@@ -4203,7 +4237,7 @@ index 1ff0750..55afa7e 100644
  			text_element->AddLine(line_position + Vector2f{GetAlignmentSpecificTextOffset(line), 0}, String(pre_selection));
  			line_position.x += width;
  		}
-@@ -1340,8 +1372,8 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
+@@ -1340,8 +1379,8 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
  			// the two neighboring characters from each string and compare the string width with and without kerning, which should be much faster.
  			const Character left_back = StringUtilities::ToCharacter(StringUtilities::SeekBackwardUTF8(left.end() - 1, left.begin()), left.end());
  			const StringView right_front_u8 = StringView(right.begin(), StringUtilities::SeekForwardUTF8(right.begin() + 1, right.end()));
@@ -4214,7 +4248,7 @@ index 1ff0750..55afa7e 100644
  			return float(width_kerning - width_no_kerning);
  		};
  
-@@ -1351,7 +1383,7 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
+@@ -1351,7 +1390,7 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
  		{
  			line_position.x += GetKerningBetween(pre_selection, selection);
  
@@ -4223,7 +4257,7 @@ index 1ff0750..55afa7e 100644
  			const bool selection_contains_endline = (selection_begin_index + selection_length > line_begin + line.editable_length);
  			const Vector2f selection_size = {float(selection_width + (selection_contains_endline ? endline_font_width : 0)), line_height};
  			const Vector2f aligned_position = line_position + Vector2f{GetAlignmentSpecificTextOffset(line), 0};
-@@ -1380,7 +1412,7 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
+@@ -1380,7 +1419,7 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
  		if (!ime_composition.empty())
  		{
  			const bool composition_contains_endline = (ime_composition_end_index > line_begin + line.editable_length);
@@ -4232,7 +4266,7 @@ index 1ff0750..55afa7e 100644
  			const Vector2f composition_position = {
  				float(ElementUtilities::GetStringWidth(text_element, ime_pre_composition)) + GetAlignmentSpecificTextOffset(line),
  				line_position.y - top_to_baseline + line_height - COMPOSITION_UNDERLINE_WIDTH,
-@@ -1457,7 +1489,7 @@ void WidgetTextInput::UpdateCursorPosition(bool update_ideal_cursor_position)
+@@ -1457,7 +1496,7 @@ void WidgetTextInput::UpdateCursorPosition(bool update_ideal_cursor_position)
  	GetRelativeCursorIndices(cursor_line_index, cursor_character_index);
  
  	const auto& line = lines[cursor_line_index];
@@ -4241,7 +4275,7 @@ index 1ff0750..55afa7e 100644
  		ElementUtilities::GetStringWidth(text_element, StringView(text_element->GetText(), line.value_offset, cursor_character_index));
  
  	auto AlignmentOffsetForPlaceholder = [this]() {
-@@ -1624,14 +1656,41 @@ void WidgetTextInput::SetKeyboardActive(bool active)
+@@ -1624,14 +1663,41 @@ void WidgetTextInput::SetKeyboardActive(bool active)
  
  float WidgetTextInput::GetLineHeight() const
  {
