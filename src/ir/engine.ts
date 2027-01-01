@@ -10003,26 +10003,17 @@ function settleEntryWrapper(
 
 /**
  * Removes the function declarations nothing calls or reads (a shared
- * module's export the entry does not use): only a call by name or a read
- * as a value (`referencedFunctions`) runs a declared function. Every other
- * function (the entry, a method, an accessor, an arrow) stands for itself,
- * and keeps what it reaches.
+ * module's export the entry does not use), with the functions only they
+ * hold: only a call by name or a read as a value (`referencedFunctions`)
+ * runs a declared function.
  */
 export function dropUncalledDeclarations(program: IrProgram): void {
-    const declarations = new Set(
-        program.functions.filter(
-            (fn) =>
-                fn !== program.entry &&
-                ts.isFunctionDeclaration(fn.declaration),
+    dropUnreached(
+        program,
+        program.functions.filter((fn) =>
+            ts.isFunctionDeclaration(fn.declaration),
         ),
     );
-    // Every other function stands: a method, an accessor or a class member
-    // runs through its object or class, not a call by name.
-    const live = reachedFunctions(
-        program.functions.filter((fn) => !declarations.has(fn)),
-    );
-    if (live.size !== program.functions.length)
-        program.functions = program.functions.filter((fn) => live.has(fn));
 }
 
 /**

@@ -23373,3 +23373,24 @@ main().catch(console.error);
         );
     }
 });
+
+test("a function nothing calls goes with the functions it holds", () => {
+    const { ir } = staged(
+        engineProgram(
+            `    const kept = (): void => { console.log("kept"); };
+    onBeforeRender(scene, kept);`,
+            { imports: ["onBeforeRender"] },
+        ).replace(
+            "async function main",
+            `export function unused(): void {
+    const inner = (): void => { [1].forEach((each) => { console.log(each); }); };
+    inner();
+}
+async function main`,
+        ),
+    );
+    const arrows = ir.functions
+        .map((fn) => fn.declaration.getText())
+        .filter((text) => text.startsWith("("));
+    assert.deepEqual(arrows, ['(): void => { console.log("kept"); }']);
+});
