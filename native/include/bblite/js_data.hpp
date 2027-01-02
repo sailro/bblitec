@@ -5865,29 +5865,43 @@ string_ends_with(const std::string& value, const std::string& suffix,
     return string_relative_at(value, index);
 }
 
-/** A function-local UTF-16 index borrowing a proven unchanged string parameter. */
+/**
+ * A function-local view of a string nothing changes: its length, counted
+ * once, and its UTF-16 units, which are its bytes where it is ASCII and are
+ * decoded once, up to the last one read, where it is not.
+ */
 class StringIndex {
 public:
-    explicit StringIndex(const std::string& value) : cursor_(value) {}
+    explicit StringIndex(const std::string& value) : text_(value), cursor_(value) {}
     StringIndex(const StringIndex&) = delete;
     StringIndex& operator=(const StringIndex&) = delete;
 
     [[nodiscard]] std::optional<char16_t> at(double index) {
-        if (!std::isfinite(index) || index < 0.0 || std::trunc(index) != index)
+        if (!(index >= 0.0 && index < length()) || std::trunc(index) != index)
             return {};
-        while (static_cast<double>(units_.size()) <= index) {
-            const auto unit = cursor_.next();
-            if (!unit)
-                return {};
-            units_.push_back(*unit);
-        }
-        return units_[static_cast<std::size_t>(index)];
+        const auto position = static_cast<std::size_t>(index);
+        if (*length_ == text_.size())
+            return static_cast<char16_t>(text_[position]);
+        while (units_.size() <= position)
+            units_.push_back(cursor_.next().value());
+        return units_[position];
+    }
+
+    /** `text.length`. */
+    [[nodiscard]] double length() {
+        if (!length_)
+            length_ = string_unit_count(text_);
+        return static_cast<double>(*length_);
     }
 
 private:
+    const std::string& text_;
     StringCodeUnitCursor cursor_;
     std::u16string units_;
+    std::optional<std::size_t> length_;
 };
+
+[[nodiscard]] inline double string_length(StringIndex& value) { return value.length(); }
 
 [[nodiscard]] inline Nullable<std::string> string_index(StringIndex& value, double index) {
     const auto unit = value.at(index);
@@ -5900,23 +5914,33 @@ private:
     return unit ? static_cast<double>(*unit) : std::numeric_limits<double>::quiet_NaN();
 }
 
+/** The code point `unit` starts: with the unit `next()` gives where the two are a pair. */
+template <typename Next> [[nodiscard]] double code_point_from(char16_t unit, Next&& next) {
+    std::uint32_t point = unit;
+    if (point >= 0xd800u && point <= 0xdbffu) {
+        const std::optional<char16_t> low = next();
+        if (low && *low >= 0xdc00u && *low <= 0xdfffu)
+            point = 0x10000u + ((point - 0xd800u) << 10u) + (*low - 0xdc00u);
+    }
+    return static_cast<double>(point);
+}
+
 [[nodiscard]] inline Nullable<double> string_code_point_at(const std::string& value, double index) {
     index = std::isnan(index) ? 0.0 : std::trunc(index);
     if (!std::isfinite(index) || index < 0.0)
         return {};
     StringCodeUnitCursor cursor(value);
-    for (std::size_t offset = 0; const auto unit = cursor.next(); ++offset) {
-        if (static_cast<double>(offset) != index)
-            continue;
-        std::uint32_t point = *unit;
-        if (point >= 0xd800u && point <= 0xdbffu) {
-            const auto next = cursor.next();
-            if (next && *next >= 0xdc00u && *next <= 0xdfffu)
-                point = 0x10000u + ((point - 0xd800u) << 10u) + (*next - 0xdc00u);
-        }
-        return static_cast<double>(point);
-    }
+    for (std::size_t offset = 0; const auto unit = cursor.next(); ++offset)
+        if (static_cast<double>(offset) == index)
+            return code_point_from(*unit, [&] { return cursor.next(); });
     return {};
+}
+
+[[nodiscard]] inline Nullable<double> string_code_point_at(StringIndex& value, double index) {
+    index = std::isnan(index) ? 0.0 : std::trunc(index);
+    const auto unit = value.at(index);
+    return unit ? Nullable<double>(code_point_from(*unit, [&] { return value.at(index + 1.0); }))
+                : Nullable<double>{};
 }
 
 template <typename Replacement>
@@ -6158,10 +6182,15 @@ string_pad_end(const std::string& value, double target_length_value, const std::
 /** `String.prototype.charAt`: the code unit at the index, or the empty string. */
 [[nodiscard]] inline std::string string_char_at(const std::string& value, double index) {
     // Unlike `at`, a negative index never counts from the end.
-    if (index < 0.0)
+    if (index <= -1.0)
         return {};
     const auto unit = string_relative_at(value, index);
     return unit.has_value() ? *unit : std::string{};
+}
+
+[[nodiscard]] inline std::string string_char_at(StringIndex& value, double index) {
+    const auto unit = value.at(std::isnan(index) ? 0.0 : std::trunc(index));
+    return unit ? string_from_code_units(std::u16string(1, *unit)) : std::string{};
 }
 
 /** `values.length`: a size is below 2^63, and a signed one is a double in one instruction. */

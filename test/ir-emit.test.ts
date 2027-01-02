@@ -6532,6 +6532,149 @@ console.log(codes("abab")(), innerOnly("xxa")());`;
     return expectNodeOutput(t, "string-index-closure", cpp, source);
 });
 
+test("counts a string a loop reads the length and the character codes of once, as Node does", (t) => {
+    const source = `function bytes(text: string): Uint8Array {
+    const bin = text + "é";
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+}
+function points(text: string): string {
+    let out = "";
+    let i = 0;
+    while (i < text.length) {
+        const point = text.codePointAt(i)!;
+        out += text.charAt(i).length + text.charAt(i).charCodeAt(0) + point.toString(16) + text.charCodeAt(i++) + " ";
+        if (point > 0xffff) i++;
+    }
+    return out + String(text.charCodeAt(i)) + text.charAt(-1) + text.charAt(-0.5) + String(text.codePointAt(i));
+}
+function captured(text: string): () => number {
+    const s = text + "é";
+    return () => {
+        let sum = 0;
+        for (let i = 0; i < s.length; i++) sum += s.charCodeAt(i);
+        return sum;
+    };
+}
+function words(list: readonly string[]): number {
+    let sum = 0;
+    for (const word of list) sum += word.length;
+    return sum;
+}
+let binary = "";
+for (let i = 0; i < 200000; i++) binary += String.fromCharCode((i * 7) % 256);
+const data = bytes(binary);
+let total = 0;
+for (const byte of data) total += byte;
+console.log(data.length, total, data[129], points("aé😀z\\ud83d"), captured("ab")(), words(["é", "ab"]));`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "string-index-length.ts",
+    });
+    assert.match(
+        cpp,
+        /for \(; l\d+_i < bbl::js::string_length\((l\d+_bin_units)\);[\s\S]*?string_char_code_at\(\1, l\d+_i\)/,
+    );
+    assert.match(cpp, /string_char_at\(l\d+_text_units, /);
+    assert.match(cpp, /string_code_point_at\(l\d+_text_units, /);
+    assert.match(cpp, /bbl::js::StringIndex l\d+_s_units\(l\d+_s\);/);
+    // One read a turn of a string the turn itself declares counts it once already.
+    assert.doesNotMatch(cpp, /l\d+_word_units/);
+    return expectNodeOutput(t, "string-index-length", cpp, source);
+});
+
+test("reads a string that changes while a loop reads it as it is at each turn, as Node does", (t) => {
+    const source = `const codes: number[] = [];
+function reassigned(text: string): string {
+    let s = text;
+    let out = "";
+    for (let i = 0; i < s.length; i++) {
+        out += s.charCodeAt(i) + s.charAt(i) + s[i] + ",";
+        if (i === 1) s = "xyé";
+    }
+    return out;
+}
+function grown(): string {
+    let s = "é";
+    for (let i = 0; i < s.length && s.length < 6; i++) s += s.charAt(i) + s.codePointAt(i);
+    return s;
+}
+function parameter(text: string): number {
+    let turns = 0;
+    while (turns < text.length) {
+        turns++;
+        if (text.charCodeAt(0) === 97) text = text.slice(1);
+    }
+    return turns * 10 + text.length;
+}
+function closed(): string {
+    let s = "abc";
+    const cut = () => {
+        s = s.slice(1) + "éé";
+    };
+    for (let i = 0; i < s.length && i < 6; i++) {
+        codes.push(s.charCodeAt(i), s.length);
+        if (i % 2 === 0) cut();
+    }
+    return s;
+}
+let shared = "one";
+function lengthen(): void {
+    shared += "é";
+}
+function global(): string {
+    let out = "";
+    for (let i = 0; i < shared.length && i < 5; i++) {
+        out += shared.length + shared.charAt(i);
+        lengthen();
+    }
+    return out;
+}
+function turns(list: readonly string[]): string {
+    let out = "";
+    for (const word of list) {
+        const upper = word + "é";
+        for (let i = 0; i < upper.length; i++) out += upper.charCodeAt(i) + upper.charAt(i);
+        out += word.length;
+    }
+    return out;
+}
+console.log(reassigned("abcdef"), grown(), parameter("aabé"), closed(), codes.join(), global(), shared, turns(["a", "bc", ""]));`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "string-index-changes.ts",
+    });
+    // Only a string nothing writes has a view: `upper`, a new one at each turn.
+    assert.deepEqual(
+        [...new Set(cpp.match(/bbl::js::StringIndex l\d+_(\w+)_units/g))]
+            .length,
+        1,
+    );
+    assert.match(cpp, /bbl::js::StringIndex l\d+_upper_units/);
+    return expectNodeOutput(t, "string-index-changes", cpp, source);
+});
+
+test("answers every position of a string a loop reads, as Node does", (t) => {
+    const source = `const at = [0, 1, 2, 3, 4, 5, 6, 7, 8, 99, -1, -0.5, 0.9, 1.5, 2.999, -0, NaN, Infinity, -Infinity, 4294967296];
+const code = (text: string | undefined) =>
+    text === undefined ? "none" : text.length === 0 ? "empty" : text.split("").map((each) => each.charCodeAt(0).toString(16)).join("+");
+function all(text: string): string {
+    const out: string[] = [String(text.length)];
+    for (const i of at)
+        out.push([text.length, text.charCodeAt(i), code(text.charAt(i)), String(text.codePointAt(i)), code(text[i])].join(":"));
+    return out.join(" ");
+}
+function direct(text: string): string {
+    return [text.length, text.charCodeAt(1), code(text.charAt(-0.5)), String(text.codePointAt(1)), code(text[1])].join(":");
+}
+const texts = ["", "abc", "éàü", "a😀b", "\\ud83d", "a\\ude00\\ud83d", "\\ud83d\\ude00\\ud83d", "漢字€", "x".repeat(70) + "é😀"];
+for (const text of texts) console.log(all(text), direct(text));`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "string-index-positions.ts",
+    });
+    assert.match(cpp, /bbl::js::StringIndex l\d+_text_units/);
+    return expectNodeOutput(t, "string-index-positions", cpp, source);
+});
+
 test("reads a captured string outside a loop without a code-unit index per call, as Node does", (t) => {
     const source = `function words(text: string): number {
     const s = text + " ";
@@ -6553,11 +6696,11 @@ console.log(words("  one two  é three"));`;
     const { cpp } = compileIrSource(source, {
         fileName: "string-index-peek.ts",
     });
-    // `skipSpaces` loops over the string; `peek` reads one unit a call.
+    // `words` and `skipSpaces` loop over the string; `peek` reads one unit a call.
     const indexDecls = cpp.match(
         /bbl::js::StringIndex l\d+_s_units\(l\d+_s\);/g,
     );
-    assert.equal(indexDecls?.length, 1);
+    assert.equal(indexDecls?.length, 2);
     return expectNodeOutput(t, "string-index-peek", cpp, source);
 });
 

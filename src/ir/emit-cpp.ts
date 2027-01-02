@@ -518,6 +518,7 @@ export class ProgramEmitter {
     public readonly declaration = emitFunctions.declaration;
     public readonly functionBody = emitFunctions.functionBody;
     public readonly hasStringIndex = emitFunctions.hasStringIndex;
+    public readonly stringUnits = emitFunctions.stringUnits;
     public readonly findStringIndexes = emitFunctions.findStringIndexes;
     public readonly stringIndex = emitFunctions.stringIndex;
     public readonly findTypedHandles = emitFunctions.findTypedHandles;

@@ -48,6 +48,7 @@ import { walker } from "./walk.js";
 import { cppPrecedence as CPP_PRECEDENCE } from "../lowering/pinned-numeric-expression.js";
 import { constantIndex } from "./storage.js";
 import { constantOf } from "./constant-folding.js";
+import { jsStringLength } from "../compiler/js-cpp-spelling.js";
 import type { ProgramEmitter } from "./emit-cpp.js";
 import {
     held,
@@ -1011,6 +1012,12 @@ function propertyValue(
         );
     const kindRead = this.engineKindRead(expression, scope);
     if (kindRead) return kindRead;
+    const units =
+        expression.name === "length"
+            ? this.stringUnits(scope.function, expression.object)
+            : undefined;
+    if (units !== undefined)
+        return { cpp: jsStringLength(units), held: "number" };
     const object = this.spell(expression.object, scope);
     return this.propertyRead(
         expression.object.kind === "local"
@@ -1204,14 +1211,10 @@ function dynamicElement(
     const { node } = expression;
     this.dynamicReceiver(expression.object, "An element read", node);
     // A string a function indexes, through its code units.
-    const indexed = unview(expression.object);
-    if (
-        indexed.kind === "local" &&
-        this.hasStringIndex(scope.function, indexed.local) &&
-        this.heldOf(expression.index) === "number"
-    )
+    const units = this.stringUnits(scope.function, expression.object);
+    if (units !== undefined && this.heldOf(expression.index) === "number")
         return {
-            cpp: `bbl::ir::string_element(${this.localName(indexed.local)}_units, ${this.expression(expression.index, "number", scope)})`,
+            cpp: `bbl::ir::string_element(${units}, ${this.expression(expression.index, "number", scope)})`,
             held: "value",
         };
     const object = this.operand(expression.object, scope);

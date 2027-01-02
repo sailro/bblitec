@@ -1047,6 +1047,42 @@ export function functionBody(
     ];
 }
 
+/** The string methods reading one UTF-16 position, which a `bbl::js::StringIndex` answers. */
+export const STRING_UNIT_METHODS: ReadonlySet<string> = new Set([
+    "String.prototype.charAt",
+    "String.prototype.charCodeAt",
+    "String.prototype.codePointAt",
+]);
+
+/** The object `expression` reads the `length` of, or the string it calls one of `STRING_UNIT_METHODS` on. */
+function readString(expression: IrExpression): IrExpression | undefined {
+    if (expression.kind === "property")
+        return expression.name === "length" && !expression.optional
+            ? expression.object
+            : undefined;
+    return expression.kind === "call" &&
+        expression.callee.kind === "intrinsic" &&
+        STRING_UNIT_METHODS.has(expression.callee.name)
+        ? expression.callee.receiver
+        : undefined;
+}
+
+/**
+ * The C++ naming the `bbl::js::StringIndex` through which `fn` reads
+ * `text`, the string of an element, a length or a unit method's read;
+ * undefined where it has none (`findStringIndexes`).
+ */
+export function stringUnits(
+    this: ProgramEmitter,
+    fn: IrFunction,
+    text: IrExpression,
+): string | undefined {
+    const read = unview(text);
+    return read.kind === "local" && this.hasStringIndex(fn, read.local)
+        ? `${this.localName(read.local)}_units`
+        : undefined;
+}
+
 /** Whether `fn` reads `local`'s UTF-16 code units through a `bbl::js::StringIndex`. */
 export function hasStringIndex(
     this: ProgramEmitter,
@@ -1057,50 +1093,83 @@ export function hasStringIndex(
 }
 
 /**
- * The string locals a function indexes by number (`text[i]`), which
- * nothing reassigns: its own, and those captured by value that one of
- * its loops indexes. Each reads its UTF-16 code units through a
- * `bbl::js::StringIndex` declared in that function, counted once. A
- * captured string read outside a loop has none: every call would count
- * the whole string again for one read.
+ * The string locals, which nothing reassigns, that a function reads
+ * through a `bbl::js::StringIndex` declared in it, so that their UTF-16
+ * units and their length are counted once: its own it indexes by number
+ * (`text[i]`), and those, its own or captured by value, that one of its
+ * loops indexes, reads the length of or calls a unit method on
+ * (`readString`) at each turn. Another read has none: it would count the
+ * whole string again for one read.
  */
 export function findStringIndexes(this: ProgramEmitter, fn: IrFunction): void {
     const captures = new Set(this.cellCaptures(fn));
     const locals = new Set<IrLocal>();
-    const read = (
-        expression: IrExpression,
+    const indexed = (expression: IrExpression): IrExpression | undefined =>
+        expression.kind === "element" &&
+        !expression.optional &&
+        this.heldOf(expression.index) === "number"
+            ? expression.object
+            : undefined;
+    const add = (
+        text: IrExpression | undefined,
         admits: (local: IrLocal) => boolean,
     ): void => {
-        if (expression.kind !== "element" || expression.optional) return;
-        const object = unview(expression.object);
+        const read = text && unview(text);
         if (
-            object.kind === "local" &&
-            admits(object.local) &&
-            !object.local.reassigned &&
-            !this.celled(object.local) &&
-            !this.globals.has(object.local) &&
-            this.localHeld(object.local) === "string" &&
-            this.heldOf(expression.index) === "number"
+            read?.kind === "local" &&
+            admits(read.local) &&
+            !read.local.reassigned &&
+            !this.celled(read.local) &&
+            !this.globals.has(read.local) &&
+            this.localHeld(read.local) === "string"
         )
-            locals.add(object.local);
+            locals.add(read.local);
     };
-    const looped = walker((expression) =>
-        read(expression, (local) => captures.has(local)),
-    );
+    /** The reads of a loop's `parts`, each of its turns', of the strings declared outside it. */
+    const addLoop = (
+        own: IrLocal | undefined,
+        parts: readonly (IrExpression | undefined)[],
+        body: IrBlock,
+    ): void => {
+        const declared = new Set<IrLocal>(own ? [own] : []);
+        const texts: IrExpression[] = [];
+        const turn = walker(
+            (expression) => {
+                const text = indexed(expression) ?? readString(expression);
+                if (text) texts.push(text);
+            },
+            (statement) => {
+                if (
+                    statement.kind === "declare" ||
+                    statement.kind === "for-of" ||
+                    statement.kind === "for-in"
+                )
+                    declared.add(statement.local);
+            },
+        );
+        for (const part of parts) if (part) turn.expression(part);
+        turn.block(body);
+        for (const text of texts)
+            add(
+                text,
+                (local) =>
+                    !declared.has(local) &&
+                    (local.function === fn || captures.has(local)),
+            );
+    };
     walkFunction(
         fn,
-        (expression) => read(expression, (local) => local.function === fn),
+        (expression) =>
+            add(indexed(expression), (local) => local.function === fn),
         (statement) => {
-            if (captures.size === 0) return;
-            if (statement.kind === "loop") {
-                if (statement.test) looped.expression(statement.test);
-                if (statement.update) looped.expression(statement.update);
-                looped.block(statement.body);
-            } else if (
-                statement.kind === "for-of" ||
-                statement.kind === "for-in"
-            )
-                looped.block(statement.body);
+            if (statement.kind === "loop")
+                addLoop(
+                    undefined,
+                    [statement.test, statement.update],
+                    statement.body,
+                );
+            else if (statement.kind === "for-of" || statement.kind === "for-in")
+                addLoop(statement.local, [], statement.body);
         },
     );
     if (locals.size) this.stringIndexes.set(fn, locals);

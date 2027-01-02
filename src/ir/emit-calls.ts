@@ -523,7 +523,11 @@ export function call(
                             ),
                             effects: true,
                         }
-                      : this.receiverOperand(callee.receiver, scope),
+                      : this.receiverOperand(
+                            callee.receiver,
+                            scope,
+                            callee.name,
+                        ),
                 expression.arguments,
                 scope,
                 expression,

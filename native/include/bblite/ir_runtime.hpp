@@ -6798,6 +6798,11 @@ inline constexpr std::size_t short_text = 64;
                : std::numeric_limits<double>::quiet_NaN();
 }
 
+/** `String.prototype.charCodeAt` of a string a function reads through its code units. */
+[[nodiscard]] inline double string_char_code_at(js::StringIndex& text, double index) {
+    return js::string_char_code_at(text, index);
+}
+
 namespace detail {
 /**
  * The method `key` names on `target`, a shape the site's cache has not

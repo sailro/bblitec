@@ -79,6 +79,7 @@ import {
     resolveDirectCallee,
 } from "./storage-types.js";
 import { constantOf } from "./constant-folding.js";
+import { STRING_UNIT_METHODS } from "./emit-functions.js";
 import type { ProgramEmitter } from "./emit-cpp.js";
 import {
     literalValuesCpp,
@@ -457,14 +458,22 @@ export function possibleArgumentValues(
 /**
  * A method call's receiver. A promise a call the native runtime
  * completes at once returns (`loadGltf(url).then(...)`) is held as its
- * result: the promise is the one resolved with it.
+ * result: the promise is the one resolved with it. A string's, whose
+ * library method `method` reads one UTF-16 position, is the function's
+ * `bbl::js::StringIndex` over it where it has one.
  */
 export function receiverOperand(
     this: ProgramEmitter,
     receiver: IrExpression,
     scope: Scope,
+    method?: string,
 ): Operand {
     const operand = this.operand(receiver, scope);
+    const units =
+        method !== undefined && STRING_UNIT_METHODS.has(method)
+            ? this.stringUnits(scope.function, receiver)
+            : undefined;
+    if (units !== undefined) return { ...operand, cpp: units };
     const unwrapped = unview(receiver);
     const name = engineCallName(unwrapped);
     return name !== undefined &&
