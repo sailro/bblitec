@@ -4,6 +4,7 @@ import {
     existsSync,
     mkdirSync,
     mkdtempSync,
+    readdirSync,
     readFileSync,
     rmSync,
     statSync,
@@ -366,6 +367,31 @@ test("bblitec and api-command print usage to stdout and exit 0 on --help/-h", ()
             },
         );
         assert.equal(result.status, 0, result.stderr);
-        assert.match(result.stdout, /^npm run api -- /);
+        assert.match(result.stdout, /^Usage: npm run api -- /);
+    }
+});
+
+test("every entry point prints its usage on --help and exits 0", () => {
+    const entries = readdirSync("src").filter((file) => {
+        if (!file.endsWith(".ts")) return false;
+        const source = readFileSync(resolve("src", file), "utf8");
+        // An entry point guards its own main module nowhere else.
+        assert.doesNotMatch(source, /isMainModule/, file);
+        return /^run(?:Cli|Main)\(\s*import\.meta\.url,/m.test(source);
+    });
+    assert.ok(entries.length >= 15, entries.join(", "));
+    for (const file of entries) {
+        const module = resolve("dist/src", file.replace(/\.ts$/, ".js"));
+        const run = (...args: string[]) =>
+            spawnSync(process.execPath, [module, ...args], {
+                encoding: "utf8",
+                env: { ...process.env, BBLITE_DIST_LOCK_HELD: "1" },
+            });
+        const help = run("--help");
+        assert.equal(help.status, 0, `${file}: ${help.stderr}`);
+        assert.match(help.stdout, /^Usage:/, file);
+        const refused = run("--no-such-flag");
+        assert.equal(refused.status, 1, file);
+        assert.doesNotMatch(refused.stderr, /\n {4}at /, `${file}: a trace`);
     }
 });

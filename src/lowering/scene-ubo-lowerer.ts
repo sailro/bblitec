@@ -33,7 +33,7 @@ export class SceneUboLowerer {
                     kind: "mat4",
                     annotation: "Float32Array",
                     cpp: "data",
-                    cppType: "std::vector<float>",
+                    cppType: "std::span<float>",
                     mutableRecord: true,
                 },
                 {
@@ -78,7 +78,7 @@ export class SceneUboLowerer {
                     kind: "mat4",
                     annotation: "Float32Array",
                     cpp: "data",
-                    cppType: "std::vector<float>",
+                    cppType: "std::span<float>",
                     mutableRecord: true,
                 },
                 {
@@ -214,7 +214,7 @@ export class SceneUboLowerer {
                     kind: "mat4",
                     annotation: "Float32Array",
                     cpp: "data",
-                    cppType: "std::vector<float>",
+                    cppType: "std::span<float>",
                     mutableRecord: true,
                 },
                 {
@@ -290,9 +290,10 @@ export class SceneUboLowerer {
         );
     }
 
+    /** The scene block every pass writes, from the pinned packer and its contributors. */
     public packingHeader(): string {
         return pinnedHeader(
-            ["<algorithm>", "<cstddef>", "<vector>"],
+            ["<algorithm>", "<cstddef>", "<span>"],
             `${this.packMatrix()}
 
 ${this.packScene()}

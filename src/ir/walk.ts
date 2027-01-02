@@ -1,23 +1,35 @@
-import type {
-    IrArgument,
-    IrBlock,
-    IrCallee,
-    IrExpression,
-    IrFunction,
-    IrLocal,
-    IrObjectMember,
-    IrProgram,
-    IrPlace,
-    IrStatement,
+import {
+    unview,
+    type IrArgument,
+    type IrBlock,
+    type IrCallee,
+    type IrExpression,
+    type IrFunction,
+    type IrLocal,
+    type IrObjectMember,
+    type IrProgram,
+    type IrPlace,
+    type IrStatement,
 } from "./model.js";
 
+/** What a call evaluates before its arguments: its receiver, or the function value it calls. */
+export function calleeOperand(callee: IrCallee): IrExpression | undefined {
+    return callee.kind === "value"
+        ? callee.value
+        : "receiver" in callee
+          ? callee.receiver
+          : undefined;
+}
+
 /**
- * Visits every expression (and, with `visitStatement`, every statement) of
- * an IR tree; a closure's body is its own function's.
+ * Visits every expression (and, with `visitStatement` and `visitBlock`,
+ * every statement and block) of an IR tree; a closure's body is its own
+ * function's.
  */
 export function walker(
     visit: (expression: IrExpression) => void,
     visitStatement?: (statement: IrStatement) => void,
+    visitBlock?: (block: IrBlock) => void,
 ): {
     readonly expression: (value: IrExpression) => void;
     readonly block: (value: IrBlock) => void;
@@ -42,20 +54,9 @@ export function walker(
                 break;
             case "call": {
                 const callee = value.callee;
-                if (
-                    callee.kind === "method" ||
-                    callee.kind === "super-method" ||
-                    callee.kind === "private"
-                )
-                    expression(callee.receiver);
-                else if (callee.kind === "keyed-method") {
-                    expression(callee.receiver);
-                    expression(callee.key);
-                } else if (callee.kind === "function" && callee.receiver)
-                    expression(callee.receiver);
-                else if (callee.kind === "value") expression(callee.value);
-                else if (callee.kind === "intrinsic" && callee.receiver)
-                    expression(callee.receiver);
+                const operand = calleeOperand(callee);
+                if (operand) expression(operand);
+                if (callee.kind === "keyed-method") expression(callee.key);
                 const args = value.arguments;
                 for (let i = 0; i < args.length; i++)
                     expression(args[i]!.value);
@@ -229,6 +230,7 @@ export function walker(
         }
     };
     const block = (value: IrBlock): void => {
+        visitBlock?.(value);
         const statements = value.statements;
         for (let i = 0; i < statements.length; i++) statement(statements[i]!);
     };
@@ -240,8 +242,9 @@ export function walkFunction(
     fn: IrFunction,
     visit: (expression: IrExpression) => void,
     visitStatement?: (statement: IrStatement) => void,
+    visitBlock?: (block: IrBlock) => void,
 ): void {
-    const walk = walker(visit, visitStatement);
+    const walk = walker(visit, visitStatement, visitBlock);
     for (const parameter of fn.parameters)
         if (parameter.initializer) walk.expression(parameter.initializer);
     walk.block(fn.body);
@@ -710,6 +713,16 @@ export function containsReturn(statement: IrStatement): boolean {
     );
 }
 
+/** Whether a statement holds a `throw`; a closure's is its own. */
+export function containsThrow(statement: IrStatement): boolean {
+    return (
+        statement.kind === "throw" ||
+        nestedBlocks(statement).some((block) =>
+            block.statements.some(containsThrow),
+        )
+    );
+}
+
 /** Whether a statement leaves the function on every path, by a return or a throw. */
 export function leavesFunction(statement: IrStatement): boolean {
     switch (statement.kind) {
@@ -745,4 +758,52 @@ export function returnedValues(fn: IrFunction): IrExpression[] {
         },
     ).block(fn.body);
     return returns;
+}
+
+/**
+ * The argument a call passes in place at `index`; undefined for a call that
+ * passes none there, or spreads one at or before it.
+ */
+export function argumentAt(
+    call: IrExpression,
+    index: number,
+): IrExpression | undefined {
+    return (call.kind === "call" || call.kind === "new") &&
+        !call.arguments.slice(0, index + 1).some((each) => each.spread)
+        ? call.arguments[index]?.value
+        : undefined;
+}
+
+/** Whether each of `calls` passes every argument in place, to a parameter of `fn` that takes it alone. */
+export function bindsByPosition(
+    fn: IrFunction,
+    calls: readonly IrExpression[],
+): boolean {
+    return (
+        !fn.parameters.some((parameter) => parameter.rest) &&
+        calls.every(
+            (call) =>
+                call.kind === "call" &&
+                call.arguments.length <= fn.parameters.length &&
+                !call.arguments.some((argument) => argument.spread),
+        )
+    );
+}
+
+/** What each local `functions` declare and never reassign is declared with; `visit` is given each of their expressions. */
+export function declaredValues(
+    functions: readonly IrFunction[],
+    visit: (expression: IrExpression) => void = () => undefined,
+): ReadonlyMap<IrLocal, IrExpression> {
+    const values = new Map<IrLocal, IrExpression>();
+    for (const fn of functions)
+        walkFunction(fn, visit, (statement) => {
+            if (
+                statement.kind === "declare" &&
+                statement.initializer &&
+                !statement.local.reassigned
+            )
+                values.set(statement.local, unview(statement.initializer));
+        });
+    return values;
 }

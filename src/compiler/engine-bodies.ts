@@ -4,7 +4,12 @@ import {
     classMemberTable,
     classMethod,
 } from "./class-members.js";
-import { declarationOrigin } from "./symbols.js";
+import {
+    aliasTarget,
+    declarationOrigin,
+    declaredSymbol,
+    resolvedSymbol,
+} from "./symbols.js";
 import { sharedUpstreamStore } from "../upstream-source.js";
 
 /**
@@ -31,6 +36,14 @@ export interface EngineBodies {
     bodies(
         declaration: ts.Declaration,
     ): readonly ts.FunctionLikeDeclaration[] | undefined;
+    /** What a public export names, in the program over every source, whose checker is `checker`. */
+    exportedSymbol(name: string): ts.Symbol | undefined;
+    /** Every call of a function of the pinned sources; undefined where they export it by a list or use it as a value. */
+    callsOf(
+        declaration: ts.FunctionDeclaration,
+    ): readonly ts.CallExpression[] | undefined;
+    /** Whether the pinned sources name a property so: no other is one of an engine's object before the program stores it. */
+    namesProperty(name: string): boolean;
 }
 
 let shared: EngineBodies | undefined;
@@ -71,7 +84,81 @@ function createEngineBodies(): EngineBodies {
         return found;
     };
 
+    const exportedSymbol = (name: string): ts.Symbol | undefined => {
+        const origin = store.findPublicExport(name);
+        const file = origin && pinned.program.getSourceFile(origin.modulePath);
+        const module = file && declaredSymbol(pinned.checker, file);
+        const symbol =
+            module &&
+            pinned.checker.tryGetMemberInModuleExports(
+                origin.importedName,
+                module,
+            );
+        return symbol && aliasTarget(pinned.checker, symbol);
+    };
+
+    let properties: ReadonlySet<string> | undefined;
+    /** Every name a pinned source declares, sets or reads a property by. */
+    const propertyNames = (): ReadonlySet<string> => {
+        const names = new Set<string>();
+        const visit = (node: ts.Node): void => {
+            const name = ts.isPropertyAccessExpression(node)
+                ? node.name
+                : ts.isElementAccessExpression(node)
+                  ? node.argumentExpression
+                  : ts.isClassElement(node) ||
+                      ts.isTypeElement(node) ||
+                      ts.isObjectLiteralElement(node)
+                    ? node.name
+                    : ts.isBindingElement(node)
+                      ? (node.propertyName ?? node.name)
+                      : undefined;
+            if (name && (ts.isMemberName(name) || ts.isStringLiteralLike(name)))
+                names.add(name.text);
+            ts.forEachChild(node, visit);
+        };
+        for (const file of pinned.program.getSourceFiles())
+            if (!file.isDeclarationFile) visit(file);
+        return names;
+    };
+
+    const callsOf = (
+        declaration: ts.FunctionDeclaration,
+    ): readonly ts.CallExpression[] | undefined => {
+        const { name } = declaration;
+        const symbol = name && resolvedSymbol(pinned.checker, name);
+        if (!symbol) return undefined;
+        const calls: ts.CallExpression[] = [];
+        /** Whether each use of the function below a node calls it. */
+        const visit = (node: ts.Node): boolean => {
+            if (
+                ts.isIdentifier(node) &&
+                node.text === name.text &&
+                node !== name &&
+                !ts.isImportSpecifier(node.parent) &&
+                resolvedSymbol(pinned.checker, node) === symbol
+            ) {
+                const { parent } = node;
+                if (!ts.isCallExpression(parent) || parent.expression !== node)
+                    return false;
+                calls.push(parent);
+            }
+            return ts.forEachChild(node, (child) => !visit(child)) !== true;
+        };
+        for (const file of pinned.program.getSourceFiles())
+            if (
+                !file.isDeclarationFile &&
+                file.text.includes(name.text) &&
+                !visit(file)
+            )
+                return undefined;
+        return calls;
+    };
+
     return {
+        callsOf,
+        exportedSymbol,
+        namesProperty: (name) => (properties ??= propertyNames()).has(name),
         checkerFor: (node) => pinned.checkerFor(node),
         get checker() {
             return pinned.checker;

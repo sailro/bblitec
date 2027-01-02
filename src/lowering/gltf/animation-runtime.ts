@@ -1,24 +1,26 @@
 import ts from "typescript";
-import { sharedPinnedContext } from "../context.js";
+import type { LoweringContext } from "../context.js";
 import { lowerPinnedFunction } from "../pinned-function-lowerer.js";
 
 import type { GltfLoaderOptions } from "./loader.js";
 import { recordAt } from "../../compiler/record-access.js";
 
+export interface GltfAnimatedLight {
+    helper: string;
+    forward: string;
+}
+
 /**
  * An animated KHR_lights_punctual light, as the pin builds it: the light is
  * parented to its source node at the node's origin with the glTF forward
  * (`gltf-feature-lights-punctual.ts`, the `sourceNode` arm), so its world is
- * the node's world under the parser's `GLTF_ROOT`, and its direction is
- * `writeWorldLightDirection` over that world. The helper, the root matrix
- * and the local forward all come from the pin.
+ * the node's world under the parser's `GLTF_ROOT` (`gltf_rooted_world`), and
+ * its direction is `writeWorldLightDirection` over that world. The helper and
+ * the local forward come from the pin.
  */
-export function gltfAnimatedLightCpp(): {
-    helper: string;
-    root: string;
-    forward: string;
-} {
-    const context = sharedPinnedContext();
+export function gltfAnimatedLightCpp(
+    context: LoweringContext,
+): GltfAnimatedLight {
     const helper = lowerPinnedFunction(
         context,
         "src/light/light-base.ts",
@@ -53,21 +55,6 @@ export function gltfAnimatedLightCpp(): {
             ),
         },
     );
-    const parser = "src/loader-gltf/gltf-parser.ts";
-    const parserFile = context.sourceFile(parser);
-    const rootMatrix = context.unwrapExpression(
-        context.variableInitializer(parserFile, "GLTF_ROOT"),
-    );
-    const rootValues =
-        ts.isNewExpression(rootMatrix) &&
-        rootMatrix.arguments?.length === 1 &&
-        ts.isArrayLiteralExpression(rootMatrix.arguments[0]!) &&
-        rootMatrix.arguments[0].elements.length === 16
-            ? rootMatrix.arguments[0].elements
-            : context.contractError(
-                  rootMatrix,
-                  "Expected GLTF_ROOT to be a sixteen-lane F32 matrix.",
-              );
     const lights = "src/loader-gltf/gltf-feature-lights-punctual.ts";
     const lightsFile = context.sourceFile(lights);
     const forwards = context
@@ -109,11 +96,6 @@ export function gltfAnimatedLightCpp(): {
     }
     return {
         helper,
-        root: `std::array<float, 16>{${rootValues
-            .map((value) =>
-                context.floatLiteral(context.numericValue(value, parserFile)),
-            )
-            .join(", ")}}`,
         forward: `Vec3{${forward.elements
             .map((value) =>
                 context.floatLiteral(context.numericValue(value, lightsFile)),
@@ -127,11 +109,7 @@ export function gltfAnimationRuntimeTypesCpp(
     options: GltfLoaderOptions,
 ): string {
     return `
-struct GltfAnimationMask {
-    std::vector<std::string> names;
-    double mode=0;
-    bool disabled=false;
-};
+struct GltfAnimationPointerRuntime;
 struct AnimationClip {
     std::string name;
     double time=0,duration=0,frame_rate=0,speed_ratio=0,weight=0;
@@ -145,7 +123,6 @@ struct AnimationClip {
 ${options.animationMask ? "    GltfAnimationControllerMaskCache<GltfAnimationMask> mask_cache;" : ""}
     std::vector<std::optional<std::string>> target_names;
 };
-struct GltfAnimationPointerRuntime;
 struct AnimationRuntime {
     GltfAnimationObjectRows<GltfAnimationPoseSkeleton> source_skeletons;
     GltfAnimationObjectRows<GltfAnimationPoseMorph> source_morphs;
@@ -158,57 +135,20 @@ struct AnimationRuntime {
 ${options.nodeTransforms ? "" : "    std::vector<AnimatedNode> nodes;"}
     std::vector<SkinRuntime> skins;
     std::vector<AnimatedMeshBinding> meshes;
-${options.animationPointer ? "    std::vector<AnimatedLightBinding> light_nodes;" : ""}
+${options.punctualLights && !options.nodeTransforms ? "    std::vector<AnimatedLightBinding> light_nodes;" : ""}
 ${options.gltfCameras ? "    std::vector<AnimatedCameraBinding> camera_nodes;" : ""}
     std::function<void(std::size_t,double,bool)> evaluate_pose;
     std::function<void(std::size_t,double,bool)> tick_group;
     std::function<void(GltfAnimationPoseSkeleton&,const GltfAnimationFloats&,double)> upload_bones;
     std::function<void()> publish_pose;
 };
-struct GltfAnimationOverrideRows {
-    const std::vector<BoneOverride>* values=nullptr;
-    struct Iterator {
-        const std::vector<BoneOverride>* values;std::size_t index;
-        void advance(){while(values&&index<values->size()&&values->at(index).mask==0)++index;}
-        auto operator*()const{return std::pair<std::size_t,const BoneOverride&>{index,values->at(index)};}
-        Iterator& operator++(){++index;advance();return *this;}
-        bool operator!=(const Iterator& other)const{return index!=other.index;}
-    };
-    auto begin()const{Iterator it{values,0};it.advance();return it;}
-    auto end()const{return Iterator{values,values?values->size():0};}
-    std::size_t size()const{return values?static_cast<std::size_t>(std::count_if(values->begin(),values->end(),[](const auto& value){return value.mask!=0;})):0;}
-};
-GltfAnimationOverrideRows gltf_animation_override_rows(const Engine& engine,std::size_t asset_index){
-    return {asset_index<engine.assets.size()?&engine.assets[asset_index].bone_overrides:nullptr};
-}
-`;
-}
-
-export function gltfAnimationMatrixTransportCpp(): string {
-    return `
-void gltf_animation_compose(GltfAnimationFloats& out,double offset,
-    double tx,double ty,double tz,double rx,double ry,double rz,double rw,double sx,double sy,double sz) {
-    const auto matrix=trs_matrix({tx,ty,tz},{rx,ry,rz,rw},{sx,sy,sz});
-    std::copy(matrix.begin(),matrix.end(),out.begin()+static_cast<std::size_t>(offset));
-}
-void gltf_animation_multiply(GltfAnimationFloats& out,double offset,
-    const GltfAnimationFloats& left,double left_offset,const GltfAnimationFloats& right,double right_offset) {
-    Matrix matrix{};
-    upstream::mat4_multiply_into(matrix,0,left,static_cast<std::int64_t>(left_offset),right,static_cast<std::int64_t>(right_offset));
-    std::copy(matrix.begin(),matrix.end(),out.begin()+static_cast<std::size_t>(offset));
-}
-Matrix gltf_animation_matrix(const GltfAnimationFloats& values,std::size_t index) {
-    Matrix result{};
-    for(std::size_t lane=0;lane<result.size();++lane)result[lane]=values.at(index*16+lane);
-    return result;
-}
 `;
 }
 
 export function gltfAnimationPoseTransportCpp(
     options: GltfLoaderOptions,
     cameraRefresh: string,
-    light?: ReturnType<typeof gltfAnimatedLightCpp>,
+    light?: GltfAnimatedLight,
 ): string {
     // Under node transforms each record hangs under its node's scene node and
     // a channel writes that scene node, so the engine composes every world a
@@ -219,14 +159,14 @@ export function gltfAnimationPoseTransportCpp(
     const refresh = nodeTransforms
         ? ""
         : `
-        const auto refresh_live_worlds=[animation_runtime=animation_runtime.get()${cameraRefresh || options.animationPointer ? ",&engine" : ""}]() {
+        const auto refresh_live_worlds=[animation_runtime=animation_runtime.get()${cameraRefresh || light ? ",&engine" : ""}]() {
             for(auto& node:animation_runtime->nodes){node.computed=false;node.computing=false;}
             std::function<const Matrix&(std::size_t)> compute_animated_world=[&](std::size_t index)->const Matrix& {
                 auto& node=animation_runtime->nodes.at(index);
                 if(node.computed)return node.world;
                 if(node.computing)throw std::runtime_error("glTF animated node hierarchy contains a cycle.");
                 node.computing=true;
-                const auto local=node.has_matrix?node.matrix:trs_matrix(node.translation,node.rotation,node.scale);
+                const auto local=node.has_matrix?node.matrix:upstream::compose_trs(node.translation,node.rotation,node.scale);
                 node.world=node.parent<0?local:upstream::matrix_product(compute_animated_world(static_cast<std::size_t>(node.parent)),local);
                 node.computing=false;node.computed=true;
                 return node.world;
@@ -236,8 +176,7 @@ ${
     light
         ? `            for(const auto& binding:animation_runtime->light_nodes) {
                 auto& light=${recordAt("engine.lights", "binding.light")};
-                const Matrix light_world=upstream::matrix_product(
-                    ${light.root},compute_animated_world(binding.node));
+                const Matrix light_world=gltf_rooted_world(compute_animated_world(binding.node));
                 light.position={light_world[12],light_world[13],light_world[14]};
                 std::array<float,3> direction{};
                 gltf_write_world_light_direction(direction,0.0,light_world,${light.forward});
@@ -279,7 +218,7 @@ ${cameraRefresh}
             MeshRecord* found=current_mesh_record(engine,binding.mesh);
             if(!found||found->retired)return;
             auto& mesh=*found;
-${options.vat ? `            if(mesh.has_vat)return;` : ""}
+${options.vat ? `            if(mesh.vat)return;` : ""}
             publish_gltf_deformation(mesh,${nodeTransforms ? "" : "gltf_rooted_world(animation_runtime->nodes.at(binding.node).world),\n                "}binding.initial_joint_matrices,binding.skin<animation_runtime->skins.size(),binding.morph_default_weights);
         };
         animation_runtime->publish_pose=[animation_runtime=animation_runtime.get(),${nodeTransforms ? "" : "refresh_live_worlds,"}publish_mesh]() {
@@ -353,14 +292,9 @@ export function gltfAnimationLoadingCpp(
         const auto read_animation_floats=[&](std::size_t index) {
             return read_gltf_animation_floats(buffer,container,views,accessors,index);
         };
-        const auto animation_bindings=read_gltf_animation_bindings(required(mesh_plan,"animationBindings"),
-            planned_meshes.size(),node_json.size(),[&](std::size_t index,std::size_t count) {
-                const auto values=read_animation_floats(index);
-                if(values.size()!=count*16)throw std::runtime_error("Invalid source animation matrix storage.");
-                std::vector<Matrix> matrices;
-                for(std::size_t matrix=0;matrix<count;++matrix)matrices.push_back(gltf_animation_matrix(values,matrix));
-                return matrices;
-            });
+        const auto animation_bindings=take_prepared(&file.animation.bindings,[&] {
+            return prepare_gltf_animation_bindings(mesh_plan,planned_meshes.size(),node_json.size(),buffer,container,views,accessors);
+        });
         for(std::size_t index=0;index<animation_bindings.skeletons.size();++index) {
             const auto& source=animation_bindings.skeletons[index];
             auto skeleton=std::make_shared<GltfAnimationPoseSkeleton>();
@@ -408,8 +342,9 @@ ${options.boneControl ? "            skeleton->override_asset=animation_runtime-
             const ts::JsonValue name_value=required(source,"name");
             gltf_initialize_animation_group(clip,std::string(name_value.as_string_view()),required(source,"duration").as_number(),
                 frame_rate?frame_rate->as_number():std::numeric_limits<double>::quiet_NaN(),static_cast<double>(index),required(source,"startTime").as_number());
-            clip.pose=read_gltf_animation_pose(index,source,animation_runtime->source_nodes,animation_runtime->source_skeletons,
-                animation_runtime->source_morphs,read_animation_floats,
+            clip.pose=build_gltf_animation_pose(take_prepared(&file.animation.clip_poses,index,[&] {
+                    return prepare_gltf_clip_pose(source,animation_runtime->source_nodes.size(),read_animation_floats);
+                }),animation_runtime->source_nodes,animation_runtime->source_skeletons,animation_runtime->source_morphs,
                 ${options.animationPointer ? "[&](const ts::JsonValue& writer){return gltf_bind_animation_pointer(animation_runtime->pointers,writer);}" : '[](const ts::JsonValue&)->js::Callback<void(const GltfAnimationFloats&,double)>{throw std::runtime_error("Animation pointer feature is absent.");}'},${rootFlip});
             clip.pose->mask_resolver=${options.animationMask === true};
             clip.channel_count=clip.pose->channels.size();
@@ -435,9 +370,9 @@ ${options.boneControl ? "            skeleton->override_asset=animation_runtime-
         asset.set_clip_time=[animation_runtime](std::size_t index,double value){animation_runtime->clips.at(index).time=value;};
         asset.set_clip_loop=[animation_runtime](std::size_t index,bool value){animation_runtime->clips.at(index).loop=value;};
         asset.set_clip_speed_ratio=[animation_runtime](std::size_t index,double value){animation_runtime->clips.at(index).speed_ratio=value;};
-        asset.apply_clip_pose=[animation_runtime](std::size_t index,bool with_engine) {
+        asset.animation_go_to_frame=[animation_runtime](std::size_t index,double frame,bool with_engine) {
             auto& clip=animation_runtime->clips.at(index);
-            gltf_animation_go_to_frame(clip,clip.time*clip.frame_rate,clip.frame_rate,clip.speed_ratio,with_engine,
+            gltf_animation_go_to_frame(clip,frame,clip.frame_rate,clip.speed_ratio,with_engine,
                 clip.pose->requires_engine,true,[&](){${syncMask}},
                 [&](double time,bool active_engine){animation_runtime->evaluate_pose(index,time,active_engine);});
         };
@@ -450,7 +385,7 @@ ${options.boneControl ? "            skeleton->override_asset=animation_runtime-
                 animation_runtime->tick_group(index,0,true);
             }
         };
-        asset.animation_tick=[animation_runtime,&engine](float delta_ms) {
+        asset.animation_tick=[animation_runtime,&engine](double delta_ms) {
             if(animation_runtime->paused)return;
             const auto& groups=engine.assets.at(animation_runtime->asset_index).animation_groups;
             for(std::size_t index=0;index<animation_runtime->clips.size();++index) {
@@ -463,9 +398,8 @@ ${options.boneControl ? "            skeleton->override_asset=animation_runtime-
         };
 ${
     options.vat
-        ? `        asset.clip_duration=[animation_runtime](std::size_t index){return static_cast<float>(animation_runtime->clips.at(index).duration);};
-        const auto skeleton_binding=[animation_runtime,&engine](MeshHandle mesh)->std::pair<GltfAnimationPoseSkeleton*,AnimatedMeshBinding*> {
-            if(${recordAt("engine.meshes", "mesh")}.has_vat)return {};
+        ? `        const auto skeleton_binding=[animation_runtime,&engine](MeshHandle mesh)->std::pair<GltfAnimationPoseSkeleton*,AnimatedMeshBinding*> {
+            if(${recordAt("engine.meshes", "mesh")}.vat)return {};
             for(const auto& skeleton:animation_runtime->source_skeletons.entries)
                 for(const auto index:skeleton->meshes) {
                     auto& binding=animation_runtime->meshes.at(index);
@@ -507,15 +441,13 @@ ${
         : ""
 }
         }
-        asset.clone_mesh_animation=[animation_runtime,&engine](MeshHandle source,MeshHandle clone) {
+${
+    options.nodeTransforms
+        ? `        // A clone of a posed mesh names its skeleton and morph targets.
+        asset.clone_mesh_animation=[animation_runtime](MeshHandle source,MeshHandle clone) {
             const auto found=std::find_if(animation_runtime->meshes.begin(),animation_runtime->meshes.end(),
                 [&](const auto& binding){return binding.mesh==source;});
             if(found==animation_runtime->meshes.end())return;
-            if(found->skin==std::numeric_limits<std::size_t>::max()) {
-                if(!engine.geometries.at(${recordAt("engine.meshes", "source")}.geometry).morph_positions.empty())
-                    throw std::runtime_error("Cloning an animated morph hierarchy requires shared morph weights with an independent node world.");
-                return;
-            }
             const auto source_index=static_cast<std::size_t>(found-animation_runtime->meshes.begin());
             auto binding=*found;binding.mesh=clone;
             const auto index=animation_runtime->meshes.size();
@@ -525,6 +457,8 @@ ${
             for(const auto& morph:animation_runtime->source_morphs.entries)
                 if(std::find(morph->meshes.begin(),morph->meshes.end(),source_index)!=morph->meshes.end())
                     morph->meshes.push_back(index);
-        };
+        };`
+        : ""
+}
 `;
 }

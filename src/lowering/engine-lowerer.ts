@@ -7,7 +7,11 @@ import {
     meshCompositionRowsCpp,
     type MeshProfileTable,
 } from "./resource-profiles.js";
-import { isAsyncFunction, sameSource } from "../compiler/syntax.js";
+import {
+    isAsyncFunction,
+    sameSource,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 
 export class EngineLowerer {
     public constructor(private readonly context: LoweringContext) {}
@@ -111,27 +115,12 @@ ${
 }`
         : ""
 }
-
-void stop_engine(Engine& engine) {
-    engine.stopped = true;
-    engine.render_function = nullptr;
-    if (engine.flush_gpu_retirements) engine.flush_gpu_retirements();
-}
 ${this.lowerFrameRetirementFlush()}
 ${lowerThinInstanceDisposal(this.context)}
 ${workers ? this.lowerSurfaceSize() : ""}
 
-std::string asset_path(const std::string& relative_path) {
-    const std::string override = pal::environment_variable("BBLITE_ASSET_DIR");
-    const std::string root = override.empty()
-        ? pal::join_path(pal::executable_directory(), BBLITE_ASSET_DIR)
-        : override;
-    return pal::join_path(
-        root,
-        relative_path);
-}
-
 } // namespace bbl
+#include <bblite/detail/engine_impl.inl>
 `,
         };
     }
@@ -200,17 +189,13 @@ ${body}
             ["surface", "widthPx", "heightPx"],
             "setSurfaceSize",
         );
+        const declared = soleDeclaration(first);
         if (
-            !first ||
-            !ts.isVariableStatement(first) ||
-            first.declarationList.declarations.length !== 1 ||
-            !sameSource(
-                first.declarationList.declarations[0]!.name,
-                "canvas",
-            ) ||
-            !first.declarationList.declarations[0]!.initializer ||
+            !declared ||
+            !sameSource(declared.name, "canvas") ||
+            !declared.initializer ||
             !this.context.expressionMatchesShape(
-                first.declarationList.declarations[0]!.initializer,
+                declared.initializer,
                 "surface.canvas",
             )
         ) {
@@ -256,9 +241,7 @@ ${body}
         const notify = tail[4]!;
         if (
             !ts.isForOfStatement(notify) ||
-            !ts.isVariableDeclarationList(notify.initializer) ||
-            notify.initializer.declarations.length !== 1 ||
-            !sameSource(notify.initializer.declarations[0]!.name, "c") ||
+            !sameSource(soleDeclaration(notify.initializer)?.name, "c") ||
             !this.context.expressionMatchesShape(
                 notify.expression,
                 "surface._renderingContexts",

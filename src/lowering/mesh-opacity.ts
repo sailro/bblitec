@@ -31,7 +31,11 @@ import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import { jsToUint32Call } from "./pinned-operators.js";
 import { recordAt } from "../compiler/record-access.js";
 import { finalReturn } from "../compiler/loop-control.js";
-import { conditionalExpression, selectionArms } from "../compiler/syntax.js";
+import {
+    conditionalExpression,
+    selectionArms,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 import { javascriptModuleUrl } from "../data-url.js";
 import { transpileForBrowser } from "../typescript-transpile.js";
 import { importPinnedModule } from "../pinned-shader-composer.js";
@@ -317,9 +321,10 @@ function meshOpacityHeader(context: LoweringContext): string {
         calls: new Map(),
     }).expression(renderable.initializer);
     const policy = pbrBindingPolicy(context);
-    const block = bindingBlock(context);
+    assertBindingBlock(context);
     return `#pragma once
 #include <bblite/runtime.hpp>
+#include <bblite/units/mesh_opacity_uniforms.hpp>
 #include <cstdint>
 
 namespace bbl::upstream {
@@ -342,7 +347,6 @@ inline std::uint32_t pbr_renderable_features(
     return ${jsToUint32Call(pbrFeatures)};
 }
 ${policy}
-${block}
 } // namespace bbl::upstream
 `;
 }
@@ -403,7 +407,7 @@ inline double pbr_mesh_opacity_policy(std::uint32_t material_features) {
  * policy (Standard's binding passes the default 0 and its struct reads the
  * value alone). Padded to the 16 bytes a uniform binding takes.
  */
-function bindingBlock(context: LoweringContext): string {
+function assertBindingBlock(context: LoweringContext): void {
     const { declaration } = context.functionDeclaration(
         MODULE,
         "_bindMeshOpacity",
@@ -430,19 +434,6 @@ function bindingBlock(context: LoweringContext): string {
         "new F32(2)",
         "Mesh opacity block size",
     );
-    return `// ${context.provenance(MODULE, "_bindMeshOpacity", "_initialValue")}
-struct MeshOpacityUniforms {
-    float value = 1.0f;
-    float policy = 0.0f;
-    float padding[2]{};
-    bool operator==(const MeshOpacityUniforms&) const = default;
-};
-inline MeshOpacityUniforms mesh_opacity_uniforms(const MeshRecord& mesh, double policy) {
-    MeshOpacityUniforms block;
-    block.value = static_cast<float>(mesh.opacity);
-    block.policy = static_cast<float>(policy);
-    return block;
-}`;
 }
 
 /** The record lanes the setter, the getter and the validator read. */
@@ -489,11 +480,11 @@ function lowerValidateMaterial(context: LoweringContext): string {
         statement(statement) {
             // `const family = material._buildGroup?._materialFamily` reads
             // the bound family itself.
+            const declared = soleDeclaration(statement);
             if (
-                ts.isVariableStatement(statement) &&
-                statement.declarationList.declarations.length === 1 &&
+                declared &&
                 context.expressionMatchesShape(
-                    statement.declarationList.declarations[0]!.initializer!,
+                    declared.initializer!,
                     "material._buildGroup?._materialFamily",
                 )
             )
@@ -611,42 +602,16 @@ export function lowerMeshOpacity(context: LoweringContext): LoweredSource {
         source: `// ${context.provenance(MODULE, "setMeshOpacity")}
 #include <bblite/runtime.hpp>
 #include <bblite/upstream/mesh_opacity.hpp>
+#include <bblite/units/mesh_opacity.hpp>
 
 #include <cmath>
 #include <stdexcept>
 #include <string>
 
 namespace bbl {
+using namespace mesh_opacity_detail;
 
 ${lowerValidateMaterial(context)}
-
-// ${context.provenance("src/frame-graph/render-task-transaction.ts", "resolvePendingTaskMeshes")}
-// An explicit task resolves its entries' renderables once, at its record or
-// at an add after it, and draws them until it resolves them again: their
-// encoder bits are those renderables'. An entry that follows its mesh
-// (\`enableRenderTaskMeshRefresh\`, no override) rebinds with the scene's
-// generation and reads them live instead.
-void resolve_render_task_mesh_extras(const Engine& engine, const FrameTaskRecord& task) {
-    for (const RenderTaskMesh& entry : task.render_meshes) {
-        if (entry.follows_material || entry.mesh_feature_extra) continue;
-        entry.mesh_feature_extra =
-            upstream::pinned_mesh_feature_extra(${recordAt("engine.meshes", "entry.mesh")});
-    }
-}
-
-namespace {
-// The scenes that own a mesh rebuild their render plans.
-void rebuild_mesh_render_plans(Engine& engine, MeshHandle mesh) {
-    const auto owners = engine.mesh_material_scenes.find(mesh.value);
-    if (owners == engine.mesh_material_scenes.end() || !owners->second) return;
-    for (const auto& owner : *owners->second) {
-        const auto state = owner.lock();
-        if (!state) continue;
-        auto scene = Scene::from_state(state);
-        if (!scene.state->source_material_publication) ++scene.render_topology_version;
-    }
-}
-} // namespace
 
 void set_mesh_opacity(Engine& engine, MeshHandle mesh, double opacity) {
     MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
@@ -660,6 +625,7 @@ ${getterBody}
 }
 
 } // namespace bbl
+#include <bblite/detail/mesh_opacity_impl.inl>
 `,
     };
 }

@@ -144,7 +144,6 @@ export function gridSpriteAtlasCpp(context: LoweringContext): string {
         "premultiplied_alpha",
     ];
     return `namespace bbl {
-struct GridAtlasTextureView { double width; double height; };
 ${model.structs(["GridAtlasOptions", "SpriteFrame", "SpriteAtlas"])}
 ${lowered.declarations}
 ${lowered.definitions}

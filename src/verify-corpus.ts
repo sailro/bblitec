@@ -15,7 +15,9 @@
 // member -- the LibreQuake corpus files live inside `.pak` containers the
 // release zip carries -- so an archive is verified by content: every
 // member is hashed, one level of `.pak` nesting included, and a row
-// matches when its digest names bytes the pinned archive holds. The scene
+// matches when its digest names bytes the pinned archive holds. The rows
+// of a retired archive (`retiredOrigins`) hold the committed files to the
+// digests recorded from it. The scene
 // rows' `rightHanded` flags are re-derived from the pinned tree's
 // `scene-config.json`.
 //
@@ -41,10 +43,14 @@ import type {
 } from "./upstream-corpus.js";
 import { readBabylonLiteCorpus } from "./upstream-corpus.js";
 import { findRepositoryRoot } from "./upstream-source.js";
-import { isMainModule, parseFlags } from "./tooling/flags.js";
+import { type ParsedFlags, runCli } from "./tooling/flags.js";
 
 type CorpusCheckKind =
-    "upstream-tree" | "origin-file" | "archive-member" | "generated-file";
+    | "upstream-tree"
+    | "origin-file"
+    | "archive-member"
+    | "retired-origin"
+    | "generated-file";
 
 /** One manifest digest and the pinned bytes it must agree with. */
 interface CorpusCheck {
@@ -52,13 +58,16 @@ interface CorpusCheck {
     label: string;
     kind: CorpusCheckKind;
     /** The URL fetched: a raw upstream path, an origin file, the archive
-     * whose members are searched for the digest, or — for a generated
-     * row — the pinned script that renders the file. */
+     * whose members are searched for the digest, the retired archive no
+     * fetch asks for, or — for a generated row — the pinned script that
+     * renders the file. */
     url: string;
     sha256: string;
     /** generated-file only: the output filename the fetched generator
      * must name, which is what ties the pinned script to this row. */
     generatedOutputName?: string;
+    /** retired-origin only: the committed file the digest is held against. */
+    source?: string;
 }
 
 interface ExactCorpusScene {
@@ -113,7 +122,7 @@ function rawUpstreamUrl(sourceVersion: string, upstreamPath: string): string {
 function fileCheck(
     section: string,
     file: CorpusFile,
-    sourceVersion: string,
+    { sourceVersion, retiredOrigins }: BabylonLiteCorpusManifest,
 ): CorpusCheck {
     const label = `${section} ${file.upstreamPath}`;
     if (file.generatedBy !== undefined) {
@@ -145,6 +154,15 @@ function fileCheck(
             kind: "upstream-tree",
             url: rawUpstreamUrl(sourceVersion, file.upstreamPath),
             sha256: file.sha256,
+        };
+    }
+    if (retiredOrigins?.includes(file.origin)) {
+        return {
+            label,
+            kind: "retired-origin",
+            url: file.origin,
+            sha256: file.sha256,
+            source: file.source,
         };
     }
     if (file.origin.toLowerCase().endsWith(".zip")) {
@@ -187,25 +205,23 @@ export function classifyCorpusChecks(
     }
     const checks: CorpusCheck[] = [];
     for (const scene of manifest.scenes) {
-        checks.push(fileCheck("scenes", scene, manifest.sourceVersion));
+        checks.push(fileCheck("scenes", scene, manifest));
     }
     for (const module of manifest.modules ?? []) {
-        checks.push(fileCheck("modules", module, manifest.sourceVersion));
+        checks.push(fileCheck("modules", module, manifest));
     }
     for (const file of manifest.staged ?? []) {
-        checks.push(fileCheck("staged", file, manifest.sourceVersion));
+        checks.push(fileCheck("staged", file, manifest));
     }
     for (const file of manifest.tooling ?? []) {
-        checks.push(fileCheck("tooling", file, manifest.sourceVersion));
+        checks.push(fileCheck("tooling", file, manifest));
     }
     for (const file of manifest.packageSources ?? []) {
-        checks.push(fileCheck("packageSources", file, manifest.sourceVersion));
+        checks.push(fileCheck("packageSources", file, manifest));
     }
     for (const application of manifest.applications) {
         for (const file of application.files) {
-            checks.push(
-                fileCheck(application.id, file, manifest.sourceVersion),
-            );
+            checks.push(fileCheck(application.id, file, manifest));
         }
     }
     const scenePaths = new Map(
@@ -370,6 +386,7 @@ interface RowVerdict {
 export async function verifyChecks(
     checks: readonly CorpusCheck[],
     offline: boolean,
+    root?: string,
 ): Promise<RowVerdict[]> {
     const verdicts: RowVerdict[] = new Array<RowVerdict>(checks.length);
 
@@ -429,10 +446,28 @@ export async function verifyChecks(
         },
     );
 
+    for (const [index, check] of checks.entries()) {
+        if (check.source === undefined) continue;
+        root ??= findRepositoryRoot();
+        const digest = sha256Hex(readFileSync(resolve(root, check.source)));
+        verdicts[index] =
+            digest === check.sha256.toLowerCase()
+                ? {
+                      check,
+                      status: "match",
+                      detail: `${check.source} carries the digest recorded from ${check.url}, which serves it no more`,
+                  }
+                : {
+                      check,
+                      status: "mismatch",
+                      detail: `manifest ${check.sha256}, ${check.source} ${digest}`,
+                  };
+    }
+
     const fileRows = checks.flatMap((check, index) =>
-        check.kind === "archive-member" || check.kind === "generated-file"
-            ? []
-            : [{ check, index }],
+        check.kind === "upstream-tree" || check.kind === "origin-file"
+            ? [{ check, index }]
+            : [],
     );
     const digests = new Map<
         string,
@@ -544,19 +579,15 @@ export async function verifyChecks(
     return verdicts;
 }
 
-async function main(): Promise<void> {
-    const offline = parseFlags(
-        process.argv.slice(2),
-        { boolean: ["--offline"] },
-        "verify-corpus",
-    ).flags.has("--offline");
+async function main(parsed: ParsedFlags): Promise<void> {
+    const offline = parsed.flags.has("--offline");
     const root = findRepositoryRoot();
     const manifest = readBabylonLiteCorpus(root);
     const checks = classifyCorpusChecks(
         manifest,
         readExactCorpusManifest(root),
     );
-    const verdicts = await verifyChecks(checks, offline);
+    const verdicts = await verifyChecks(checks, offline, root);
 
     for (const verdict of verdicts) {
         console.log(
@@ -567,6 +598,7 @@ async function main(): Promise<void> {
         { kind: "upstream-tree", title: "upstream tree" },
         { kind: "origin-file", title: "origin files" },
         { kind: "archive-member", title: "archive members" },
+        { kind: "retired-origin", title: "files of retired origins" },
         { kind: "generated-file", title: "generated files" },
     ];
     console.log("");
@@ -635,23 +667,35 @@ async function main(): Promise<void> {
         );
         return;
     }
-    // A generated row's digest is the adoption-time render, which no
-    // fetch re-derives; the closing claim separates what was actually
-    // hash-verified from what was checked by provenance alone.
-    const provenanceOnly = verdicts.filter(
-        (row) => row.check.kind === "generated-file",
-    ).length;
+    // A generated row's digest is the adoption-time render and a retired
+    // origin serves its archive no more: no fetch re-derives either, so the
+    // closing claim separates them from what upstream bytes verified.
+    const count = (kind: CorpusCheckKind): number =>
+        verdicts.filter((row) => row.check.kind === kind).length;
+    const generated = count("generated-file");
+    const retired = count("retired-origin");
     console.log(
-        `\nAll ${verdicts.length - provenanceOnly} digest row(s) match the ` +
+        `\nAll ${verdicts.length - generated - retired} digest row(s) match the ` +
             `upstream tree at ${manifest.sourceVersion} and the pinned origins` +
-            (provenanceOnly > 0
-                ? `; the ${provenanceOnly} generated row(s) verify by ` +
+            (generated > 0
+                ? `; the ${generated} generated row(s) verify by ` +
                   "provenance only (their digests are adoption-time renders)"
+                : "") +
+            (retired > 0
+                ? `; the ${retired} row(s) of retired origins verify against ` +
+                  "the committed files only"
                 : "") +
             "; the scene rows' right-handed flags match its scene-config.json.",
     );
 }
 
-if (isMainModule(import.meta.url)) {
-    await main();
-}
+runCli(
+    import.meta.url,
+    {
+        name: "corpus:verify",
+        flags: { boolean: ["--offline"] },
+        summary:
+            "check every corpus digest against the pinned upstream and the recorded origins; --offline reads the asset cache only",
+    },
+    main,
+);

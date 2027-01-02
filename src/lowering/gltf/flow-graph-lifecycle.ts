@@ -7,7 +7,11 @@ import {
     type PinnedNumericLowerer,
 } from "../pinned-numeric-lowerer.js";
 import { recordAt } from "../../compiler/record-access.js";
-import { sameSource, propertyPath } from "../../compiler/syntax.js";
+import {
+    sameSource,
+    propertyPath,
+    soleDeclaration,
+} from "../../compiler/syntax.js";
 
 const featureModule = "src/loader-gltf/gltf-feature-interactivity.ts";
 const sceneModule = "src/flow-graph/scene-flow-graph.ts";
@@ -37,11 +41,8 @@ export function lowerGltfFlowGraphLifecycle(context: LoweringContext): string {
                 ["cleanup", () => "cleanup()"],
             ]),
             statement(statement, lowerer, indent) {
-                if (
-                    ts.isVariableStatement(statement) &&
-                    statement.declarationList.declarations.length === 1
-                ) {
-                    const variable = statement.declarationList.declarations[0]!;
+                const variable = soleDeclaration(statement);
+                if (variable) {
                     if (
                         !ts.isIdentifier(variable.name) ||
                         !variable.initializer
@@ -206,11 +207,8 @@ export function lowerGltfFlowGraphLifecycle(context: LoweringContext): string {
                     );
                     return [`${indent}throw;`];
                 }
-                if (
-                    ts.isVariableStatement(statement) &&
-                    statement.declarationList.declarations.length === 1
-                ) {
-                    const variable = statement.declarationList.declarations[0]!;
+                const variable = soleDeclaration(statement);
+                if (variable) {
                     if (
                         !ts.isIdentifier(variable.name) ||
                         !variable.initializer
@@ -353,11 +351,8 @@ export function lowerGltfFlowGraphLifecycle(context: LoweringContext): string {
                 ],
             ]),
             statement(statement, lowerer, indent) {
-                if (
-                    ts.isVariableStatement(statement) &&
-                    statement.declarationList.declarations.length === 1
-                ) {
-                    const variable = statement.declarationList.declarations[0]!;
+                const variable = soleDeclaration(statement);
+                if (variable) {
                     if (
                         !ts.isIdentifier(variable.name) ||
                         !variable.initializer
@@ -373,7 +368,9 @@ export function lowerGltfFlowGraphLifecycle(context: LoweringContext): string {
                             "[]",
                             "Initial flow attachment ownership",
                         );
-                        return [`${indent}state->active.clear();`];
+                        return [
+                            `${indent}state->active = FlowGraphRuntimes{};`,
+                        ];
                     }
                     if (variable.name.text === "runtimes") {
                         context.assertExpressionShape(
@@ -414,7 +411,7 @@ export function lowerGltfFlowGraphLifecycle(context: LoweringContext): string {
                     context.expressionMatchesShape(expression.left, "active") &&
                     context.expressionMatchesShape(expression.right, "[]")
                 )
-                    return [`${indent}state->active.clear();`];
+                    return [`${indent}state->active = FlowGraphRuntimes{};`];
                 const call = ts.isVoidExpression(expression)
                     ? context.unwrapExpression(expression.expression)
                     : expression;
@@ -505,10 +502,7 @@ export function lowerGltfFlowGraphLifecycle(context: LoweringContext): string {
             },
         },
     );
-    return `using FlowGraphRuntimes = std::vector<std::shared_ptr<FlowGraphRuntime>>;
-using FlowGraphFactory = std::shared_ptr<FlowGraphRuntime> (*)(Engine&, AssetHandle);
-struct FlowGraphAttachmentState { bool removed = false; FlowGraphRuntimes active; };
-// ${context.provenance(cleanupModule, "_registerAssetContainerSceneCleanup")}
+    return `// ${context.provenance(cleanupModule, "_registerAssetContainerSceneCleanup")}
 void register_flow_asset_cleanup(AssetRecord& container, Scene& scene, js::Callback<void()> cleanup) {
 ${cleanupBody}
 }
@@ -595,11 +589,8 @@ export function lowerFlowGraphMembership(context: LoweringContext): string {
                 return undefined;
             },
             statement(statement, lowerer, indent) {
-                if (
-                    ts.isVariableStatement(statement) &&
-                    statement.declarationList.declarations.length === 1
-                ) {
-                    const variable = statement.declarationList.declarations[0]!;
+                const variable = soleDeclaration(statement);
+                if (variable) {
                     if (
                         !ts.isIdentifier(variable.name) ||
                         !variable.initializer
@@ -749,12 +740,8 @@ export function lowerFlowGraphDisposal(
         calls: new Map(),
         statement(statement, _lowerer, indent) {
             if (ts.isVariableStatement(statement)) {
-                const variable = statement.declarationList.declarations[0];
-                if (
-                    statement.declarationList.declarations.length !== 1 ||
-                    !variable?.initializer
-                )
-                    return undefined;
+                const variable = soleDeclaration(statement);
+                if (!variable?.initializer) return undefined;
                 if (ts.isObjectBindingPattern(variable.name)) {
                     context.assertExpressionShape(
                         variable.initializer,

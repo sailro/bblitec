@@ -16,9 +16,21 @@
 namespace bbl::pal {
 inline constexpr float ui_disclosure_side_em = .66f;
 
+/** A decorator whose element data is one `Derived::Data`. */
+template <typename Derived> class UiElementDataDecorator : public Rml::Decorator {
+public:
+    Rml::DecoratorDataHandle GenerateElementData(Rml::Element*, Rml::BoxArea) const override {
+        return reinterpret_cast<Rml::DecoratorDataHandle>(new typename Derived::Data{});
+    }
+    void ReleaseElementData(Rml::DecoratorDataHandle handle) const override {
+        delete reinterpret_cast<typename Derived::Data*>(handle);
+    }
+};
+
 // Retained native controls own their state. These marks supply only the
 // browser-default check and disclosure glyphs that RmlUi does not paint.
-class UiControlMarkDecorator final : public Rml::Decorator {
+class UiControlMarkDecorator final : public UiElementDataDecorator<UiControlMarkDecorator> {
+    friend UiElementDataDecorator<UiControlMarkDecorator>;
     const UiControlSchemeProperties& properties;
     struct Data {
         /** The check's polygon. */
@@ -77,12 +89,6 @@ class UiControlMarkDecorator final : public Rml::Decorator {
 public:
     explicit UiControlMarkDecorator(const UiControlSchemeProperties& properties)
         : properties(properties) {}
-    Rml::DecoratorDataHandle GenerateElementData(Rml::Element*, Rml::BoxArea) const override {
-        return reinterpret_cast<Rml::DecoratorDataHandle>(new Data{});
-    }
-    void ReleaseElementData(Rml::DecoratorDataHandle handle) const override {
-        delete reinterpret_cast<Data*>(handle);
-    }
     void RenderElement(Rml::Element* element, Rml::DecoratorDataHandle handle) const override {
         const bool summary = element->GetTagName() == "summary";
         bool open = false;

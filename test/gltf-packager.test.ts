@@ -292,7 +292,7 @@ test("resolves meshopt packaging shapes in pinned order without leaking decoder 
             // Keep the retry child below the repository so the pinned-module
             // importer can find the checkout while its cwd-relative decoder
             // cache remains isolated from the already-successful parent.
-            join(process.cwd(), ".cache", "meshopt-contracts-"),
+            join(process.cwd(), "artifacts", "meshopt-contracts-"),
         );
         try {
             // A tagged fallback may still carry a URI. Packaging embeds both

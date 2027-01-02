@@ -35,20 +35,81 @@ function gltfValue(cpp: string, absent = true): PinnedBinding {
     };
 }
 
+/** The feature modules the loader imports on demand, whose lowering this file holds. */
+const materialFeatureModules: ReadonlySet<string> = new Set([
+    ...[
+        "set-transmission",
+        "set-dispersion",
+        "set-metallic-reflectance",
+        "set-emissive",
+        "set-alpha-cutoff",
+        "enable-material-uv-transform",
+    ].map((name) => `../material/pbr/${name}.js`),
+    "./gltf-spec-gloss-occlusion.js",
+]);
+
 const numericOperators = new Map([
     ...PINNED_ARITHMETIC_OPERATORS,
     ...PINNED_RELATIONAL_OPERATORS,
 ]);
 
-export interface GltfMaterialFunction {
+/** The pinned nodes a generated material function runs. */
+export interface GltfMaterialBody {
+    file: ts.SourceFile;
+    statements: readonly ts.Statement[];
+    parameters: readonly { name: string; optional?: boolean }[];
+    /** Falling off the end returns `undefined`. */
+    returnsVoid?: boolean;
+}
+
+export interface GltfMaterialFunction extends GltfMaterialBody {
     module: string;
     name: string;
     cpp: string;
-    declaration: ts.FunctionDeclaration | ts.MethodDeclaration;
     contextParameter?: string;
     contextType?: string;
     constants?: ReadonlyMap<string, string>;
     sourceSymbol?: string;
+}
+
+/** `return expression;` over a pinned expression that is not one of its module's own returns. */
+export function gltfMaterialReturn(
+    expression: ts.Expression,
+): readonly ts.Statement[] {
+    return [ts.factory.createReturnStatement(expression)];
+}
+
+/** The body and parameters of a pinned function, method or arrow. */
+export function gltfMaterialBody(
+    context: LoweringContext,
+    callable: ts.FunctionDeclaration | ts.MethodDeclaration | ts.ArrowFunction,
+): GltfMaterialBody {
+    const { body, type } = callable;
+    if (!body)
+        return context.contractError(
+            callable,
+            "Expected a material function body.",
+        );
+    const returned =
+        type && ts.isTypeReferenceNode(type) ? type.typeArguments?.[0] : type;
+    return {
+        file: callable.getSourceFile(),
+        statements: ts.isBlock(body)
+            ? body.statements
+            : gltfMaterialReturn(body),
+        parameters: callable.parameters.map((parameter) => {
+            if (!ts.isIdentifier(parameter.name))
+                context.contractError(
+                    parameter,
+                    "Expected named material parameters.",
+                );
+            return {
+                name: parameter.name.text,
+                optional: parameter.questionToken !== undefined,
+            };
+        }),
+        returnsVoid: returned?.kind === ts.SyntaxKind.VoidKeyword,
+    };
 }
 
 /** Shared statement lowering with aliased material objects and native texture boundaries. */
@@ -61,23 +122,19 @@ export function lowerGltfMaterialObjectFunction(
         lowerer: PinnedNumericLowerer,
     ) => string | undefined,
 ): string {
-    const { module, name, cpp, declaration, contextParameter } = target;
-    const file = declaration.getSourceFile();
-    if (!declaration.body)
-        context.contractError(
-            declaration,
-            "Expected a material function body.",
-        );
+    const { module, name, cpp, file, statements, contextParameter } = target;
     const reassigned = new Set<string>();
-    for (const node of context.findNodes(
-        declaration.body,
-        (
-            node,
-        ): node is
-            | ts.AssignmentExpression<ts.AssignmentOperatorToken>
-            | ts.PrefixUnaryExpression
-            | ts.PostfixUnaryExpression =>
-            isAssignmentExpression(node) || isUpdateExpression(node),
+    for (const node of statements.flatMap((statement) =>
+        context.findNodes(
+            statement,
+            (
+                node,
+            ): node is
+                | ts.AssignmentExpression<ts.AssignmentOperatorToken>
+                | ts.PrefixUnaryExpression
+                | ts.PostfixUnaryExpression =>
+                isAssignmentExpression(node) || isUpdateExpression(node),
+        ),
     )) {
         const targets = isAssignmentExpression(node)
             ? assignmentTargets(node.left)
@@ -101,18 +158,14 @@ export function lowerGltfMaterialObjectFunction(
             name,
             gltfValue(`GltfPbrValue{${JSON.stringify(value)}}`, false),
         );
-    const parameters = declaration.parameters.map((parameter) => {
-        if (!ts.isIdentifier(parameter.name))
-            context.contractError(
-                parameter,
-                "Expected named material parameters.",
-            );
-        const sourceName = parameter.name.text;
-        bindings.set(sourceName, gltfValue(sourceName));
-        return sourceName === contextParameter
-            ? `const ${target.contextType ?? "GltfPbrContext"}& ${sourceName}`
-            : `GltfPbrValue ${sourceName}${parameter.questionToken ? " = {}" : ""}`;
-    });
+    const parameters = target.parameters.map(
+        ({ name: sourceName, optional }) => {
+            bindings.set(sourceName, gltfValue(sourceName));
+            return sourceName === contextParameter
+                ? `const ${target.contextType ?? "GltfPbrContext"}& ${sourceName}`
+                : `GltfPbrValue ${sourceName}${optional ? " = {}" : ""}`;
+        },
+    );
     const calls = new Map<string, (args: readonly string[]) => string>();
     let temporary = 0;
     const value = (expression: ts.Expression, lowerer: PinnedNumericLowerer) =>
@@ -179,7 +232,7 @@ export function lowerGltfMaterialObjectFunction(
         });
         return `[&]() { auto ${result} = GltfPbrValue::object(); ${statements.join(" ")} return ${result}; }()`;
     };
-    const body = lowerPinnedBody(file, declaration.body.statements, {
+    const body = lowerPinnedBody(file, statements, {
         bindings,
         calls,
         mathValue: {
@@ -366,7 +419,7 @@ export function lowerGltfMaterialObjectFunction(
                 if (token)
                     return `GltfPbrValue{${value(node.left, lowerer)}.number() ${token} ${value(node.right, lowerer)}.number()}`;
                 if (operator === ts.SyntaxKind.AsteriskAsteriskToken)
-                    return `GltfPbrValue{${exponentiationCall(`${value(node.left, lowerer)}.number()`, `${value(node.right, lowerer)}.number()`, ts.isNumericLiteral(node.right) ? Number(node.right.text) : undefined).cpp}}`;
+                    return `GltfPbrValue{${exponentiationCall(`${value(node.left, lowerer)}.number()`, `${value(node.right, lowerer)}.number()`, ts.isNumericLiteral(node.right) ? Number(node.right.text) : undefined)}}`;
                 if (operator === ts.SyntaxKind.BarToken)
                     return `GltfPbrValue{double(${jsBitwiseCall(operator, `${value(node.left, lowerer)}.number()`, `${value(node.right, lowerer)}.number()`)})}`;
             }
@@ -463,9 +516,7 @@ export function lowerGltfMaterialObjectFunction(
                     if (
                         node.arguments.length !== 1 ||
                         !ts.isStringLiteralLike(node.arguments[0]!) ||
-                        !/^(\.\.\/material\/pbr\/(set-(transmission|dispersion|metallic-reflectance|emissive|alpha-cutoff)|enable-material-uv-transform)|\.\/gltf-spec-gloss-occlusion)\.js$/.test(
-                            node.arguments[0].text,
-                        )
+                        !materialFeatureModules.has(node.arguments[0].text)
                     )
                         context.contractError(
                             node,
@@ -681,12 +732,5 @@ export function lowerGltfMaterialObjectFunction(
     return `// ${context.provenance(module, target.sourceSymbol ?? name)}
 [[maybe_unused]] GltfPbrValue ${cpp}(${parameters.join(", ")}) {
 ${body}
-${
-    declaration.type?.kind === ts.SyntaxKind.VoidKeyword ||
-    (declaration.type &&
-        ts.isTypeReferenceNode(declaration.type) &&
-        declaration.type.typeArguments?.[0]?.kind === ts.SyntaxKind.VoidKeyword)
-        ? "    return {};\n"
-        : ""
-}}`;
+${target.returnsVoid ? "    return {};\n" : ""}}`;
 }

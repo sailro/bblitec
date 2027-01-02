@@ -9,6 +9,14 @@ import { cameraScalarWrite } from "../compiler/camera-setters.js";
 import { lowerAnimationManagerClock } from "./animation-manager.js";
 import { lowerGltfAnimationEvaluator } from "./gltf/animation-evaluator.js";
 import { lowerAnimationGroupRegistration } from "./gltf/animation-group-registration.js";
+import {
+    lowerPropertyClip,
+    lowerPropertyGroup,
+    lowerSetAnimationWeight,
+    lowerWeightFadeHook,
+    lowerWeightFades,
+    removeFade,
+} from "./animation-group-creation.js";
 import { lowerPropertyAnimationPlayback } from "./animation-property-playback.js";
 import { lowerAnimationManagerDispatch } from "./animation-manager-dispatch.js";
 import {
@@ -31,7 +39,6 @@ export class AnimationLowerer {
     private propertyWriterArms(
         record: "mesh" | "camera",
         indent: string,
-        cameraVersions = false,
     ): string {
         const lines: string[] = [];
         for (const lane of propertyAnimationLanes.values()) {
@@ -40,13 +47,24 @@ export class AnimationLowerer {
             const components = laneComponents(lane);
             const whole =
                 components.length === 0
-                    ? record === "camera" && cameraVersions
+                    ? record === "camera"
                         ? `${cameraScalarWrite("camera", lane.field, "value[0]")};`
                         : `${target} = value[0];`
                     : `${target} = ${lane.vector}{${components
                           .map((_unused, index) => `value[${index}]`)
                           .join(", ")}};`;
             lines.push(`case PropertyAnimationPath::${lane.native}:`);
+            if (lane.selects) {
+                // A component write keeps the others of the quaternion the
+                // node has, whichever lane holds its rotation.
+                lines.push(
+                    `    if (!${record}.${lane.selects}) {`,
+                    `        const Vec4d current = node_${lane.field}(engine, target.${record});`,
+                    `        ${target} = ${lane.vector}{${components.map((component) => `static_cast<float>(current.${component})`).join(", ")}};`,
+                    `        ${record}.${lane.selects} = true;`,
+                    "    }",
+                );
+            }
             // A lane with no component paths takes the store directly: the
             // resolver can never name one, so a switch over them would be a
             // branch with nothing to select.
@@ -69,9 +87,6 @@ export class AnimationLowerer {
                     "    }",
                 );
             }
-            if (lane.selects) {
-                lines.push(`    ${record}.${lane.selects} = true;`);
-            }
             lines.push("    break;");
         }
         return lines.map((line) => `${indent}${line}`).join("\n");
@@ -85,28 +100,18 @@ export class AnimationLowerer {
      * it — isPlaying to set_clip_playing, _stopped to set_clip_stopped,
      * currentTime to set_clip_time — so the emitted body IS the pin's
      * statement list, and a pin that grows an operation a new write refuses
-     * generation instead of keeping a stale transcription. goToFrame keeps
-     * the pin's frame-rate conversion and applies exactly the selected clip's
-     * pose through the owning asset runtime.
+     * generation instead of keeping a stale transcription. goToFrame is
+     * the loader's own lowering of it, through `animation_go_to_frame`.
      */
     public lowerGroupOperations(
         options: {
             /** The scene reached `setAnimationAdditive`. */
             additive?: boolean;
-            /** The scene writes `group.currentTime` directly. */
-            groupTime?: boolean;
             /** The scene writes `group.speedRatio` directly. */
             groupSpeed?: boolean;
-            /** The scene assigns `group.mask`. */
-            groupMask?: boolean;
         } = {},
     ): LoweredSource {
-        const {
-            additive = false,
-            groupTime = false,
-            groupSpeed = false,
-            groupMask = false,
-        } = options;
+        const { additive = false, groupSpeed = false } = options;
         const groupModule = "src/animation/animation-group.ts";
         const writers: Record<string, (value: string) => string> = {
             isPlaying: (value) =>
@@ -263,115 +268,10 @@ export class AnimationLowerer {
                 );
             }
         }
-        const { declaration: goToFrame } = this.context.functionDeclaration(
-            groupModule,
-            "goToFrame",
-        );
-        const seekAssignments = this.context
-            .findNodes(
-                goToFrame,
-                (node): node is ts.BinaryExpression =>
-                    ts.isBinaryExpression(node) &&
-                    node.operatorToken.kind === ts.SyntaxKind.EqualsToken,
-            )
-            .filter(
-                (expression) =>
-                    this.context.propertyPath(expression.left)?.join(".") ===
-                        "group.currentTime" &&
-                    this.context.expressionMatchesShape(
-                        expression.right,
-                        "frame / (group.frameRate || DEFAULT_FRAME_RATE)",
-                    ),
-            );
-        if (seekAssignments.length !== 1) {
-            this.context.contractError(
-                goToFrame,
-                "Expected one glTF frame-to-time seek conversion.",
-            );
-        }
-        this.context.assertExpressionShape(
-            seekAssignments[0]!.right,
-            "frame / (group.frameRate || DEFAULT_FRAME_RATE)",
-            "glTF animation seek conversion",
-        );
-        const seekGuards = this.context.findNodes(
-            goToFrame,
-            (node): node is ts.IfStatement => ts.isIfStatement(node),
-        );
-        if (seekGuards.length !== 3) {
-            this.context.contractError(
-                goToFrame,
-                "Expected the controller and stopped-group goToFrame guards.",
-            );
-        }
-        this.context.assertExpressionShape(
-            seekGuards[2]!.expression,
-            "engine || !group._stopped || !group._gltfMixer",
-            "glTF stopped-group seek guard",
-        );
-        const defaultFrameRateDeclaration = this.context.findNodes(
+        const defaultFrameRate = this.context.pinnedNumber(
             groupFile,
-            (node): node is ts.VariableDeclaration =>
-                ts.isVariableDeclaration(node) &&
-                ts.isIdentifier(node.name) &&
-                node.name.text === "DEFAULT_FRAME_RATE",
-        )[0];
-        if (!defaultFrameRateDeclaration?.initializer) {
-            this.context.contractError(
-                goToFrame,
-                "Expected DEFAULT_FRAME_RATE for glTF seeking.",
-            );
-        }
-        const defaultFrameRate = this.context.numericValue(
-            defaultFrameRateDeclaration.initializer,
-            groupFile,
+            "DEFAULT_FRAME_RATE",
         );
-        const loopWriter = `void set_animation_loop(
-    Engine& engine,
-    AnimationGroupHandle group,
-    bool loop) {
-    const AnimationGroupRecord& record =
-        group_record(engine, group);
-    AssetRecord& asset = group_asset(engine, record);
-    if (asset.set_clip_loop) {
-        asset.set_clip_loop(record.clip, loop);
-    }
-}`;
-        const seekWriter = `void go_to_frame(
-    Engine& engine,
-    AnimationGroupHandle group,
-    double frame,
-    bool with_engine) {
-    const AnimationGroupRecord& record =
-        group_record(engine, group);
-    AssetRecord& asset = group_asset(engine, record);
-    if (asset.set_clip_time) {
-        asset.set_clip_time(
-            record.clip,
-            frame / ${this.context.doubleLiteral(defaultFrameRate)});
-    }
-    if (asset.set_clip_playing) {
-        asset.set_clip_playing(record.clip, false);
-    }
-    if (asset.apply_clip_pose) {
-        asset.apply_clip_pose(record.clip, with_engine);
-    }
-}`;
-        // `group.currentTime` is a public mutable field upstream, so the
-        // direct write is the whole operation — the same writer route the
-        // operations above and `loopAnimation` take. Whoever drives the
-        // group applies the pose on its next tick, exactly as upstream.
-        const timeWriter = `void set_animation_current_time(
-    Engine& engine,
-    AnimationGroupHandle group,
-    double time) {
-    const AnimationGroupRecord& record =
-        group_record(engine, group);
-    AssetRecord& asset = group_asset(engine, record);
-    if (asset.set_clip_time) {
-        asset.set_clip_time(record.clip, time);
-    }
-}`;
         // `syncControllerFromGroup` is the whole of what a speed ratio
         // does upstream: it pushes the group's field onto the controller,
         // whose tick advances `time += (deltaMs / 1000) * speedRatio`. The
@@ -408,26 +308,10 @@ export class AnimationLowerer {
                 "glTF group speed ratio",
             );
         }
-        const speedWriter = `void set_animation_speed_ratio(
-    Engine& engine,
-    AnimationGroupHandle group,
-    double speed_ratio) {
-    const AnimationGroupRecord& record =
-        group_record(engine, group);
-    AssetRecord& asset = group_asset(engine, record);
-    if (asset.set_clip_speed_ratio) {
-        asset.set_clip_speed_ratio(record.clip, speed_ratio);
-    }
-}`;
         const operations = [
             operation("playAnimation", "play_animation"),
             operation("pauseAnimation", "pause_animation"),
             operation("stopAnimation", "stop_animation"),
-            loopWriter,
-            seekWriter,
-            ...(groupTime ? [timeWriter] : []),
-            ...(groupSpeed ? [speedWriter] : []),
-            ...(groupMask ? [this.lowerSetAnimationMask()] : []),
             ...(additive
                 ? [this.lowerSetAnimationAdditive(defaultFrameRate)]
                 : []),
@@ -442,35 +326,17 @@ export class AnimationLowerer {
                 "playAnimation,pauseAnimation,stopAnimation,goToFrame",
             )}
 #include <bblite/runtime.hpp>
+#include <bblite/units/animation_group.hpp>
 ${additive ? "\n#include <cmath>" : ""}
 #include <stdexcept>
 
 namespace bbl {
-namespace {
-
-const AnimationGroupRecord& group_record(
-    Engine& engine,
-    AnimationGroupHandle group) {
-    if (group.value >= engine.animation_groups.size()) {
-        throw std::runtime_error("Invalid animation group handle.");
-    }
-    return ${recordAt("engine.animation_groups", "group")};
-}
-
-AssetRecord& group_asset(
-    Engine& engine,
-    const AnimationGroupRecord& record) {
-    if (record.asset >= engine.assets.size()) {
-        throw std::runtime_error("Invalid asset handle.");
-    }
-    return engine.assets[record.asset];
-}
-
-}  // namespace
+using namespace animation_group_detail;
 
 ${operations}
 
 } // namespace bbl
+#include <bblite/detail/animation_group_impl.inl>
 `,
         };
     }
@@ -616,40 +482,7 @@ ${operations}
                 "glTF clips now carry their own frameRate; the additive frame conversion must read it instead of the default.",
             );
         }
-        return `/**
- * ${this.context.provenance(mixerModule, "setAnimationAdditive")}
- */
-void set_animation_additive(
-    Engine& engine,
-    AnimationGroupHandle group,
-    double reference_time) {
-    // The pinned guard; generation has already refused a
-    // non-static or negative reference, so this is the runtime mirror.
-    if (
-        !std::isfinite(reference_time) ||
-        reference_time < 0.0) {
-        throw std::runtime_error(
-            "Additive animation reference time must be a finite "
-            "non-negative number.");
-    }
-    const AnimationGroupRecord& record =
-        group_record(engine, group);
-    AssetRecord& asset = group_asset(engine, record);
-    if (asset.set_clip_additive) {
-        asset.set_clip_additive(record.clip, reference_time);
-    }
-    // getAnimationGroupOwner + enableAnimationBlending: the manager
-    // addAnimationGroups attached, when there is one, gains the glTF
-    // mixer as its category handler. setAnimationTaskCategoryHandler
-    // keeps ONE handler per manager, so this replaces rather than
-    // composes.
-    if (const auto manager = record.animation_owner.lock()) {
-        manager->category_handler =
-            AnimationCategoryHandler::gltf_mixer;
-    }
-}
-
-void set_animation_additive_from_frame(
+        return `void set_animation_additive_from_frame(
     Engine& engine,
     AnimationGroupHandle group,
     double reference_frame) {
@@ -659,89 +492,6 @@ void set_animation_additive_from_frame(
         engine,
         group,
         reference_frame / ${this.context.doubleLiteral(defaultFrameRate)});
-}`;
-    }
-
-    /**
-     * `group.mask = createAnimationGroupMask(names, mode)`: the names the
-     * factory copied, resolved against the asset's own node names.
-     *
-     * The membership rule is the pin's own
-     * `animationGroupMaskRetainsTarget` -- a listed name is retained in
-     * Include mode and dropped in Exclude mode, and a disabled mask retains
-     * everything -- asserted here rather than restated loosely, because it is
-     * the one place the two modes are told apart. What the runtime stores is
-     * the pin's own `resolveAnimationMask` output: a skip flag per node, so
-     * the controller's per-channel test is one lookup. `disabled` is folded
-     * to its factory default of false, which no reached scene writes -- so the
-     * disabled arm is asserted to return exactly that default's answer.
-     */
-    private lowerSetAnimationMask(): string {
-        const maskModule = "src/animation/animation-group-mask.ts";
-        const { file, declaration: retains } = this.context.functionDeclaration(
-            maskModule,
-            "animationGroupMaskRetainsTarget",
-        );
-        const returns = this.context.findNodes(
-            retains,
-            (node): node is ts.ReturnStatement => ts.isReturnStatement(node),
-        );
-        if (returns.length !== 2 || !returns[1]?.expression) {
-            this.context.contractError(
-                retains,
-                "Expected the disabled guard and the membership return.",
-            );
-        }
-        // A disabled mask retains every name, which is what makes folding
-        // `disabled` to false safe: the folded-away arm is a no-op.
-        if (returns[0]?.expression?.kind !== ts.SyntaxKind.TrueKeyword) {
-            this.context.contractError(
-                returns[0] ?? retains,
-                "Expected a disabled mask to retain every target.",
-            );
-        }
-        this.context.assertExpressionShape(
-            returns[1].expression,
-            "(mask.names.indexOf(name) !== -1) === " +
-                "(mask.mode === AnimationGroupMaskMode.Include)",
-            "animation group mask membership",
-        );
-        // The enum's two members, from its own declaration: Include is what
-        // the membership test compares against, and a third member would
-        // make the boolean this port carries insufficient.
-        const modes = this.context.findNodes(
-            file,
-            (node): node is ts.EnumDeclaration =>
-                ts.isEnumDeclaration(node) &&
-                node.name.text === "AnimationGroupMaskMode",
-        )[0];
-        const members = modes
-            ? modes.members.map((member) =>
-                  this.context.propertyName(member.name),
-              )
-            : [];
-        if (
-            members.length !== 2 ||
-            members[0] !== "Include" ||
-            members[1] !== "Exclude"
-        ) {
-            this.context.contractError(
-                modes ?? retains,
-                "Expected AnimationGroupMaskMode to declare Include and " +
-                    "Exclude alone.",
-            );
-        }
-        return `void set_animation_mask(
-    Engine& engine,
-    AnimationGroupHandle group,
-    const std::vector<std::string>& names,
-    bool include) {
-    const AnimationGroupRecord& record =
-        group_record(engine, group);
-    AssetRecord& asset = group_asset(engine, record);
-    if (asset.set_clip_mask) {
-        asset.set_clip_mask(record.clip, names, include);
-    }
 }`;
     }
 
@@ -773,44 +523,6 @@ void set_animation_additive_from_frame(
     /** Public property blending uses source arithmetic and source manager traversal. */
     private lowerWeightedPointerMixer(): string {
         const mixerModule = "src/animation/weighted-pointer-mixer.ts";
-        const weightModule = "src/animation/animation-weight.ts";
-        const { declaration: setWeight } = this.context.functionDeclaration(
-            weightModule,
-            "setAnimationWeight",
-        );
-        this.context.assertExpressionShape(
-            this.context.findNodes(
-                setWeight,
-                (node): node is ts.BinaryExpression =>
-                    ts.isBinaryExpression(node) &&
-                    node.operatorToken.kind === ts.SyntaxKind.BarBarToken &&
-                    ts.isBinaryExpression(node.right),
-            )[0] ??
-                this.context.contractError(
-                    setWeight,
-                    "Expected the animation weight range guard.",
-                ),
-            "!Number.isFinite(weight) || weight < 0 || weight > 1",
-            "Animation weight range guard",
-        );
-        const weightWrites = this.context
-            .findNodes(
-                setWeight,
-                (node): node is ts.BinaryExpression =>
-                    ts.isBinaryExpression(node) &&
-                    node.operatorToken.kind === ts.SyntaxKind.EqualsToken,
-            )
-            .filter(
-                (expression) =>
-                    this.context.propertyPath(expression.left)?.join(".") ===
-                    "group.weight",
-            );
-        if (weightWrites.length !== 1) {
-            this.context.contractError(
-                setWeight,
-                "Expected setAnimationWeight to write the group weight.",
-            );
-        }
         // The opt-in itself: registering the category handler is what
         // makes the manager blend instead of ticking each group, so the
         // native flag stands for that registration.
@@ -1013,16 +725,13 @@ ${lowerPropertyAnimationMixer(this.context)}`;
                 methods: new Map([
                     [
                         "splice",
-                        (receiver: string, args: readonly string[]): string =>
-                            args.length === 2 && args[1] === "1.0"
-                                ? `${receiver}.erase(${receiver}.begin() + static_cast<std::ptrdiff_t>(${args[0]}))`
-                                : this.context.contractError(
-                                      this.context.functionDeclaration(
-                                          fadeModule,
-                                          "updateFades",
-                                      ).declaration,
-                                      "Expected updateFades to remove one fade.",
-                                  ),
+                        removeFade(
+                            this.context,
+                            this.context.functionDeclaration(
+                                fadeModule,
+                                "updateFades",
+                            ).declaration,
+                        ),
                     ],
                 ]),
                 memberBindings: new Map<string, PinnedBinding>([
@@ -1074,7 +783,6 @@ ${parts.body}
      */
     private lowerManagedGroups(): string {
         const taskModule = "src/animation/animation-group-task.ts";
-        const managerModule = "src/animation/animation-manager.ts";
         const { declaration: addGroups } = this.context.functionDeclaration(
             taskModule,
             "addAnimationGroups",
@@ -1085,34 +793,6 @@ ${parts.body}
                 "Expected addAnimationGroups to attach each group.",
             );
         }
-        const { declaration: addGroup } = this.context.functionDeclaration(
-            taskModule,
-            "addAnimationGroup",
-        );
-        // Attaching twice is the pin's own no-op, and attaching to a
-        // second manager is its own error; both travel into the emitted
-        // attach so a scene reaching either behaves the way it would
-        // upstream.
-        this.expectOneShape(
-            addGroup,
-            "owner === manager",
-            "animation group attach check",
-        );
-        const { declaration: update } = this.context.functionDeclaration(
-            managerModule,
-            "updateAnimationManager",
-        );
-        // The step guard: a non-finite or negative delta advances nothing.
-        this.expectOneShape(
-            update,
-            "!Number.isFinite(step) || step < 0",
-            "animation manager step guard",
-        );
-        this.context.assertExpressionShape(
-            this.context.variableInitializer(update, "step"),
-            "manager.fixedDeltaMs > 0 ? manager.fixedDeltaMs : deltaMs",
-            "Animation manager fixed step",
-        );
         return `
 void add_animation_groups(
     PropertyAnimationManager manager,
@@ -1143,17 +823,9 @@ void set_animation_weight(
         throw std::runtime_error(
             "Invalid animation group handle.");
     }
-    ${recordAt("engine.animation_groups", "group")}.weight =
-        checked_animation_weight(weight);
+    store_animation_weight(${recordAt("engine.animation_groups", "group")}.weight, weight);
 }
 
-void enable_animation_blending(
-    PropertyAnimationManager manager) {
-    // setAnimationTaskCategoryHandler keeps ONE handler per manager, so
-    // the second opt-in replaces the first rather than composing.
-    require_manager(manager).category_handler =
-        AnimationCategoryHandler::gltf_mixer;
-}
 `;
     }
 
@@ -1167,8 +839,8 @@ void enable_animation_blending(
             managedGroups?: boolean;
             /** A generated glTF unit supplies the manager-wide mixer dispatcher. */
             gltfLoaderAvailable?: boolean;
-            /** Exact observable camera setters required by a temporal task. */
-            cameraVersions?: boolean;
+            /** The program has cameras, whose generated setters a track writes through. */
+            cameras?: boolean;
         } = {},
     ): LoweredSource {
         const {
@@ -1176,126 +848,10 @@ void enable_animation_blending(
             weightFades = false,
             managedGroups = false,
             gltfLoaderAvailable = false,
-            cameraVersions = false,
+            cameras = false,
         } = options;
         const propertyModule = "src/animation/property-animation.ts";
-        const managerModule = "src/animation/animation-manager.ts";
         const clock = lowerAnimationManagerClock(this.context);
-        const groupModule = "src/animation/animation-group.ts";
-        const fadeModule = "src/animation/animation-weight-fade.ts";
-        this.context.functionDeclaration(
-            propertyModule,
-            "createPropertyAnimationClip",
-        );
-        this.context.functionDeclaration(
-            propertyModule,
-            "createPropertyAnimationGroup",
-        );
-        this.context.functionDeclaration(
-            managerModule,
-            "createAnimationManager",
-        );
-        this.context.functionDeclaration(
-            managerModule,
-            "startAnimationManager",
-        );
-        if (weightFades) {
-            const { declaration: crossFade } = this.context.functionDeclaration(
-                fadeModule,
-                "crossFadeAnimationGroups",
-            );
-            this.context.expectShapeCount(
-                crossFade,
-                "validateWeight(options.toWeight ?? 1)",
-                "cross-fade destination-weight validation",
-            );
-            this.context.expectShapeCount(
-                crossFade,
-                "fadeAnimationWeight(manager, fromGroup, { to: 0, durationMs: options.durationMs })",
-                "cross-fade source job",
-            );
-            this.context.expectShapeCount(
-                crossFade,
-                "fadeAnimationWeight(manager, toGroup, { to: toWeight, durationMs: options.durationMs })",
-                "cross-fade destination job",
-            );
-
-            const { declaration: scheduleFade } =
-                this.context.functionDeclaration(
-                    fadeModule,
-                    "fadeAnimationWeight",
-                );
-            this.expectOneShape(
-                scheduleFade,
-                "!(options.durationMs > 0) || !Number.isFinite(options.durationMs)",
-                "weight-fade duration guard",
-            );
-            this.context.expectShapeCount(
-                scheduleFade,
-                "fades[i].group === group",
-                "same-group fade replacement",
-            );
-            if (!this.context.hasCall(scheduleFade, "installWeightFadeHook")) {
-                this.context.contractError(
-                    scheduleFade,
-                    "Expected a scheduled fade to install the stable pre-update hook.",
-                );
-            }
-
-            const { declaration: installFadeHook } =
-                this.context.functionDeclaration(
-                    fadeModule,
-                    "installWeightFadeHook",
-                );
-            this.expectOneShape(
-                installFadeHook,
-                "manager._preUpdate === runManagerWeightFades",
-                "idempotent weight-fade hook guard",
-            );
-            this.context.expectShapeCount(
-                installFadeHook,
-                "(priorPreUpdateByManager ??= new WeakMap()).set(manager, manager._preUpdate)",
-                "prior pre-update hook preservation",
-            );
-            this.expectOneShape(
-                installFadeHook,
-                "manager._preUpdate = runManagerWeightFades",
-                "stable weight-fade hook installation",
-            );
-
-            const { declaration: runFades } = this.context.functionDeclaration(
-                fadeModule,
-                "runManagerWeightFades",
-            );
-            const priorHookRuns = this.context.findNodes(
-                runFades,
-                (node): node is ts.Expression =>
-                    ts.isExpression(node) &&
-                    this.context.expressionMatchesShape(
-                        node,
-                        "priorPreUpdateByManager?.get(manager)?.(manager, deltaMs)",
-                    ),
-            );
-            const fadeUpdates = this.context.findNodes(
-                runFades,
-                (node): node is ts.Expression =>
-                    ts.isExpression(node) &&
-                    this.context.expressionMatchesShape(
-                        node,
-                        "updateFades(fades, deltaMs)",
-                    ),
-            );
-            if (
-                priorHookRuns.length !== 1 ||
-                fadeUpdates.length !== 1 ||
-                priorHookRuns[0]!.getStart() >= fadeUpdates[0]!.getStart()
-            ) {
-                this.context.contractError(
-                    runFades,
-                    "Expected the preserved pre-update hook to run once before weight fades.",
-                );
-            }
-        }
         // `evaluateSampler` with `findKeyframe`, `quatSlerp` and
         // `normalizeQuat4`, translated whole -- the translation the glTF
         // loader carries in its own unit -- so a property track samples in
@@ -1311,47 +867,6 @@ void enable_animation_blending(
             this.context.doubleLiteral(
                 this.context.pinnedNumber(interpolationTypes, name),
             );
-        // The seek conversion, paired with the emitted `go_to_frame`
-        // (`frame / group->clip.frame_rate`). The pinned
-        // `|| DEFAULT_FRAME_RATE` fallback is dead in the generated
-        // runtime: `create_property_animation_clip` throws on
-        // non-positive frame rates, so the clip's rate is always usable.
-        const { declaration: goToFrame } = this.context.functionDeclaration(
-            groupModule,
-            "goToFrame",
-        );
-        const { declaration: pauseAnimation } =
-            this.context.functionDeclaration(groupModule, "pauseAnimation");
-        this.expectOneShape(
-            pauseAnimation,
-            "group.isPlaying = false",
-            "property animation pause write",
-        );
-        const seekAssignments = this.context
-            .findNodes(goToFrame, (node): node is ts.BinaryExpression =>
-                ts.isBinaryExpression(node),
-            )
-            .filter(
-                (expression) =>
-                    expression.operatorToken.kind ===
-                        ts.SyntaxKind.EqualsToken &&
-                    this.context.propertyPath(expression.left)?.join(".") ===
-                        "group.currentTime" &&
-                    ts.isBinaryExpression(
-                        this.context.unwrapExpression(expression.right),
-                    ),
-            );
-        if (seekAssignments.length !== 1) {
-            this.context.contractError(
-                goToFrame,
-                "Expected one frame-to-time seek conversion.",
-            );
-        }
-        this.context.assertExpressionShape(
-            seekAssignments[0]!.right,
-            "frame / (group.frameRate || DEFAULT_FRAME_RATE)",
-            "Animation seek conversion",
-        );
 
         // A bucket is as wide as the pin's stride for its path: the lane's
         // own width where the path names the lane, and one where it names
@@ -1384,138 +899,20 @@ void set_animation_weight(
         throw std::runtime_error(
             "Property animation group is null.");
     }
-    group->weight = checked_animation_weight(weight);
+    store_animation_weight(group->weight, weight);
 }
 
-void enable_property_animation_blending(
-    PropertyAnimationManager manager) {
-    require_manager(manager).category_handler =
-        AnimationCategoryHandler::property_mixer;
-}
 `
             : "";
-        // The fade updater occupies the pin's one stable pre-update slot.
-        // Installation compares the stored function target, preserves a
-        // prior callback separately, and never wraps an already-installed
-        // updater, so repeated scheduling cannot grow a wrapper chain.
-        const weightFadeSource = weightFades
+        const fades = weightFades ? lowerWeightFades(this.context) : undefined;
+        const weightFadeSource = fades
             ? `
-bool same_animation_weight_fade_target(
-    const AnimationWeightFadeTarget& left,
-    const AnimationWeightFadeTarget& right) {
-    if (left.kind != right.kind) return false;
-    if (left.kind == AnimationWeightFadeTargetKind::property) {
-        return left.property_group == right.property_group;
-    }
-    return left.gltf_group.value == right.gltf_group.value;
-}
-
-double& animation_weight_fade_target_weight(
-    Engine& engine,
-    const AnimationWeightFadeTarget& target) {
-    if (target.kind == AnimationWeightFadeTargetKind::property) {
-        if (!target.property_group) {
-            throw std::runtime_error(
-                "Property animation group is null.");
-        }
-        return target.property_group->weight;
-    }
-    if (target.gltf_group.value >= engine.animation_groups.size()) {
-        throw std::runtime_error(
-            "Invalid animation group handle.");
-    }
-    return ${recordAt("engine.animation_groups", "target.gltf_group")}.weight;
-}
-
 ${this.lowerWeightFadeUpdate()}
 
-void run_manager_weight_fades(
-    Engine& engine,
-    PropertyAnimationManagerRecord& manager,
-    double delta_ms) {
-    if (manager.prior_weight_fade_pre_update) {
-        manager.prior_weight_fade_pre_update(
-            engine, manager, delta_ms);
-    }
-    update_animation_weight_fades(engine, manager, delta_ms);
-}
-
-void install_weight_fade_hook(
-    PropertyAnimationManagerRecord& manager) {
-    using PreUpdateFunction = void (*)(
-        Engine&, PropertyAnimationManagerRecord&, double);
-    const PreUpdateFunction* installed =
-        manager.pre_update.target<PreUpdateFunction>();
-    if (installed && *installed == &run_manager_weight_fades) {
-        return;
-    }
-    if (manager.pre_update) {
-        manager.prior_weight_fade_pre_update =
-            std::move(manager.pre_update);
-    }
-    manager.pre_update = &run_manager_weight_fades;
-}
-
-void schedule_animation_weight_fade(
-    Engine& engine,
-    PropertyAnimationManager manager,
-    AnimationWeightFadeTarget target,
-    double to,
-    double duration_ms) {
-    const double checked_to = checked_animation_weight(to);
-    const double from = checked_animation_weight(
-        animation_weight_fade_target_weight(engine, target));
-    if (!std::isfinite(duration_ms) || !(duration_ms > 0.0)) {
-        throw std::runtime_error(
-            "Animation weight fade duration must be a finite "
-            "positive number, got " +
-            bbl::js::number_to_string(duration_ms));
-    }
-    PropertyAnimationManagerRecord& owner =
-        bind_manager_engine(manager, engine);
-    for (
-        std::size_t index = owner.weight_fades.size();
-        index > 0;
-        --index) {
-        const std::size_t fade_index = index - 1;
-        if (same_animation_weight_fade_target(
-                owner.weight_fades[fade_index].target,
-                target)) {
-            owner.weight_fades.erase(
-                owner.weight_fades.begin() +
-                static_cast<std::ptrdiff_t>(fade_index));
-        }
-    }
-    owner.weight_fades.push_back(
-        PropertyAnimationWeightFade{
-            std::move(target),
-            from,
-            checked_to,
-            duration_ms,
-            0.0});
-    install_weight_fade_hook(owner);
-}
-`
+${lowerWeightFadeHook(this.context)}
+${fades.schedule}`
             : "";
-        const weightFadeEntryPoints = weightFades
-            ? `
-void cross_fade_animation_groups(
-    PropertyAnimationManager manager,
-    Engine& engine,
-    AnimationWeightFadeTarget from_group,
-    AnimationWeightFadeTarget to_group,
-    double duration_ms,
-    double to_weight) {
-    // Validate the destination before either source weight is touched,
-    // matching crossFadeAnimationGroups' ordering in the pin.
-    const double checked_to = checked_animation_weight(to_weight);
-    schedule_animation_weight_fade(
-        engine, manager, std::move(from_group), 0.0, duration_ms);
-    schedule_animation_weight_fade(
-        engine, manager, std::move(to_group), checked_to, duration_ms);
-}
-`
-            : "";
+        const weightFadeEntryPoints = fades?.crossFade ?? "";
         // The pin's category handler returns whether it drove the
         // animation-group tasks this tick; when it did, the manager skips
         // exactly those tasks, which here is every group it owns.
@@ -1545,54 +942,11 @@ void cross_fade_animation_groups(
         // Manager validation and engine binding are unconditional because
         // even a plain property group associates its manager with a target.
         const weightValidationHelper =
-            blending || weightFades || managedGroups
-                ? `double checked_animation_weight(double weight) {
-    if (
-        !std::isfinite(weight) ||
-        weight < 0.0 ||
-        weight > 1.0) {
-        throw std::runtime_error(
-            "Animation weight must be a finite number between 0 "
-            "and 1, got " +
-            bbl::js::number_to_string(weight));
-    }
-    return weight;
-}
-
-`
+            blending || managedGroups
+                ? lowerSetAnimationWeight(this.context)
                 : "";
         const weightHelpers = `${weightValidationHelper}
 
-PropertyAnimationManagerRecord& require_manager(
-    const PropertyAnimationManager& manager) {
-    if (!manager) {
-        throw std::runtime_error(
-            "Property animation manager is null.");
-    }
-    return *manager;
-}
-
-PropertyAnimationManagerRecord& bind_manager_engine(
-    const PropertyAnimationManager& manager,
-    Engine& engine) {
-    PropertyAnimationManagerRecord& owner =
-        require_manager(manager);
-    if (owner.engine && owner.engine != &engine) {
-        throw std::runtime_error(
-            "Animation manager and group/scene belong to different engines.");
-    }
-    if (!owner.engine) {
-        owner.engine = &engine;
-        engine.animation_managers.push_back(manager);
-    }
-    return owner;
-}
-
-double animation_group_order(Engine& engine, const AnimationGroupReference& reference) {
-    if (reference.kind == AnimationWeightFadeTargetKind::property)
-        return reference.property_group->animation_order.order;
-    return ${recordAt("engine.animation_groups", "reference.gltf_group")}.animation_order.order;
-}
 ${lowerAnimationGroupRegistration(this.context)}
 ${lowerPropertyAnimationPlayback(this.context)}
 ${lowerAnimationManagerDispatch(this.context)}
@@ -1618,10 +972,12 @@ ${lowerAnimationManagerDispatch(this.context)}
             )}
 #include <bblite/js_data.hpp>
 #include <bblite/runtime.hpp>
+#include <bblite/units/animation_property.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -1634,31 +990,9 @@ ${evaluator}
 } // namespace bbl::upstream
 
 namespace bbl {
+using namespace animation_property_detail;
 namespace {
 ${trackArity}
-// ${this.context.provenance(propertyModule, "createSampler")}
-// A track's keys as the pinned sampler's Float32Array \`input\` (one time
-// per key) and \`output\` (\`stride\` lanes per key), read in place.
-struct PropertyTrackTimes {
-    std::span<const PropertyAnimationKey> keys;
-    std::size_t size() const { return keys.size(); }
-    float operator[](std::size_t index) const { return keys[index].time; }
-};
-
-struct PropertyTrackLanes {
-    std::span<const PropertyAnimationKey> keys;
-    std::size_t stride = 1;
-    float operator[](std::size_t index) const {
-        return keys[index / stride].value[index % stride];
-    }
-};
-
-struct PropertyTrackSampler {
-    PropertyTrackTimes input;
-    PropertyTrackLanes output;
-    double interpolation = 0.0;
-};
-
 // evaluateSampler over one track, on the track's own rotation flag, which
 // the clip derived from its path -- so a path naming one component of a
 // quaternion lerps that number, as it does upstream.
@@ -1708,18 +1042,23 @@ void write_track_value(
         return;
     }
     if (target.kind == PropertyAnimationTargetKind::camera) {
-        if (target.index >= engine.cameras.size()) {
+${
+    cameras
+        ? `        if (target.index >= engine.cameras.size()) {
             throw std::runtime_error(
                 "Property animation group has an invalid camera target.");
         }
         CameraRecord& camera = engine.cameras[target.index];
         switch (path) {
-${this.propertyWriterArms("camera", "            ", cameraVersions)}
+${this.propertyWriterArms("camera", "            ")}
             default:
                 throw std::runtime_error(
                     "Property animation path does not belong to a camera.");
         }
-        return;
+        return;`
+        : `        throw std::runtime_error(
+            "Property animation of a camera in a program without cameras.");`
+}
     }
     MeshRecord* found = current_mesh_record(engine, target.mesh);
     if (!found) return;
@@ -1730,7 +1069,7 @@ ${this.propertyWriterArms("mesh", "        ")}
             throw std::runtime_error(
                 "Property animation path does not belong to a mesh.");
     }
-    mark_mesh_dirty(engine, target.mesh);
+    node_trs_written(engine, target.mesh);
 }
 
 void apply_group_at(
@@ -1808,6 +1147,20 @@ void seek_manager_groups(
     }
 }
 
+/** addAnimationGroup over a property group. */
+void add_property_animation_group(
+    Engine& engine,
+    const PropertyAnimationManager& manager,
+    const PropertyAnimationGroup& group) {
+    PropertyAnimationManagerRecord& owner = bind_manager_engine(manager, engine);
+    register_animation_group(manager, group->animation_owner, group->animation_order, group->clip.name,
+        [&](double index) { return animation_group_order(engine, owner.ordered_groups.at(static_cast<std::size_t>(index))); },
+        [&](std::size_t index) {
+        owner.ordered_groups.insert(owner.ordered_groups.begin() + static_cast<std::ptrdiff_t>(index), AnimationGroupReference::from_property(group));
+        owner.groups.push_back(group);
+    });
+}
+
 std::size_t queue_manager_tick(PropertyAnimationManager manager, Engine& engine) {
     return request_animation_frame(engine, js::make_closure(
         std::tuple{manager, &engine}, [](auto& captures, double now_ms) {
@@ -1815,7 +1168,7 @@ std::size_t queue_manager_tick(PropertyAnimationManager manager, Engine& engine)
             auto& owner = *retained;
             if (${clock.tickGuard}) return;
             const double delta_ms = ${clock.delta};
-${clock.tickWrites.replaceAll("    ", "            ")}
+${clock.tickWrites}
             const double step = ${clock.autonomousStep};
             update_animation_manager(retained, *std::get<1>(captures), delta_ms);
             if (owner.on_update) owner.on_update(step);
@@ -1843,25 +1196,6 @@ void tick_animation_group_reference(
         owner && owner->source_engine_present);
 }
 
-PropertyAnimationManager create_animation_manager(
-    PropertyAnimationManagerOptions options) {
-    auto manager = js::make_gc_shared<PropertyAnimationManagerRecord>();
-    manager->fixed_delta_ms = options.fixed_delta_ms;
-    manager->on_update = std::move(options.on_update);
-    manager->source_engine_present = options.source_engine_present.value_or(false);
-    return manager;
-}
-
-PropertyAnimationManager create_animation_manager(
-    Engine& engine,
-    PropertyAnimationManagerOptions options) {
-    const bool source_engine_present = options.source_engine_present.value_or(true);
-    auto manager = create_animation_manager(std::move(options));
-    manager->source_engine_present = source_engine_present;
-    bind_manager_engine(manager, engine);
-    return manager;
-}
-
 void update_animation_manager(
     PropertyAnimationManager manager,
     Engine& engine,
@@ -1880,51 +1214,17 @@ void seek_animation_manager(
 }
 ${managerEntryPoints}${weightEntryPoints}${weightFadeEntryPoints}
 
-PropertyAnimationClip create_property_animation_clip(
-    std::string name,
-    std::vector<PropertyAnimationTrack> tracks,
-    double frame_rate) {
-    if (tracks.empty()) {
-        throw std::runtime_error(
-            "createPropertyAnimationClip requires at least one track.");
-    }
-    if (!(frame_rate > 0.0)) {
-        throw std::runtime_error(
-            "Property animation frame rate must be positive.");
-    }
-    PropertyAnimationClip clip;
-    clip.name = std::move(name);
-    clip.tracks = std::move(tracks);
-    clip.frame_rate = frame_rate;
-    for (const PropertyAnimationTrack& track : clip.tracks) {
-        if (track.keys.empty()) {
-            throw std::runtime_error(
-                "Property animation track requires at least one key.");
-        }
-        // The last Float32Array input time, read as a JavaScript number.
-        clip.duration = std::max(
-            clip.duration,
-            static_cast<double>(track.keys.back().time));
-    }
-    return clip;
-}
-
+${lowerPropertyClip(this.context)}
 PropertyAnimationGroup create_property_animation_group(
     PropertyAnimationManager manager,
     Engine& engine,
     std::vector<PropertyAnimationTarget> targets,
     PropertyAnimationClip clip,
     PropertyAnimationGroupOptions options) {
-    PropertyAnimationManagerRecord& owner =
-        bind_manager_engine(manager, engine);
     // resolvePropertyBinding refuses a path whose owner is missing at creation.
     for (const auto& target : targets)
         if (target.resolve_object_identity)
             static_cast<void>(target.resolve_object_identity(false));
-    if (!(options.to_time > options.from_time)) {
-        throw std::runtime_error(
-            "Animation play range must have toTime greater than fromTime.");
-    }
     if (targets.size() != clip.tracks.size()) {
         throw std::runtime_error(
             "Property animation target count must match the clip tracks.");
@@ -1946,17 +1246,7 @@ PropertyAnimationGroup create_property_animation_group(
     group->clip = std::move(clip);
     group->from_time = options.from_time;
     group->to_time = options.to_time;
-    group->current_time = options.from_time;
-    group->speed_ratio = options.speed_ratio;
-    group->loop = options.loop;
-    property_playAnimation(*group);
-    register_animation_group(manager, group->animation_owner, group->animation_order, group->clip.name,
-        [&](double index) { return animation_group_order(engine, owner.ordered_groups.at(static_cast<std::size_t>(index))); },
-        [&](std::size_t index) {
-        owner.ordered_groups.insert(owner.ordered_groups.begin() + static_cast<std::ptrdiff_t>(index), AnimationGroupReference::from_property(group));
-        owner.groups.push_back(group);
-    });
-    return group;
+${lowerPropertyGroup(this.context)}
 }
 
 void start_animation_manager(
@@ -2014,6 +1304,7 @@ void go_to_frame(
 }
 
 } // namespace bbl
+#include <bblite/detail/animation_property_impl.inl>
 `,
         };
     }

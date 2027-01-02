@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
-import { captureIsCurrent } from "../src/capture-instrumented.js";
+import { captureIsCurrent } from "./current-capture.js";
 import {
     composePinnedPbrVariant,
     registeredPbrExtensionIds,
@@ -17,9 +17,7 @@ const normalize = (source: string): string =>
     source.replace(/\s+/g, " ").trim();
 
 test("registers every PBR extension the pin owns", async () => {
-    // Sorted by id, which is the order `_getPbrExtsSorted` returns; the
-    // registration order that decides the UBO and bind-group layout is the
-    // separate insertion order in `materialExtensionModules`.
+    // Sorted by id, which is the order `_getPbrExtsSorted` returns.
     assert.deepEqual(await registeredPbrExtensionIds(), [
         "alpha-test",
         "anisotropy",

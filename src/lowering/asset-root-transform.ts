@@ -1,9 +1,6 @@
 import ts from "typescript";
 import type { LoweringContext } from "./context.js";
-import {
-    pinnedEulerProxy,
-    pinnedQuaternionMath,
-} from "./pinned-euler-proxy.js";
+import { pinnedEulerProxy } from "./pinned-euler-proxy.js";
 import {
     PinnedNumericLowerer,
     type PinnedBinding,
@@ -95,10 +92,6 @@ ${descriptor.components
 `;
     }
     return `
-namespace asset_root_detail {
-${pinnedQuaternionMath(context)}
-}
-
 void publish_asset_root_transform(Engine& engine, const AssetRecord& root) {${
         lightChildren
             ? "\n    mark_parented_lights_dirty(engine, root.parented_lights);"
@@ -146,7 +139,7 @@ ${pinnedEulerProxy(context, {
     quaternion: "root.root_rotation_quaternion",
     version: "root.root_quaternion_version",
     syncedVersion: "root.root_synced_quaternion_version",
-    mathNamespace: "asset_root_detail",
+    mathNamespace: "upstream",
     setQuaternion: (args) =>
         `set_asset_root_rotation_quaternion(engine, asset, Vec4d{${args.join(", ")}})`,
 })}
@@ -162,15 +155,6 @@ void set_asset_root_rotation(Engine& engine, AssetHandle asset, Vec3d value) {
 void set_asset_root_rotation_component(Engine& engine, AssetHandle asset, std::size_t component, double value) {
     auto& root = asset_record(engine, asset.value);
     asset_root_euler_write(engine, asset, root, component, value);
-}
-std::array<float, 16> asset_root_world_matrix(Engine& engine, AssetHandle asset) {
-    const auto& root = asset_record(engine, asset.value);
-    return upstream::trs_matrix(upstream::TrsLanes64{
-        .rotation = root.root_rotation,
-        .scaling = root.root_scaling,
-        .position = root.root_position,
-        .has_rotation_quaternion = true,
-        .rotation_quaternion = root.root_rotation_quaternion});
 }
 `;
 }

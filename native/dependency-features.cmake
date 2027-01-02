@@ -1,8 +1,25 @@
+# The dependencies of a scene, as the names of vcpkg.json's features:
+# BBLITE_DEPENDENCIES. Configure links what this list names
+# (CMakeLists.txt) and records it in the cache, from which a package takes
+# its notices (src/package-notices.ts); VCPKG_MANIFEST_FEATURES, what vcpkg
+# installs, holds at least the same names.
+set(BBLITE_DEPENDENCIES "")
+
+# Selects `dependency` when the scene reaches one of the features that follow.
+macro(bblite_dependency_of dependency)
+    foreach(BBLITE_DEPENDENCY_FEATURE IN ITEMS ${ARGN})
+        if("${BBLITE_DEPENDENCY_FEATURE}" IN_LIST BBLITE_RUNTIME_FEATURES)
+            list(APPEND BBLITE_DEPENDENCIES "${dependency}")
+            break()
+        endif()
+    endforeach()
+endmacro()
+
 # SDL comes from vcpkg unless a trimmed SDL artifact replaces it: a build
 # naming one (BBLITE_SDL_DIR), and every shipping profile
 # (tools/shipping-profile.cmake), which always builds against one.
-if(NOT BBLITE_SDL_DIR AND NOT BBLITE_SDL_TRIMMED AND NOT "sdl" IN_LIST VCPKG_MANIFEST_FEATURES)
-    list(APPEND VCPKG_MANIFEST_FEATURES "sdl")
+if(NOT BBLITE_SDL_DIR AND NOT BBLITE_SDL_TRIMMED)
+    list(APPEND BBLITE_DEPENDENCIES "sdl")
 endif()
 
 # Image codecs reached by the scene's materialized assets: generation
@@ -26,81 +43,27 @@ foreach(BBLITE_IMAGE_CODEC IN LISTS BBLITE_REQUIRED_IMAGE_CODECS)
     if(BBLITE_CODEC_ERROR OR NOT BBLITE_CODEC_METADATA_TYPE STREQUAL "OBJECT")
         message(FATAL_ERROR "Unknown BBLITE_IMAGE_CODECS entry '${BBLITE_IMAGE_CODEC}'; regenerate the scene.")
     endif()
-    if(NOT "${BBLITE_IMAGE_CODEC}" IN_LIST VCPKG_MANIFEST_FEATURES)
-        list(APPEND VCPKG_MANIFEST_FEATURES "${BBLITE_IMAGE_CODEC}")
-    endif()
+    list(APPEND BBLITE_DEPENDENCIES "${BBLITE_IMAGE_CODEC}")
 endforeach()
 
-# The rigid-body solver, selected the same way and for the same reason: a
-# scene that creates no physics world installs and links nothing.
-if(
-    "physics:world" IN_LIST BBLITE_RUNTIME_FEATURES
-    AND NOT "physics" IN_LIST VCPKG_MANIFEST_FEATURES
-)
-    list(APPEND VCPKG_MANIFEST_FEATURES "physics")
+bblite_dependency_of("physics" "physics:world")
+bblite_dependency_of("navigation" "navigation:recast")
+bblite_dependency_of("navigation-crowd" "navigation:crowd")
+bblite_dependency_of("navigation-tile-cache" "navigation:tile-cache")
+bblite_dependency_of("ui" "ui:rml")
+# The development RmlUi artifact is built with its SVG plugin.
+if(NOT BBLITE_MINSIZE OR "ui:inline-svg" IN_LIST BBLITE_RUNTIME_FEATURES)
+    bblite_dependency_of("ui-svg" "ui:rml")
 endif()
+bblite_dependency_of("text-layout" "text:layout")
+bblite_dependency_of("locale" "data:locale")
+bblite_dependency_of("http" "platform:http")
+bblite_dependency_of("compression" "platform:compression")
+bblite_dependency_of("meshopt" "platform:meshopt")
+bblite_dependency_of("indexeddb" "storage:indexeddb")
+bblite_dependency_of("json"
+    "data:json" "environment:env" "export:gltf" "loader:babylon" "loader:gltf" "loader:gltf-runtime")
 
-# The navigation toolset, same shape: a scene that creates no navigation
-# plugin installs and links nothing.
-if(
-    "navigation:recast" IN_LIST BBLITE_RUNTIME_FEATURES
-    AND NOT "navigation" IN_LIST VCPKG_MANIFEST_FEATURES
-)
-    list(APPEND VCPKG_MANIFEST_FEATURES "navigation")
-endif()
-foreach(BBLITE_NAV_COMPONENT IN ITEMS "crowd" "tile-cache")
-    if("navigation:${BBLITE_NAV_COMPONENT}" IN_LIST BBLITE_RUNTIME_FEATURES)
-        list(APPEND VCPKG_MANIFEST_FEATURES "navigation-${BBLITE_NAV_COMPONENT}")
-    endif()
-endforeach()
-
-# Scene-created DOM lowers to a retained UI IR. Only that reached surface
-# installs the font dependency and composes RmlUi into the executable.
-if(
-    "ui:rml" IN_LIST BBLITE_RUNTIME_FEATURES
-    AND NOT "ui" IN_LIST VCPKG_MANIFEST_FEATURES
-)
-    list(APPEND VCPKG_MANIFEST_FEATURES "ui")
-endif()
-if("ui:rml" IN_LIST BBLITE_RUNTIME_FEATURES AND
-   ("ui:inline-svg" IN_LIST BBLITE_RUNTIME_FEATURES OR NOT BBLITE_MINSIZE) AND
-   NOT "ui-svg" IN_LIST VCPKG_MANIFEST_FEATURES)
-    list(APPEND VCPKG_MANIFEST_FEATURES "ui-svg")
-endif()
-
-if("text:layout" IN_LIST BBLITE_RUNTIME_FEATURES AND NOT "text-layout" IN_LIST VCPKG_MANIFEST_FEATURES)
-    list(APPEND VCPKG_MANIFEST_FEATURES "text-layout")
-endif()
-
-if("data:locale" IN_LIST BBLITE_RUNTIME_FEATURES AND NOT "locale" IN_LIST VCPKG_MANIFEST_FEATURES)
-    list(APPEND VCPKG_MANIFEST_FEATURES "locale")
-endif()
-
-if("platform:http" IN_LIST BBLITE_RUNTIME_FEATURES AND NOT "http" IN_LIST VCPKG_MANIFEST_FEATURES)
-    list(APPEND VCPKG_MANIFEST_FEATURES "http")
-endif()
-
-if("platform:compression" IN_LIST BBLITE_RUNTIME_FEATURES AND NOT "compression" IN_LIST VCPKG_MANIFEST_FEATURES)
-    list(APPEND VCPKG_MANIFEST_FEATURES "compression")
-endif()
-
-if("platform:meshopt" IN_LIST BBLITE_RUNTIME_FEATURES AND NOT "meshopt" IN_LIST VCPKG_MANIFEST_FEATURES)
-    list(APPEND VCPKG_MANIFEST_FEATURES "meshopt")
-endif()
-
-if("storage:indexeddb" IN_LIST BBLITE_RUNTIME_FEATURES AND NOT "indexeddb" IN_LIST VCPKG_MANIFEST_FEATURES)
-    list(APPEND VCPKG_MANIFEST_FEATURES "indexeddb")
-endif()
-
-if(
-    (
-        "loader:gltf" IN_LIST BBLITE_RUNTIME_FEATURES OR
-        "loader:babylon" IN_LIST BBLITE_RUNTIME_FEATURES OR
-        "environment:env" IN_LIST BBLITE_RUNTIME_FEATURES OR
-        "data:json" IN_LIST BBLITE_RUNTIME_FEATURES
-    )
-    AND NOT "json" IN_LIST VCPKG_MANIFEST_FEATURES
-)
-    list(APPEND VCPKG_MANIFEST_FEATURES "json")
-endif()
-
+list(REMOVE_DUPLICATES BBLITE_DEPENDENCIES)
+list(APPEND VCPKG_MANIFEST_FEATURES ${BBLITE_DEPENDENCIES})
+list(REMOVE_DUPLICATES VCPKG_MANIFEST_FEATURES)

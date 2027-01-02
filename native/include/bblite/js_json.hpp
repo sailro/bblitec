@@ -248,13 +248,6 @@ template <typename Map>
     return names;
 }
 
-/** Whether a number-keyed dictionary owns property `name`. */
-template <typename Map>
-[[nodiscard]] inline bool has_number_property(const Map& map, const std::string& name) {
-    const auto key = number_property_key(name);
-    return key.has_value() && map.has(*key);
-}
-
 /** Sort references, avoiding repeated linear lookups in parsed object storage. */
 template <typename Entries, typename Visitor>
 inline void json_for_each_object_entry(const Entries& entries, Visitor&& visitor) {
@@ -508,6 +501,8 @@ template <typename Member> struct TwinnedMembers : std::vector<Member> {
 };
 template <> struct ArrayStorage<JsonValue> {
     using type = TwinnedMembers<JsonValue>;
+    /** One is undefined, as a value of data holds it. */
+    [[nodiscard]] static JsonValue empty(Slot);
 };
 
 class JsonValue {
@@ -1251,51 +1246,7 @@ inline JsonArrayView JsonValue::elements() const { return JsonArrayView(*this); 
     return result;
 }
 
-/** Object spread copies own enumerable properties while retaining nested values. */
-inline void json_spread_into(Map<std::string, JsonValue>& target, const JsonValue& source) {
-    if (source.is_null() || source.is_undefined())
-        return;
-    if (source.is_object()) {
-        source.for_each_entry(
-            [&](const std::string& key, const JsonValue& value) { target.set(key, value); });
-    } else {
-        for (const auto& key : source.own_keys())
-            target.set(key, source.get(key));
-    }
-}
-
-inline void json_flatten_into(bbl::js::Array<JsonValue>& output, const JsonValue& value,
-                              double depth) {
-    if (depth > 0 && value.is_array()) {
-        const auto values = value.elements();
-        const auto length = values.size();
-        for (std::size_t index = 0; index < length; ++index) {
-            json_flatten_into(output, values[index], depth - 1);
-        }
-    } else
-        output.push_back(value);
-}
-
 [[nodiscard]] inline JsonValue json_value(const JsonValue& value) { return value; }
-/** A source catch retains the thrown value independently of property reflection. */
-[[nodiscard]] inline JsonValue caught_value(const std::exception_ptr& exception) {
-    try {
-        std::rethrow_exception(exception);
-    } catch (const ThrownString& value) {
-        return JsonValue::from_string(value.value);
-    } catch (const UnrepresentedThrownValue& value) {
-        refuse_thrown_value_read(value);
-    } catch (const std::exception&) {
-        return JsonValue::from_native(Error(exception));
-    }
-}
-
-/** Dynamic throws admit the same Error and string payloads as typed throws. */
-[[nodiscard]] inline std::exception_ptr thrown_exception(const JsonValue& value) {
-    if (value.is_string())
-        return std::make_exception_ptr(ThrownString(value.string_value()));
-    return value.asserted_instance<Error>();
-}
 
 /** Error narrowing retains the owner; other dynamic values have no Error record. */
 [[nodiscard]] inline Error json_error(const JsonValue& value) {
@@ -1323,6 +1274,8 @@ inline void json_flatten_into(bbl::js::Array<JsonValue>& output, const JsonValue
 [[nodiscard]] inline JsonValue json_value(Undefined) { return {}; }
 
 [[nodiscard]] inline JsonValue json_value(Null) { return JsonValue::null_value(); }
+inline JsonValue ArrayStorage<JsonValue>::empty(Slot) { return {}; }
+
 [[nodiscard]] inline JsonValue json_value(double value) { return JsonValue::from_number(value); }
 [[nodiscard]] inline JsonValue json_value(bool value) { return JsonValue::from_boolean(value); }
 [[nodiscard]] inline JsonValue json_value(const std::string& value) {
@@ -1364,38 +1317,6 @@ inline JsonValue ViewedObject::document() const {
     return document_(*this);
 }
 
-/** `value === object` for a record stored by reference: whether `value` boxes that very record. */
-template <typename T>
-[[nodiscard]] bool json_holds_object(const JsonValue& value, const Ref<T>& object) {
-    return object && value.native_identity() == static_cast<const void*>(object.get());
-}
-
-/** A boxed record's field holding a native handle, which no document view reflects. */
-[[noreturn]] inline void refuse_native_handle_field(std::string_view key) {
-    throw std::runtime_error("Dynamic object field '" + std::string(key) +
-                             "' holds a native handle, which no document view reflects.");
-}
-
-/**
- * A boxed record's field that may hold a native handle: absent it reads
- * undefined and empty it reads null, as a document reflects them; a held
- * handle refuses (`refuse_native_handle_field`).
- */
-template <typename T>
-[[nodiscard]] JsonValue native_handle_field_json(std::string_view key, const T& field) {
-    if constexpr (detail::is_tagged_v<T>) {
-        if (!field.defined())
-            return JsonValue{};
-        return native_handle_field_json(key, field.value());
-    } else if constexpr (IsNullable<T>::value) {
-        if (!field.has_value())
-            return JsonValue::null_value();
-        return native_handle_field_json(key, *field);
-    } else {
-        refuse_native_handle_field(key);
-    }
-}
-
 template <typename T> [[nodiscard]] JsonValue json_value(const std::optional<T>& value) {
     return value ? json_value(*value) : JsonValue{};
 }
@@ -1417,7 +1338,9 @@ template <typename Sequence> struct JsonTypedArray final : JsonNativeArray {
     Sequence value;
     explicit JsonTypedArray(Sequence source) : value(std::move(source)) {}
     std::size_t size() const override { return value.size(); }
-    JsonValue at(std::size_t index) const override { return json_value(value[index]); }
+    JsonValue at(std::size_t index) const override {
+        return slot_holds(value, index) ? json_value(value[index]) : JsonValue();
+    }
     const void* identity() const override { return value.identity(); }
     void gc_trace(const TraceVisitor& visitor) const override { visitor(value); }
 };
@@ -1458,8 +1381,10 @@ template <typename T>
         return JsonValue::from_number(static_cast<double>(blob.size()));
     if (key == "type")
         return JsonValue::from_string(blob.type());
-    if (key == "name" && blob.name())
-        return JsonValue::from_string(*blob.name());
+    if (key == "name" && blob.file())
+        return JsonValue::from_string(blob.file()->name);
+    if (key == "lastModified" && blob.file())
+        return JsonValue::from_number(blob.file()->last_modified);
     return {};
 }
 [[nodiscard]] inline bbl::js::Array<std::string> json_value_keys(const Blob&) { return {}; }
@@ -1540,18 +1465,6 @@ template <typename Sig> struct JsonNativeBox<Callback<Sig>> final : JsonNativeOb
     bool callable() const override { return true; }
     void gc_trace(const TraceVisitor& visitor) const override { visitor(value); }
 };
-
-/**
- * `member(...args)` on a dynamic value: the function it holds, called with the
- * signature its declared type gives. Any other member throws, as JavaScript
- * does for a value that is not a function.
- */
-template <typename R, typename... Args>
-R json_call(const JsonValue& member, std::string_view name, Args... args) {
-    if (!member.instance_of<Callback<R(Args...)>>())
-        throw NamedError("TypeError", std::string(name) + " is not a function");
-    return member.asserted_instance<Callback<R(Args...)>>()(std::forward<Args>(args)...);
-}
 
 /** Error views retain the exception owner; its standard fields are not enumerable. */
 template <> struct JsonNativeBox<Error> final : JsonNativeObject {
@@ -1681,19 +1594,6 @@ template <typename T> const T& JsonValue::asserted_instance() const {
                     static_cast<const JsonNativeBox<Error>&>(*native_).value.object()))
                 return object->value;
     throw_not_an_instance();
-}
-
-/**
- * An authored Error record a document holds: the Error it is, whose own
- * properties other than its name and message read through the record's
- * view (`json_value_property`).
- */
-template <typename T>
-[[nodiscard]] JsonValue json_authored_error(const Ref<T>& record, std::string base) {
-    if (!record)
-        return JsonValue::null_value();
-    return JsonValue::from_native(
-        make_object_error(record, std::move(base), make_gc_shared<JsonNativeBox<Ref<T>>>(record)));
 }
 
 template <typename Getter> struct JsonRecordView final : JsonNativeObject {
@@ -1952,13 +1852,6 @@ inline void json_write(JsonWriter& writer, const JsonValue& value) {
     writer.end_object();
 }
 
-/** `JSON.stringify(value)`: `undefined` for an undefined or callable value, its text otherwise. */
-[[nodiscard]] inline JsonValue json_stringify_value(const JsonValue& value, int indent = 0) {
-    if (value.is_undefined() || value.is_callable())
-        return {};
-    return json_value(indent > 0 ? json_stringify(value, indent) : json_stringify(value));
-}
-
 #if BBLITE_HAS_YYJSON
 namespace detail {
 
@@ -2159,46 +2052,6 @@ public:
 }
 
 /**
- * `JSON.parse(text, reviver)`: InternalizeJSONProperty over the parsed
- * document, each value's members revived before the value, the root under
- * the key "". An undefined result deletes an object member; deleting an
- * array element would leave a hole, which is not represented.
- */
-template <typename Reviver>
-[[nodiscard]] JsonValue json_parse_revived(const std::string& text, const Reviver& reviver) {
-    const auto internalize = [&reviver](const auto& self, const JsonValue& holder) -> void {
-        const auto revive = [&](const std::string& key) {
-            const JsonValue value = holder.get(key);
-            self(self, value);
-            return reviver(key, value);
-        };
-        if (holder.is_array()) {
-            const auto count = static_cast<std::size_t>(holder.length());
-            for (std::size_t index = 0; index < count; ++index) {
-                const auto key = std::to_string(index);
-                JsonValue revived = revive(key);
-                if (revived.is_undefined())
-                    throw std::runtime_error(
-                        "A JSON.parse reviver deleting an array element leaves a hole, which is "
-                        "not represented.");
-                holder.set(key, std::move(revived));
-            }
-        } else if (holder.is_object()) {
-            for (const auto& key : holder.own_keys()) {
-                JsonValue revived = revive(key);
-                if (revived.is_undefined())
-                    holder.remove(key);
-                else
-                    holder.set(key, std::move(revived));
-            }
-        }
-    };
-    const JsonValue root = json_parse(text);
-    internalize(internalize, root);
-    return reviver(std::string{}, root);
-}
-
-/**
  * A document's leading N elements as a fixed numeric tuple -- the lowering
  * of a `[number, number, number]` assertion over a parsed array. Each lane
  * is `Number(element)`, so a lane the document does not carry is NaN
@@ -2212,131 +2065,9 @@ template <std::size_t N> [[nodiscard]] inline Tuple<N> json_tuple(const JsonValu
     return result;
 }
 
-/** The same, as a growable numeric array of the document's own length. */
-[[nodiscard]] inline Array<double> json_number_array(const JsonValue& value) {
-    Array<double> result;
-    result.reserve(value.elements().size());
-    for (const JsonValue& element : value.elements()) {
-        result.push_back(element.to_number());
-    }
-    return result;
-}
-
-/** The same, as strings. */
-[[nodiscard]] inline Array<std::string> json_string_array(const JsonValue& value) {
-    Array<std::string> result;
-    result.reserve(value.elements().size());
-    for (const JsonValue& element : value.elements()) {
-        result.push_back(element.to_string());
-    }
-    return result;
-}
-
-/**
- * A parsed scalar as a primitive union stores it -- the lowering of an
- * assertion such as `value as number | string | boolean` behind the
- * source's typeof guard: the member the document's kind names. A kind the
- * union does not hold cannot be stored.
- */
-template <typename Variant>
-[[nodiscard]] inline Variant json_primitive_union(const JsonValue& value) {
-    if constexpr (is_alternative_v<double, Variant>)
-        if (value.is_number())
-            return Variant(std::in_place_type<double>, value.to_number());
-    if constexpr (is_alternative_v<std::string, Variant>)
-        if (value.is_string())
-            return Variant(std::in_place_type<std::string>, value.string_value());
-    if constexpr (is_alternative_v<bool, Variant>)
-        if (value.is_boolean())
-            return Variant(std::in_place_type<bool>, value.truthy());
-    throw NamedError("TypeError", "The parsed value is not one of the union's primitive kinds");
-}
-
-/**
- * The first `count` values array destructuring iterates (all of them for a
- * rest element): an array (its elements are shared), a string's code
- * points; any other parsed value is not iterable.
- */
-[[nodiscard]] inline JsonValue
-json_iterated(const JsonValue& value, std::size_t count = std::numeric_limits<std::size_t>::max()) {
-    if (value.is_array())
-        return value;
-    if (!value.is_string())
-        throw NamedError("TypeError", "The destructured value is not iterable");
-    const std::string& text = value.string_value();
-    JsonValue::Array points;
-    for (std::size_t offset = 0; offset < text.size() && points.size() < count;) {
-        const std::size_t size = string_sequence_size(text, offset);
-        points.push_back(JsonValue::from_string(text.substr(offset, size)));
-        offset += size;
-    }
-    return JsonValue::from_array(std::move(points));
-}
-
-/** What array destructuring's rest element collects of `json_iterated` values: a new array of those past `from`. */
-[[nodiscard]] inline JsonValue json_iterated_rest(const JsonValue& iterated, std::size_t from) {
-    JsonValue::Array rest;
-    const auto length = static_cast<std::size_t>(iterated.length());
-    for (std::size_t index = from; index < length; ++index)
-        rest.push_back(iterated.at(static_cast<double>(index)));
-    return JsonValue::from_array(std::move(rest));
-}
-
-template <typename T> struct JsonEntryNullable;
-template <typename T> struct JsonEntryNullable<Nullable<T>> {
-    using Value = T;
-};
-
-/** A parsed entry read as the field type a closed record declares; an entry
- * holding another type throws TypeError rather than reading as a coercion. */
-template <typename T> [[nodiscard]] T json_entry_as(const JsonValue& value) {
-    if constexpr (IsNullable<T>::value) {
-        if (value.is_null() || value.is_undefined())
-            return T{};
-        return T{json_entry_as<typename JsonEntryNullable<T>::Value>(value)};
-    } else {
-        if constexpr (std::is_same_v<T, bool>) {
-            if (value.is_boolean())
-                return value.truthy();
-        } else if constexpr (std::is_same_v<T, double>) {
-            if (value.is_number())
-                return value.to_number();
-        } else {
-            static_assert(std::is_same_v<T, std::string>, "Unsupported typed entry.");
-            if (value.is_string())
-                return value.string_value();
-        }
-        std::rethrow_exception(
-            make_error("TypeError", "Record entry does not hold its field's declared type."));
-    }
-}
-
-/** A closed record's field viewed through an open record of parsed values:
- * reads convert the entry (an absent one reads as undefined), writes store
- * the value as a parsed entry. */
-template <typename T>
-[[nodiscard]] auto json_entry_accessor(Map<std::string, JsonValue> record, std::string key) {
-    using Entry = std::tuple<Map<std::string, JsonValue>, std::string>;
-    auto entry = Entry{std::move(record), std::move(key)};
-    return AccessorClosures{
-        make_closure(entry,
-                     [](Entry& view) -> T {
-                         const auto found = std::get<0>(view).get(std::get<1>(view));
-                         return json_entry_as<T>(found.has_value() ? *found : JsonValue{});
-                     }),
-        make_closure(entry, [](Entry& view, T value) {
-            std::get<0>(view).set(std::get<1>(view), json_value(value));
-        })};
-}
-
 /** A dynamic value a `DOMString?` attribute stores (`textContent`): null and undefined are empty. */
 [[nodiscard]] inline std::string nullable_dom_string(const JsonValue& value) {
     return value.is_null() || value.is_undefined() ? std::string{} : value.to_string();
-}
-
-/** A dynamic value a `[LegacyNullToEmptyString] DOMString` attribute stores (`innerText`). */
-[[nodiscard]] inline std::string legacy_null_dom_string(const JsonValue& value) {
-    return value.is_null() ? std::string{} : value.to_string();
 }
 
 /** Each typed array class a document holds as itself (`json_value`), with the clone kind it is written as. */

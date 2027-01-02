@@ -34,6 +34,8 @@ import {
 import { lowerWgslShaderProgram } from "../src/shader-ir.js";
 import { emitNativeWgslProgram } from "../src/shader-wgsl-emitter.js";
 import { discoverDevelopmentTools } from "../src/development-tools.js";
+import { composePinnedPbrVariant } from "../src/pinned-pbr-variants.js";
+import { importPinnedModule } from "../src/pinned-shader-composer.js";
 
 const tools = discoverDevelopmentTools();
 
@@ -370,6 +372,67 @@ test(
         }
     },
 );
+
+test("a velocity pass's own block stays a uniform on SDL_GPU, whatever its mesh carries", async () => {
+    const mesh = await importPinnedModule<Record<string, number>>(
+        "material/mesh-features.js",
+    );
+    const every = (...names: string[]) =>
+        names.reduce((bits, name) => bits | mesh[name]!, 0);
+    const uniforms = (wgsl: string) =>
+        [...wgsl.matchAll(/var<uniform>\s*(\w+)/g)].map((match) => match[1]!);
+    const carried = every(
+        "MSH_HAS_TANGENTS",
+        "MSH_HAS_MORPH_TARGETS",
+        "MSH_HAS_THIN_INSTANCES",
+        "MSH_HAS_INSTANCE_COLOR",
+        "MSH_HAS_VERTEX_COLOR",
+        "MSH_HAS_UV2",
+        "MSH_RECEIVE_SHADOWS",
+    );
+    for (const meshFeatures of [
+        0,
+        carried | every("MSH_HAS_SKELETON", "MSH_HAS_SKELETON_8"),
+        carried | every("MSH_VAT"),
+    ]) {
+        const { vertexWgsl } = await composePinnedPbrVariant(
+            {
+                doubleSided: false,
+                enableSpecularAA: true,
+                occlusionStrength: 0,
+            },
+            {
+                meshFeatures,
+                lightMode: 2,
+                ...(meshFeatures === 0
+                    ? {}
+                    : {
+                          shadowLights: [
+                              { lightIndex: 0, shadowType: "pcf" },
+                              { lightIndex: 1, shadowType: "esm" },
+                              { lightIndex: 2, shadowType: "csm" },
+                          ],
+                      }),
+                geometry: {
+                    attachments: ["LINEAR_VELOCITY"],
+                    emitColor: false,
+                    velocity: true,
+                },
+            },
+        );
+        const declared = uniforms(vertexWgsl);
+        assert.ok(declared.includes("gm"));
+        const kept = uniforms(
+            sdlUniformSource(
+                prepareSdlUniformAdaptation(vertexWgsl),
+                declared,
+                "velocity.vert",
+            ) ?? vertexWgsl,
+        );
+        assert.ok(kept.includes("gm"), kept.join());
+        assertUniformBufferCap(kept, "velocity.vert");
+    }
+});
 
 test("uniform adaptation admits only layout-compatible blocks and caps every stage", () => {
     const wgsl = `var<uniform> scene: Scene;
@@ -1563,5 +1626,47 @@ fn sampleViewDepth(uv: vec2f, level: f32) -> f32 {
             /\.sample\([^;\n]+,\s*metal::level\(level\)\)/,
             "MSL qualifies metal::level() so a parameter named level cannot shadow it",
         );
+    },
+);
+
+test(
+    "offline DXIL compilation runs in parallel and compiles identical HLSL once across directories",
+    { skip: !tools.cmake || !tools.dxc },
+    async (t) => {
+        const root = mkdtempSync(join(tmpdir(), "bblite-dxc-"));
+        t.after(() => rmSync(root, { recursive: true, force: true }));
+        const dirA = join(root, "scene-a", "upstream", "shaders");
+        const dirB = join(root, "scene-b", "upstream", "shaders");
+        mkdirSync(dirA, { recursive: true });
+        mkdirSync(dirB, { recursive: true });
+        // Identical HLSL across both scenes + one unique HLSL in scene-b.
+        const sharedHlsl =
+            "float4 main() : SV_Target0 { return float4(0.0, 0.0, 0.0, 1.0); }\n";
+        const uniqueHlsl =
+            "float4 main() : SV_Target0 { return float4(1.0, 0.0, 0.0, 1.0); }\n";
+        writeFileSync(join(dirA, "mesh.fragment.hlsl"), sharedHlsl);
+        writeFileSync(join(dirB, "mesh.fragment.hlsl"), sharedHlsl);
+        writeFileSync(join(dirB, "extra.fragment.hlsl"), uniqueHlsl);
+
+        const result = await compileOfflineShaders({
+            directories: [dirA, dirB],
+            repositoryRoot: root,
+            target: "d3d12",
+            tools: {
+                dxc: tools.dxc,
+                bbliteTint: undefined,
+                cmake: tools.cmake,
+            },
+            cold: true,
+        });
+        assert.equal(result.directoriesCompiled, 2);
+        assert.equal(result.compiled, 2);
+        assert.equal(result.reused, 1);
+        const dxilA = readFileSync(join(dirA, "mesh.fragment.dxil"));
+        const dxilB = readFileSync(join(dirB, "mesh.fragment.dxil"));
+        const dxilExtra = readFileSync(join(dirB, "extra.fragment.dxil"));
+        assert.equal(dxilA.subarray(0, 4).toString("ascii"), "DXBC");
+        assert.deepEqual(dxilA, dxilB);
+        assert.equal(dxilExtra.subarray(0, 4).toString("ascii"), "DXBC");
     },
 );

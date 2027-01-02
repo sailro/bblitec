@@ -7,13 +7,13 @@
 
 #include <bblite/runtime.hpp>
 #include <bblite/upstream/render_capabilities.hpp>
-#if BBLITE_RECT_AREA_EMISSION
 #include <bblite/pal_image.hpp>
-#endif
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -35,15 +35,26 @@ std::vector<std::uint16_t> decode_rgbd(const TextureData& texture_data, int& wid
 std::vector<std::uint16_t> decode_rgbd_cube_face(const TextureData& texture_data, int& width,
                                                  int& height);
 
-/**
- * Whether the compiled environment carries a complete specular cube: a
- * nonzero extent and mip count, and one face per (mip, face) cell. Moved
- * verbatim from the two scene renderers' upload paths; what each backend
- * does WITHOUT one stays deliberately its own (SDL uploads fallback faces,
- * Dawn keeps its startup fallback cube).
- */
+/** An environment's compiled RGBA16F BRDF LUT, refused when it is not its square extent. */
+std::span<const std::uint8_t> compiled_brdf_lut_texels(const EnvironmentState& environment);
+
+/** One compiled RGBA16F cube face, refused when it is not `extent` texels square. */
+std::span<const std::uint8_t> compiled_cube_face_texels(const TextureData& face,
+                                                        std::uint32_t extent);
+
+/** A cube's six images, black texels for a face without bytes; they share one extent. */
+std::array<DecodedImage, 6> decode_cube_faces(const std::array<TextureData, 6>* faces);
+
+/** Refuses an environment without a complete DDS skybox payload. */
+void require_dds_skybox(const SceneBackground& background);
+
 #endif
 
+/**
+ * Whether the compiled environment carries a complete specular cube: a
+ * nonzero extent and mip count, and one face per (mip, face) cell. Without
+ * one, a scene's cube is a black stand-in.
+ */
 bool environment_cube_present(const EnvironmentState& environment);
 
 /**
@@ -54,12 +65,12 @@ bool environment_cube_present(const EnvironmentState& environment);
  * own upload; rgba16f texels at 8 bytes each, as the parser promised.
  */
 template <typename Visit>
-inline void for_each_dds_skybox_level(const EnvironmentState& environment, const Visit& visit) {
-    const TextureData& data = environment.skybox_texture;
-    std::size_t offset = environment.skybox_data_offset;
+inline void for_each_dds_skybox_level(const SceneBackground& background, const Visit& visit) {
+    const TextureData& data = background.skybox_texture;
+    std::size_t offset = background.skybox_data_offset;
     for (std::uint32_t face = 0; face < 6; ++face) {
-        for (std::uint32_t mip = 0; mip < environment.skybox_mip_count; ++mip) {
-            const std::uint32_t size = std::max(environment.skybox_width >> mip, 1u);
+        for (std::uint32_t mip = 0; mip < background.skybox_mip_count; ++mip) {
+            const std::uint32_t size = std::max(background.skybox_width >> mip, 1u);
             const std::size_t byte_size = static_cast<std::size_t>(size) * size * 8;
             if (offset + byte_size > data.bytes.size()) {
                 throw std::runtime_error("DDS skybox pixel data is truncated.");
@@ -101,12 +112,14 @@ inline void for_each_area_light_image_level(const AreaLightImage& image, const D
         offset += static_cast<std::size_t>(extent) * extent;
     }
 }
+#endif
 
+#if BBLITE_RECT_AREA_EMISSION || BBLITE_LOCAL_CUBEMAP
 /**
  * A backend's per-device cache of what it built from a shared runtime
- * source (a processed area light image, a scene's emission snapshot), keyed
- * by the source's identity: an entry only the backend still holds belongs
- * to no scene and is released.
+ * source (a processed area light image, a scene's emission snapshot, a local
+ * cubemap), keyed by the source's identity: an entry only the backend still
+ * holds belongs to no scene or material and is released.
  */
 template <typename Entry, typename Release>
 inline void prune_unshared_sources(std::vector<std::unique_ptr<Entry>>& cache,

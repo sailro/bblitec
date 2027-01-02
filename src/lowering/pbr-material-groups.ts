@@ -13,16 +13,14 @@ import {
 } from "./pinned-numeric-lowerer.js";
 import { lowerRebuildTransaction } from "./pbr-transmission-transaction.js";
 
-import {
-    lowerMaterialPublication,
-    materialPublicationTransport,
-} from "./material-publication.js";
+import { lowerMaterialPublication } from "./material-publication.js";
 import { recordAt } from "../compiler/record-access.js";
 import { finalReturn } from "../compiler/loop-control.js";
 import {
     conditionalExpression,
     sameSource,
     selectionArms,
+    soleDeclaration,
 } from "../compiler/syntax.js";
 import { lowerPinnedFunction } from "./pinned-function-lowerer.js";
 import { meshTangentFeatureCall } from "./mesh-attribute-features.js";
@@ -63,6 +61,8 @@ export function lowerPbrMaterialGroups(
     gltfSceneHooks = true,
     thinBindings = false,
     pbrMaterials = true,
+    nodeMaterials = false,
+    rebuilds = false,
 ): string {
     const groupFunction = context.functionDeclaration(
         materialGroupModule,
@@ -170,7 +170,12 @@ export function lowerPbrMaterialGroups(
                         );
                         return [
                             `${depth}const auto outputs = capture_material_outputs(scene, group->meshes);`,
-                            `${depth}if (build == 1) build_pbr_material_group(scene, group->meshes);`,
+                            `${depth}if (build == 1) {`,
+                            `${depth}    build_pbr_material_group(scene, group->meshes);`,
+                            `${depth}    compose_pbr_group(scene, *group);`,
+                            `${depth}} else if (build == 2) {`,
+                            `${depth}    compose_standard_fog(*scene.state);`,
+                            `${depth}}`,
                         ];
                     }
                     if (ts.isIfStatement(node)) {
@@ -251,11 +256,8 @@ export function lowerPbrMaterialGroups(
                 return undefined;
             },
             statement(node, lowerer, indent) {
-                if (
-                    ts.isVariableStatement(node) &&
-                    node.declarationList.declarations.length === 1
-                ) {
-                    const variable = node.declarationList.declarations[0]!;
+                const variable = soleDeclaration(node);
+                if (variable) {
                     if (
                         ts.isIdentifier(variable.name) &&
                         variable.initializer &&
@@ -329,11 +331,8 @@ export function lowerPbrMaterialGroups(
             return undefined;
         },
         statement(node, lowerer, indent) {
-            if (
-                ts.isVariableStatement(node) &&
-                node.declarationList.declarations.length === 1
-            ) {
-                const variable = node.declarationList.declarations[0]!;
+            const variable = soleDeclaration(node);
+            if (variable) {
                 if (
                     ts.isIdentifier(variable.name) &&
                     variable.initializer &&
@@ -490,32 +489,9 @@ export function lowerPbrMaterialGroups(
         },
     );
     return `${gltfSceneHooks ? "" : lowerRebuildTransaction(context, "run_pbr_rebuild_transaction")}
-${lowerMaterialPublication(context, thinBindings)}
-${materialPublicationTransport()}
+${lowerMaterialPublication(context, thinBindings, nodeMaterials)}
 // ${context.provenance(sceneModule, "joinMaterialGroup")}
 void process_pbr_material_swaps(Scene& scene);
-bool pbr_mesh_list_contains(const std::vector<MeshHandle>& meshes, MeshHandle mesh) {
-    return std::any_of(meshes.begin(), meshes.end(), [mesh](MeshHandle value) { return value == mesh; });
-}
-const MaterialRecord* pbr_mesh_material(const Scene& scene, MeshHandle mesh) {
-    const auto material = ${recordAt("scene.engine->meshes", "mesh")}.material;
-    return material.value < scene.engine->materials.size() ? &${recordAt("scene.engine->materials", "material")} : nullptr;
-}
-std::uint64_t source_material_group_key(const MaterialRecord& material) {
-    return material.source_pbr_group_builder ? 1 : material.source_group_builder;
-}
-std::shared_ptr<SourceMaterialGroupState> material_group_map_get(const SourceMaterialGroups& groups, std::uint64_t builder) {
-    const auto found = groups.get(builder);
-    return found ? *found : nullptr;
-}
-std::shared_ptr<SourceMaterialGroupState> scene_material_group(const Scene& scene, std::uint64_t builder) {
-    return scene.state->source_material_groups ? material_group_map_get(*scene.state->source_material_groups, builder) : nullptr;
-}
-void store_scene_material_group(Scene& scene, std::uint64_t builder, const std::shared_ptr<SourceMaterialGroupState>& group) {
-    if (!scene.state->source_material_groups) scene.state->source_material_groups = std::make_shared<SourceMaterialGroups>();
-    scene.state->source_material_groups->set(builder, group);
-    if (builder == 1) scene.state->pbr_material_group = group;
-}
 void complete_scene_material_group(Scene& scene, MaterialHandle material) {
     const auto group = scene_material_group(scene, source_material_group_key(${recordAt("scene.engine->materials", "material")}));
     if (group) {
@@ -524,6 +500,22 @@ void complete_scene_material_group(Scene& scene, MaterialHandle material) {
         group->rebuild_ready = true;
         group->own_build_published = true;
     }
+}
+${
+    rebuilds
+        ? `/** \`geometryContext._b\`, once \`rebuildMaterial\` asks for it. */
+void note_composed_pbr_variants(const Scene& scene, SourceMaterialGroupState& group) {
+    group.composed_variants.clear();
+    if (!scene.engine->pbr_rebuild_checks) return;
+    for (const auto mesh : group.meshes)
+        if (const auto variant = pal::composed_pbr_variant(scene, mesh)) group.composed_variants.push_back(*variant);
+}
+`
+        : ""
+}/** What the group's build closes over beside its widening. */
+void compose_pbr_group(Scene& scene, SourceMaterialGroupState& group) {
+    compose_pbr_environment(*scene.state);
+${rebuilds ? "    note_composed_pbr_variants(scene, group);" : "    static_cast<void>(group);"}
 }
 ${lowerPbrLazyCaps(context, pbrMaterials)}
 ${lowerPbrGroupBuild(context, gltfSceneHooks)}
@@ -555,6 +547,61 @@ ${finish}
     if (scene.state->material_group_rebuild_pending || scene.topology_rebuild_pending) rebuild_scene_renderables(scene);
 }
 ${lowerPbrGroupUpdates(context)}
+${rebuilds ? lowerPbrMeshRebuilds(context) : ""}`;
+}
+
+/**
+ * `rebuildMaterial` of PBR meshes of a built scene: `_pbrRebuildsComposed`
+ * decides between a rebuild through the group's closure, which keeps the
+ * environment and tone mapping it closed over, and one of the group. The
+ * first call only loads that check and rebuilds the group.
+ */
+function lowerPbrMeshRebuilds(context: LoweringContext): string {
+    const module = "src/material/pbr/pbr-built-variant.ts";
+    const { declaration } = context.functionDeclaration(
+        module,
+        "_pbrRebuildsComposed",
+    );
+    const refused = context.findNodes(
+        declaration,
+        (node): node is ts.IfStatement =>
+            ts.isIfStatement(node) &&
+            context.expressionMatchesShape(
+                node.expression,
+                "!group?.r || !group.includes(mesh) || mesh.thinInstances || mesh._runtimeThinBuild || mat!._transmissive",
+            ),
+    );
+    if (refused.length !== 1)
+        context.contractError(
+            declaration,
+            "Expected the PBR meshes a rebuild takes with their group.",
+        );
+    return `// ${context.provenance(module, "_pbrRebuildsComposed")}
+bool pbr_rebuilds_composed(const Scene& scene, const std::vector<MeshHandle>& meshes) {
+    const auto group = scene.state->pbr_material_group;
+    return group && group->rebuild_ready && std::ranges::all_of(meshes, [&](MeshHandle mesh) {
+        const auto& record = ${recordAt("scene.engine->meshes", "mesh")};
+        const auto* material = pbr_mesh_material(scene, mesh);
+        if (!pbr_mesh_list_contains(group->meshes, mesh) || record.thin_instances || !material || material->source_transmissive) return false;
+        const auto variant = pal::composed_pbr_variant(scene, mesh);
+        return variant && std::ranges::find(group->composed_variants, *variant) != group->composed_variants.end();
+    });
+}
+// ${context.provenance("src/material/material-rebuild.ts", "rebuildMaterialRenderables")}
+void rebuild_pbr_meshes(Scene& scene, const std::vector<MeshHandle>& meshes) {
+    if (scene.engine->pbr_rebuild_checks) {
+        if (pbr_rebuilds_composed(scene, meshes)) return;
+    } else {
+        scene.engine->pbr_rebuild_checks = true;
+        for (const auto& registered : scene.engine->scenes())
+            if (registered && registered->state->pbr_material_group)
+                note_composed_pbr_variants(*registered, *registered->state->pbr_material_group);
+    }
+    std::vector<PbrPendingGroupBuild> builds;
+    builds.reserve(meshes.size());
+    for (const auto mesh : meshes) builds.push_back({mesh, std::nullopt});
+    dispatch_pbr_runtime_builds(scene, builds, {});
+}
 `;
 }
 
@@ -774,6 +821,7 @@ void recover_pbr_material_groups(Scene& scene) {
     const auto group = scene.state->pbr_material_group;
     if (!group || group->meshes.empty()) return;
     const std::optional<PbrLazyWidening> widening = pbr_group_build_widening(scene, group->meshes);
+    compose_pbr_group(scene, *group);
 ${lowerPinnedBody(recovery.file, [wideningPublicationGuard(context, recovery.declaration)], { bindings: new Map(wideningPublication), calls: new Map() })}
 }
 `;
@@ -965,17 +1013,6 @@ function lowerPbrLazyCaps(
     const capsMissCpp = applies.expression(predicate.left);
     const missesBody = lowerMissesLightPath(context, widening.declaration);
     return `${needs}
-${
-    pbrMaterials
-        ? `
-// The mesh's \`_gpu.tangentBuffer\` port; a mesh with no geometry has none.
-bool pbr_mesh_has_tangents(const Scene& scene, MeshHandle mesh) {
-    const auto geometry = ${recordAt("scene.engine->meshes", "mesh")}.geometry;
-    return geometry != invalid_handle && scene.engine->geometries.at(geometry).has_tangents;
-}
-`
-        : ""
-}
 // ${context.provenance(module, "_lazyPbrCaps")}
 double pbr_lazy_caps(const Scene& scene, MeshHandle mesh) {
 ${read}
@@ -1383,11 +1420,8 @@ function lowerPbrGroupUpdates(context: LoweringContext): string {
                     : "";
             },
             statement(statement, _lowerer, indent) {
-                if (
-                    ts.isVariableStatement(statement) &&
-                    statement.declarationList.declarations.length === 1
-                ) {
-                    const variable = statement.declarationList.declarations[0]!;
+                const variable = soleDeclaration(statement);
+                if (variable) {
                     if (
                         !ts.isIdentifier(variable.name) ||
                         !variable.initializer
@@ -1523,7 +1557,6 @@ ${lowerPbrGroupRebuildBody(context)}
     if (reconcile && !rearmed && !aborted) scene.state->material_group_rebuild_pending = false;
 }
 
-struct PbrPendingGroupBuild { MeshHandle mesh; std::optional<MaterialHandle> material; };
 ${lowerPbrRuntimeDispatch(context)}
 void process_pbr_material_swaps(Scene& scene) {
     std::vector<PbrPendingGroupBuild> first_builds, runtime_builds;
@@ -1578,9 +1611,8 @@ function lowerPbrGroupReconciliation(context: LoweringContext): string {
                 },
                 statement(node, _numeric, depth) {
                     if (ts.isVariableStatement(node)) {
-                        const variable = node.declarationList.declarations[0];
+                        const variable = soleDeclaration(node);
                         if (
-                            node.declarationList.declarations.length !== 1 ||
                             !variable ||
                             !ts.isIdentifier(variable.name) ||
                             !variable.initializer
@@ -1933,6 +1965,9 @@ function lowerPbrGroupRebuildBody(context: LoweringContext): string {
         const auto rebuilt = run_pbr_rebuild_transaction(scene, group_meshes, build_pbr_material_group);
         if (!rebuilt) { aborted = true; return; }
         widening = *rebuilt;
+        compose_pbr_group(scene, *group);
+    } else if (builder == 2) {
+        compose_standard_fog(*scene.state);
     }
     group->rebuild_ready = true;
 ${lowerPinnedBody(file, [wideningGuard], scope)}
@@ -2260,15 +2295,7 @@ function lowerPbrRuntimeDispatch(context: LoweringContext): string {
             },
         },
     );
-    return `struct SourceRuntimeGroupBuild { MeshHandle mesh; std::uint64_t builder; bool full; };
-bool runtime_full_rebuild_pending(const std::vector<SourceRuntimeGroupBuild>& pending) {
-    return std::any_of(pending.begin(), pending.end(), [](const SourceRuntimeGroupBuild& build) {return build.full;});
-}
-double source_group_mesh_index(const std::vector<MeshHandle>& meshes, MeshHandle mesh) {
-    const auto found = std::find_if(meshes.begin(), meshes.end(), [mesh](MeshHandle candidate) {return candidate == mesh;});
-    return found == meshes.end() ? -1.0 : static_cast<double>(found - meshes.begin());
-}
-std::shared_ptr<SourceMaterialGroupState> move_runtime_mesh_to_group(Scene& scene, std::uint64_t builder, MeshHandle mesh) {
+    return `std::shared_ptr<SourceMaterialGroupState> move_runtime_mesh_to_group(Scene& scene, std::uint64_t builder, MeshHandle mesh) {
 ${lower(move.file, moveBody)}
     return target;
 }
@@ -2304,6 +2331,7 @@ void dispatch_pbr_runtime_builds(Scene& scene, const std::vector<PbrPendingGroup
             const auto group = scene_material_group(scene, builder);
             const auto outputs = capture_material_outputs(scene, {mesh});
             if (builder == 1) build_pbr_material_group(scene, {mesh});
+            else if (builder == 2) compose_standard_fog(*scene.state);
             publish_runtime_material_outputs(scene, mesh, group, outputs);
             group->rebuild_ready = true;
         }

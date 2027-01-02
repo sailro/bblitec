@@ -12,8 +12,9 @@ import type ts from "typescript";
 import {
     bakeCanvasReadback,
     canvasReadbackProducer,
+    type CanvasReadbackContext,
+    type ReadbackOperand,
 } from "../compiler/canvas-readback.js";
-import type { Value } from "../compiler/types.js";
 import {
     directCalls,
     dropUncalledDeclarations,
@@ -69,25 +70,19 @@ export function bakeCanvasReadbackCalls(
     );
     // An argument as the bake reads it: the engine, or data generation
     // knows; any other the bake's closed exported data function reads.
-    const argumentValue = (argument: IrExpression): Value => {
+    const argumentValue = (argument: IrExpression): ReadbackOperand => {
         if (engineHandleKind(argument.type) === "engine")
-            return { kind: "engine", cpp: "" };
-        const known = generationValue(argument);
-        return typeof known === "string"
-            ? { kind: "string", cpp: "", staticString: known }
-            : typeof known === "number"
-              ? { kind: "number", cpp: "", staticNumber: known }
-              : typeof known === "boolean"
-                ? { kind: "boolean", cpp: "", staticBoolean: known }
-                : known !== UNKNOWN_AT_GENERATION &&
-                    known !== undefined &&
-                    known !== null
-                  ? { kind: "data", cpp: "", staticJson: known }
-                  : { kind: "data", cpp: "" };
+            return { kind: "engine" };
+        const value = generationValue(argument);
+        return value === UNKNOWN_AT_GENERATION ||
+            value === undefined ||
+            value === null
+            ? { kind: "unknown" }
+            : { kind: "known", value };
     };
-    const context = {
+    const context: CanvasReadbackContext = {
         checker,
-        options: options as never,
+        options,
         userFunctions: {
             invocationFor: (owner: ts.Node) => {
                 const fn = byDeclaration.get(owner);
@@ -110,7 +105,7 @@ export function bakeCanvasReadbackCalls(
         },
         canvasReadbackFunctions: producers,
         fail: (node: ts.Node, message: string): never => refuse(node, message),
-    } as unknown as Parameters<typeof canvasReadbackProducer>[0];
+    };
     const owners = new Map<IrFunction, IrLocal>();
     for (const fn of program.functions)
         rewriteFunction(fn, (expression) => {
@@ -146,8 +141,8 @@ export function bakeCanvasReadbackCalls(
 
 /**
  * Erases what a baked readback's canvas drew natively: each statement
- * calling its 2D context or storing to it, each `close()` of an image, a
- * branch on a read that runs no code left empty, and a local only such
+ * calling its 2D context or storing to it, each `close()` of an image it
+ * drew, a branch on a read that runs no code left empty, and a local only such
  * statements read, declared with an awaited call of a pure image loader
  * (`pureLoader`).
  */
@@ -164,10 +159,19 @@ function eraseBakedDraws(fn: IrFunction, context2d: IrLocal): void {
         const held = target && unview(target);
         return held?.kind === "local" && held.local === context2d;
     };
-    const closes = (value: IrExpression): boolean =>
-        value.kind === "call" &&
-        value.callee.kind === "intrinsic" &&
-        value.callee.name === "ImageBitmap.prototype.close";
+    /** The local an image `close()` is called on; undefined for another value. */
+    const closed = (value: IrExpression): IrLocal | undefined => {
+        const image =
+            value.kind === "call" &&
+            value.callee.kind === "intrinsic" &&
+            value.callee.name === "ImageBitmap.prototype.close" &&
+            value.callee.receiver
+                ? unview(value.callee.receiver)
+                : undefined;
+        return image?.kind === "local" ? image.local : undefined;
+    };
+    // The images the canvas drew: what its erased calls take.
+    const drawn = new Set<IrLocal>();
     const reads = (local: IrLocal): number => {
         let count = 0;
         walkFunction(fn, (expression) => {
@@ -179,12 +183,18 @@ function eraseBakedDraws(fn: IrFunction, context2d: IrLocal): void {
     for (let changed = true; changed;) {
         changed = false;
         rewriteBlocks(fn.body, (statement) => {
-            if (
-                statement.kind === "expression" &&
-                (onContext(statement.value) || closes(statement.value))
-            ) {
-                changed = true;
-                return null;
+            if (statement.kind === "expression") {
+                const image = closed(statement.value);
+                const draws = onContext(statement.value);
+                if (draws && statement.value.kind === "call")
+                    for (const { value } of statement.value.arguments) {
+                        const taken = unview(value);
+                        if (taken.kind === "local") drawn.add(taken.local);
+                    }
+                if (draws || (image && drawn.has(image))) {
+                    changed = true;
+                    return null;
+                }
             }
             if (
                 statement.kind === "if" &&

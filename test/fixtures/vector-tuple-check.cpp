@@ -54,17 +54,17 @@ void set_scene_clip_plane(Scene& scene, Vec4 plane) {
     assert(plane.y == static_cast<float>(pass + 4));
     assert(plane.z == static_cast<float>(pass + 5));
     assert(plane.w == static_cast<float>(pass + 6));
-    assert(scene.clear_color.r == static_cast<float>(pass + 10));
-    assert(scene.clear_color.g == static_cast<float>(pass + 20));
-    assert(scene.clear_color.b == static_cast<float>(pass + 30));
-    assert(scene.clear_color.a == static_cast<float>(pass + 40));
+    assert(scene.clear_color[0] == static_cast<double>(pass + 10));
+    assert(scene.clear_color[1] == static_cast<double>(pass + 20));
+    assert(scene.clear_color[2] == static_cast<double>(pass + 30));
+    assert(scene.clear_color[3] == static_cast<double>(pass + 40));
 }
 MaterialHandle create_standard_material(Engine& engine) {
     const auto index = static_cast<std::uint32_t>(engine.materials.size());
     engine.materials.emplace_back();
     return {index};
 }
-LightHandle create_hemispheric_light(Engine& engine, Vec3 direction, double intensity) {
+LightHandle create_hemispheric_light(Engine& engine, Vec3d direction, double intensity) {
     assert(direction.x == 4 && direction.y == 5 && direction.z == 6 && intensity == 1);
     assert(engine.materials.size() == lights + 1);
     const auto& color = engine.materials.back().diffuse_color;

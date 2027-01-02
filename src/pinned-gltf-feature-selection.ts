@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "./compiler/syntax.js";
 import type { JsonObject } from "./json-fields.js";
 import { gltfFeatureModules, pinnedGltfFeatureId } from "./gltf-mesh-plan.js";
 import {
@@ -6,6 +7,7 @@ import {
     sharedPinnedContext,
     unexportedDeclarationText,
 } from "./lowering/context.js";
+import { gltfFeatureRegistry } from "./lowering/gltf/feature-registry.js";
 import {
     createJavaScriptFunction,
     stripAsyncAndAwait,
@@ -21,48 +23,21 @@ export function pinnedGltfThinInstanceSelection(
 ): GltfFeatureSelection {
     if (!source && thinInstances) return thinInstances;
     const context: LoweringContext = source ?? sharedPinnedContext();
-    const module = "src/loader-gltf/gltf-feature-registry.ts";
-    const file = context.sourceFile(module);
-    const registry = context.variableInitializer(file, "_features");
-    if (!ts.isArrayLiteralExpression(registry))
-        context.contractError(registry, "Expected the glTF feature registry.");
-    const rows = registry.elements.filter(
-        (row) =>
-            context.findNodes(
-                row,
-                (node): node is ts.CallExpression =>
-                    ts.isCallExpression(node) &&
-                    node.expression.kind === ts.SyntaxKind.ImportKeyword &&
-                    node.arguments.length === 1 &&
-                    ts.isStringLiteralLike(node.arguments[0]!) &&
-                    context.store.resolveImport(
-                        module,
-                        node.arguments[0].text,
-                    ) === gltfFeatureModules.gpuInstancing,
-            ).length > 0,
+    const { module, file, rows } = gltfFeatureRegistry(context);
+    const [row, repeated] = rows.filter(
+        (candidate) => candidate.module === gltfFeatureModules.gpuInstancing,
     );
-    const row = rows[0];
-    if (
-        rows.length !== 1 ||
-        !row ||
-        !ts.isArrayLiteralExpression(row) ||
-        row.elements.length !== 2
-    )
+    if (!row || repeated)
         context.contractError(
-            registry,
+            repeated?.row ?? file,
             "Expected one glTF thin-instance registry row.",
         );
-    const trigger = row.elements[0]!;
+    const { trigger } = row;
     if (!ts.isStringLiteralLike(trigger))
         context.contractError(
             trigger,
             "Expected the pinned glTF thin-instance extension trigger.",
         );
-    context.assertExpressionShape(
-        row.elements[1]!,
-        '() => import("./gltf-feature-gpu-instancing.js")',
-        "glTF thin-instance feature loader",
-    );
     const id = pinnedGltfFeatureId(context, gltfFeatureModules.gpuInstancing);
     const loaderModule = "src/loader-gltf/load-gltf.ts";
     const loader = context.sourceFile(loaderModule);
@@ -81,13 +56,11 @@ export function pinnedGltfThinInstanceSelection(
             ),
     );
     const features = statements[discovery + 1];
+    const declared = soleDeclaration(features);
     if (
+        !declared ||
         discovery < 0 ||
-        !features ||
-        !ts.isVariableStatement(features) ||
-        features.declarationList.declarations.length !== 1 ||
-        features.declarationList.declarations[0]!.name.getText(loader) !==
-            "features"
+        declared.name.getText(loader) !== "features"
     )
         context.contractError(
             load,

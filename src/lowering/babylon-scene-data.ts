@@ -6,11 +6,10 @@ import {
 } from "./pinned-body-lowerer.js";
 import { opaqueElement, type PinnedBinding } from "./pinned-numeric-lowerer.js";
 import { recordAt } from "../compiler/record-access.js";
-import { bindingElementKey } from "../compiler/syntax.js";
+import { bindingElementKey, soleDeclaration } from "../compiler/syntax.js";
 
 export function lowerBabylonSceneData(
     context: LoweringContext,
-    lightMeshLists: boolean,
     cameras: boolean,
 ): string {
     const module = "src/loader-babylon/load-babylon.ts";
@@ -109,7 +108,7 @@ export function lowerBabylonSceneData(
                             lowerer.expression(property.initializer),
                         );
                     }
-                    return `Color4{${["r", "g", "b", "a"]
+                    return `ClearColor{${["r", "g", "b", "a"]
                         .map((name) => {
                             const value = values.get(name);
                             if (!value)
@@ -117,7 +116,7 @@ export function lowerBabylonSceneData(
                                     node,
                                     `Missing clear-color channel '${name}'.`,
                                 );
-                            return `static_cast<float>(${value})`;
+                            return value;
                         })
                         .join(", ")}}`;
                 }
@@ -236,11 +235,8 @@ export function lowerBabylonSceneData(
                 return undefined;
             },
             statement(statement, lowerer, indent) {
-                if (
-                    ts.isVariableStatement(statement) &&
-                    statement.declarationList.declarations.length === 1
-                ) {
-                    const variable = statement.declarationList.declarations[0]!;
+                const variable = soleDeclaration(statement);
+                if (variable) {
                     if (ts.isObjectBindingPattern(variable.name)) {
                         if (
                             variable.initializer &&
@@ -326,7 +322,9 @@ export function lowerBabylonSceneData(
                             [[name, { cpp: name, type: "opaque" }]],
                             statement,
                         );
-                        return [`${indent}std::optional<Color4> clearColor;`];
+                        return [
+                            `${indent}std::optional<ClearColor> clearColor;`,
+                        ];
                     }
                     if (
                         variable.initializer &&
@@ -376,7 +374,7 @@ export function lowerBabylonSceneData(
                     ];
                 if (field === "range")
                     return [
-                        `${indent}${recordAt("engine.lights", "pl")}.range = static_cast<float>(${lowerer.expression(expression.right)}.get<double>());`,
+                        `${indent}${recordAt("engine.lights", "pl")}.range = ${lowerer.expression(expression.right)}.get<double>();`,
                     ];
                 if (
                     field === "excludedMeshIds" ||
@@ -395,11 +393,9 @@ export function lowerBabylonSceneData(
                             value,
                             "Expected a light mesh-ID set.",
                         );
-                    return lightMeshLists
-                        ? [
-                              `${indent}${recordAt("engine.lights", "pl")}.${field === "excludedMeshIds" ? "excluded_meshes" : "included_meshes"} = resolve_babylon_light_meshes(${lowerer.expression(value.arguments[0]!)}, meshes_by_id, nodes);`,
-                          ]
-                        : [];
+                    return [
+                        `${indent}${recordAt("engine.lights", "pl")}.${field === "excludedMeshIds" ? "excluded_mesh_ids" : "included_mesh_ids"} = ${lowerer.expression(value.arguments[0]!)}.get<std::unordered_set<std::string>>();`,
+                    ];
                 }
                 return undefined;
             },
@@ -465,14 +461,14 @@ ${lowerPinnedBody(
 }`
         : "";
     return `// ${context.provenance(module, "loadBabylon")}
-std::optional<Color4> babylon_clear_color(const Json& document) {
+std::optional<ClearColor> babylon_clear_color(const Json& document) {
 ${clearBody}
     return clearColor;
 }
 std::array<double, 3> babylon_scene_ambient(const Json& document) {
 ${ambient}
 }
-void load_babylon_lights(Engine& engine, AssetRecord& asset, const Json& document${lightMeshLists ? ",\n    const std::unordered_map<std::string, std::vector<std::size_t>>& meshes_by_id, const std::vector<BabylonHierarchyNode>& nodes" : ""}) {
+void load_babylon_lights(Engine& engine, AssetRecord& asset, const Json& document) {
 ${lights}
 }${camera}`;
 }

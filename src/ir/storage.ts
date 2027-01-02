@@ -5,7 +5,7 @@ import {
     mayStringifyNothing,
     type Absent,
 } from "../compiler/type-facts.js";
-import { site } from "./print.js";
+import { site } from "./site.js";
 import type {
     IrExpression,
     IrLayout,
@@ -19,6 +19,7 @@ import {
     placeRepresentation,
 } from "./storage-representations.js";
 import { analyzeNativeAllocations } from "./storage-natives.js";
+import { followedArrays } from "./storage-holes.js";
 import {
     DATA_VIEW,
     classAccessor,
@@ -26,11 +27,9 @@ import {
     functionIndex,
     isArraySite,
     isDictionarySite,
-    isEntriesArraySite,
-    isIteratorSite,
-    isEntriesSite,
     isFunction,
     documentNames,
+    emptySlot,
     isJsonSite,
     isLayout,
     isMapSite,
@@ -41,19 +40,14 @@ import {
     type Allocation,
     type FlowNode,
     type ArraySite,
-    type DictionarySite,
-    type JsonSite,
-    type MapSite,
     type NativeElement,
     type NativeField,
     type SetSite,
-    type TypedSite,
     primitiveUnionMembers,
 } from "./storage-types.js";
 import { absentAt } from "./storage-absences.js";
 
 export {
-    calledFunction,
     constantIndex,
     directCallback,
     dynamicArrayCallback,
@@ -149,14 +143,14 @@ export function analyzeStorage(
     } = resolver;
     const { nodes, fields, fieldType, storedNode, storesOf } = flow;
 
-    const natives = analyzeNativeAllocations(
+    const natives = analyzeNativeAllocations({
         program,
         checker,
         flow,
         representation,
         engineObjects,
         bakedVideos,
-    );
+    });
 
     // Pre-index group members once to avoid O(N^2) scans over layouts and groups.
     const arraySitesByGroup = new Map<Allocation, ArraySite[]>();
@@ -175,37 +169,20 @@ export function analyzeStorage(
         list.push(layout);
     }
 
-    // A tuple struct's length, its literals' own where they share one.
-    const tupleLengths = new Map<number, number>();
-    for (const [root, layout] of natives.tuples) {
-        const sizes = new Set(
-            (arraySitesByGroup.get(root) ?? []).map((member) => {
-                const node = member.node;
-                return ts.isArrayLiteralExpression(node)
-                    ? node.elements.length
-                    : layout.fields.length;
-            }),
-        );
-        tupleLengths.set(
-            layout.id,
-            sizes.size === 1 ? [...sizes][0]! : layout.fields.length,
-        );
-    }
-    const arrayIds = new Map<
-        ArraySite | MapSite | SetSite | DictionarySite | TypedSite | JsonSite,
-        number
+    // The lengths of a tuple struct's literals, the shortest and the longest.
+    const tupleLengths = new Map<
+        number,
+        { readonly shortest: number; readonly longest: number }
     >();
-    for (const root of new Set(natives.groups.values()))
-        if (
-            !isLayout(root) &&
-            !isFunction(root) &&
-            !isPromiseSite(root) &&
-            !(isSetSite(root) && root.keys) &&
-            !isEntriesArraySite(root) &&
-            !isIteratorSite(root) &&
-            !isEntriesSite(root)
-        )
-            arrayIds.set(root, arrayIds.size);
+    for (const [root, layout] of natives.tuples) {
+        const sizes = (arraySitesByGroup.get(root) ?? [root]).map((each) =>
+            natives.tupleLengths.get(each)!,
+        );
+        tupleLengths.set(layout.id, {
+            shortest: Math.min(...sizes),
+            longest: Math.max(...sizes),
+        });
+    }
     /**
      * The absent value a struct or tuple group's field admits, across its
      * layouts: what their fields' types say, a literal's its first value's,
@@ -293,13 +270,11 @@ export function analyzeStorage(
                       : isTypedSite(root)
                         ? {
                               kind: "typed-numbers",
-                              id: arrayIds.get(root)!,
                               type: root.type,
                           }
                         : isDictionarySite(root)
                           ? {
                                 kind: "typed-dictionary",
-                                id: arrayIds.get(root)!,
                                 value: elementRepresentation(
                                     natives.elements.get(root)!,
                                 ),
@@ -307,7 +282,6 @@ export function analyzeStorage(
                           : isSetSite(root)
                             ? {
                                   kind: "typed-set",
-                                  id: arrayIds.get(root)!,
                                   key: elementRepresentation(
                                       natives.elements.get(root)!,
                                   ),
@@ -315,7 +289,6 @@ export function analyzeStorage(
                             : isMapSite(root)
                               ? {
                                     kind: "typed-map",
-                                    id: arrayIds.get(root)!,
                                     key: root.weak
                                         ? { kind: "dynamic" }
                                         : elementRepresentation(
@@ -335,7 +308,6 @@ export function analyzeStorage(
                               : isArraySite(root)
                                 ? {
                                       kind: "typed-array",
-                                      id: arrayIds.get(root)!,
                                       element: elementRepresentation(
                                           natives.elements.get(root)!,
                                       ),
@@ -420,6 +392,16 @@ export function analyzeStorage(
     return {
         libraryClass,
         lenient,
+        lenientLocal: (local) => flow.numericLocals.has(local),
+        unread: (local) => !local.reassigned && !flow.readLocals.has(local),
+        dense: (value) => {
+            const arrays = followedArrays(flow.nodes.get(value));
+            return (
+                arrays?.every((site) => flow.emptySlots.dense.has(site)) ??
+                false
+            );
+        },
+        shortens: (callback) => flow.emptySlots.shortening.has(callback),
         settled,
         calledOnly: (local) => natives.calledLocals.has(local),
         instances: (cls) => {
@@ -428,6 +410,7 @@ export function analyzeStorage(
         },
         nativeStructs: () =>
             [...natives.structFields].map(([root, slots]) => {
+                const lengths = tupleLengths.get(root.id);
                 const groupLayouts = layoutsByGroup.get(root) ?? [];
                 const literalOnly =
                     groupLayouts.length > 0 &&
@@ -436,18 +419,17 @@ export function analyzeStorage(
                     id: root.id,
                     absent: natives.absents.get(root) ?? "none",
                     ...(literalOnly ? { literalOnly: true as const } : {}),
-                    ...(natives.keyedRoots.has(root) &&
-                    !tupleLengths.has(root.id)
+                    ...(natives.keyedRoots.has(root) && !lengths
                         ? { keyed: true as const }
                         : {}),
                     ...(natives.frozenRoots.has(root)
                         ? { frozen: true as const }
                         : {}),
-                    ...(tupleLengths.has(root.id)
-                        ? { length: tupleLengths.get(root.id)! }
-                        : {}),
-                    fields: slots.map((slot) => {
-                        const unset = natives.lacked(groupLayouts, slot.name);
+                    ...(lengths ? { length: lengths.longest } : {}),
+                    fields: slots.map((slot, index) => {
+                        const unset = lengths
+                            ? index >= lengths.shortest
+                            : natives.lacked(groupLayouts, slot.name);
                         return {
                             name: slot.name,
                             ...(unset ? { unset: true as const } : {}),
@@ -544,6 +526,14 @@ export function analyzeStorage(
                 : undefined;
         },
         uncalled: (call) => natives.uncalled.has(call),
+        findsNothing: (read) => {
+            const place = storedNode(read);
+            return (
+                place !== undefined &&
+                !place.unknown &&
+                place.values.length === 0
+            );
+        },
         sealedMethod: (call) => natives.sealedMethodCalls.has(call),
         closedMethodOnly: (fn) => natives.closedMethodOnly.has(fn),
         neverCalledDynamically: (fn) => natives.neverCalledDynamically.has(fn),
@@ -630,6 +620,7 @@ export function analyzeStorage(
             );
         },
         namesField: (value, name) => documentNames(checker, value.type, name),
+        emptySlot: (value) => emptySlot(checker, value),
         holdsNoObject: (value, name) =>
             (storedNode(value)?.values ?? []).every(
                 (each) =>

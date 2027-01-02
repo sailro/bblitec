@@ -1,4 +1,5 @@
 #include <bblite/pal.hpp>
+#include <bblite/pal_offscreen.hpp>
 #include <bblite/pal_texture_texels.hpp>
 #include <bblite/runtime.hpp>
 #include <cassert>

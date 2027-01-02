@@ -11,30 +11,10 @@
 #include <optional>
 #include <vector>
 
+#include "pal_pass_camera.hpp"
 #include "pal_text_pipeline.hpp"
 
 namespace bbl::pal {
-
-/**
- * Whether the scene's text draws in its one compiler-owned scene pass: the
- * default render pass, or the scene-stage render task of the default task
- * graph a surface scene registers with. Another render or geometry task
- * would mirror the text into a pass of its own.
- */
-inline bool text_in_default_scene_pass(const Scene& scene) {
-    if (!scene.state->default_render_task)
-        return false;
-    std::size_t scene_passes = 0;
-    for (const TaskHandle handle : scene.frame_passes()) {
-        const FrameTaskRecord& task = handle_at(scene.engine->frame_tasks, handle);
-        if (task.kind == FrameTaskKind::geometry ||
-            (task.kind == FrameTaskKind::render && !task.render.scene_stages))
-            return false;
-        if (task.kind == FrameTaskKind::render)
-            ++scene_passes;
-    }
-    return !scene.has_frame_passes() || scene_passes == 1;
-}
 
 /** Validate the scene that actually owns the retained text bindings. */
 inline void validate_text_scene(const Scene& scene) {
@@ -43,17 +23,11 @@ inline void validate_text_scene(const Scene& scene) {
     if (!scene.engine || scene.camera.value >= scene.engine->cameras.size()) {
         throw std::runtime_error("Text scene bindings require an explicit camera.");
     }
-    if (!text_in_default_scene_pass(scene)) {
-        throw std::runtime_error("Text scene bindings require the scene's default pass: its own "
-                                 "render pass, or its default task graph's scene-stage task "
-                                 "beside no other render or geometry task.");
-    }
     if (!scene.meshes.empty() || !scene.splat_meshes.empty() ||
 #if BBLITE_HAS_SPRITES
         !scene.billboard_systems.empty() || !scene.depth_hosted_sprite_layers.empty() ||
 #endif
-        scene.environment.has_skybox || scene.environment.has_image_skybox ||
-        scene.environment.has_solid_skybox || scene.environment.has_ground) {
+        !scene.state->backgrounds.empty()) {
         throw std::runtime_error(
             "Text scene bindings require merged ordering for the attached non-text renderables.");
     }
@@ -68,44 +42,39 @@ inline void validate_text_scene(const Scene& scene) {
 }
 
 /**
- * The admitted default scene has only text in its transparent binding list:
- * each renderable's `DrawBinding`, from the pin's own `bind`, whose
- * `update` and `draw` the render pass task calls.
+ * The text one pass of a scene draws, its only transparent bindings: each
+ * renderable's `DrawBinding`, from the pin's own `bind`, whose `update` and
+ * `draw` the render pass task calls.
  */
 struct TextScenePass {
     std::vector<TextDrawBindingHandle> bindings;
-    /** The target the pass binds for, and the scene `renderable_version` it bound. */
-    TextSurfaceHandle target_surface;
+    /** The target the pass bound for, and the scene `renderable_version` it bound. */
     TextTargetSignature target_signature;
-    std::uint64_t renderable_version = 0;
-
-    /** Setup: bind the scene's text for the pass's target. */
-    void bind(const Scene& scene, const TextSurfaceHandle& surface,
-              const TextTargetSignature& target) {
-        target_surface = surface;
-        target_signature = target;
-        rebind(scene);
-    }
+    std::optional<std::uint64_t> renderable_version;
 
     /**
-     * render-task-base.ts `prepareRenderTaskPass`: a task rebinds the scene's
-     * renderables only when its `_renderableVersion` moved -- a registration
-     * that published more text -- and otherwise does no binding work. Each
-     * rebind is the pin's own `bind`, which keeps an already bound renderable's
-     * GPU state for the same target (`ensureGpu`).
+     * render-task-base.ts `prepareRenderTaskPass`: a pass binds the scene's
+     * renderables on its first execution, and again only when its target or
+     * the scene's `_renderableVersion` moved -- a registration that published
+     * more text; otherwise it does no binding work. Each rebind is the pin's
+     * own `bind`, which keeps an already bound renderable's GPU state for the
+     * same target (`ensureGpu`).
      */
-    void follow(const Scene& scene) {
-        if (renderable_version != scene.state->renderable_version)
-            rebind(scene);
-    }
-
-    void rebind(const Scene& scene) {
+    void follow(const Scene& scene, const TextSurfaceHandle& surface,
+                const TextTargetSignature& target) {
+        if (renderable_version == scene.state->renderable_version &&
+            target_signature.color_format == target.color_format &&
+            target_signature.depth_format == target.depth_format &&
+            target_signature.depth_compare == target.depth_compare &&
+            target_signature.sample_count == target.sample_count)
+            return;
         validate_text_scene(scene);
         std::vector<TextDrawBindingHandle> rebound;
         rebound.reserve(scene.state->text_renderables.size());
         for (const auto& renderable : scene.state->text_renderables)
-            rebound.push_back(renderable->bind(target_surface, target_signature));
+            rebound.push_back(renderable->bind(surface, target));
         bindings = std::move(rebound);
+        target_signature = target;
         renderable_version = scene.state->renderable_version;
     }
 
@@ -147,5 +116,8 @@ struct TextScenePass {
         return count;
     }
 };
+
+/** Every pass's text: a scene's own pass, and each render task mirroring its scene. */
+using TextScenePasses = PassBlocks<TextScenePass>;
 
 } // namespace bbl::pal

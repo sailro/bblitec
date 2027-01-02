@@ -4,15 +4,15 @@
 //
 // The browser side records what Babylon Lite uploaded to WebGPU. This
 // side records what our renderer would upload for the same frame: the
-// same generated `build_*_uniforms` functions the backends call, over
-// the same render plan, plus the scene model those functions read from.
+// same block writers the backends call, over the same render plan, plus
+// the scene model those writers read from.
 // Pairing the two answers "did our CPU compute the same numbers?"
 // directly, instead of by inference from a pixel residual.
 //
 // What this is NOT: an interception of the graphics API. The uniform
-// blocks here are rebuilt from (scene, engine, camera, item) rather than
-// read back from the command stream, because that is the tuple both
-// backends pass to the same builder. A backend that uploaded the right
+// blocks here are rebuilt from the scene, the engine and the draw rather
+// than read back from the command stream, because those are what both
+// backends pass to the same writer. A backend that uploaded the right
 // bytes to the wrong slot would still look correct here -- that failure
 // mode is what the SDL_GPU-versus-Dawn differential covers, so the two
 // tools are complementary and neither replaces the other.
@@ -89,7 +89,7 @@ class NodeGpuCapture;
 #include <bblite/upstream/renderer_plan.hpp>
 #if BBLITE_HAS_SPLATS
 #include <bblite/js_data.hpp>
-#include <bblite/upstream/splat_sort.hpp>
+#include "pal_gpu_splats.hpp"
 #endif
 #if BBLITE_HAS_BILLBOARDS
 // The system UBO builder, the instance layout and the pinned quad the
@@ -704,13 +704,13 @@ inline void write_material(JsonWriter& json, std::size_t index, const MaterialRe
 
     json.key("baseColorFallback");
     json.begin_array();
-    for (const std::uint8_t channel : material.base_color_fallback) {
+    for (const std::uint8_t channel : material.base_color_fallback.value_or(white_texel)) {
         json.value(static_cast<std::uint32_t>(channel));
     }
     json.end_array();
     json.key("ormFallback");
     json.begin_array();
-    for (const std::uint8_t channel : material.orm_fallback) {
+    for (const std::uint8_t channel : material.orm_fallback.value_or(white_texel)) {
         json.value(static_cast<std::uint32_t>(channel));
     }
     json.end_array();
@@ -802,7 +802,6 @@ inline void write_mesh(JsonWriter& json, std::size_t index, const MeshRecord& me
             },
             mesh.thin_instances->matrices);
     }
-    json.field("morphWeights", mesh.morph_weights.data(), 4);
     if (!mesh.morph_storage_weights.empty()) {
         json.field("morphStorageWeights", mesh.morph_storage_weights.data(),
                    mesh.morph_storage_weights.size());
@@ -836,12 +835,30 @@ inline void write_light(JsonWriter& json, std::size_t index, const LightRecord& 
     json.field("diffuseColor", light.diffuse_color);
     json.field("specularColor", light.specular_color);
     json.field("groundColor", light.ground_color);
-    json.field("includedMeshes", light.included_meshes.size());
-    json.field("excludedMeshes", light.excluded_meshes.size());
+    json.field("includedMeshIds", light.included_mesh_ids.size());
+    json.field("excludedMeshIds", light.excluded_mesh_ids.size());
     json.end_object();
 }
 
-inline void write_environment(JsonWriter& json, const EnvironmentState& environment) {
+inline void write_background(JsonWriter& json, const SceneBackground& background) {
+    json.begin_object();
+    json.field("hasGround", background.has_ground);
+    json.field("hasSkybox", background.has_skybox);
+    json.field("hasSolidSkybox", background.has_solid_skybox);
+    json.field("hasImageSkybox", background.has_image_skybox);
+    json.field("skyboxUsesEnvironment", background.skybox_environment != nullptr);
+    json.field("groundSize", background.ground_size);
+    json.field("skyboxSize", background.skybox_size);
+    json.field("imageSkyboxSize", background.image_skybox_size);
+    json.field("skyboxWidth", background.skybox_width);
+    json.field("skyboxMipCount", background.skybox_mip_count);
+    json.field("rootPosition", background.root_position);
+    json.field("primaryColor", background.primary_color);
+    json.end_object();
+}
+
+inline void write_environment(JsonWriter& json, const Scene& scene) {
+    const EnvironmentState& environment = scene.environment;
     json.begin_object();
     json.field("hasIrradiance", environment.has_irradiance);
     json.field("exposure", environment.exposure);
@@ -855,19 +872,11 @@ inline void write_environment(JsonWriter& json, const EnvironmentState& environm
     json.field("specularRgba16f", environment.specular_rgba16f);
     json.field("brdfLutWidth", environment.brdf_lut_width);
     json.field("brdfLutRgba16f", environment.brdf_lut_rgba16f);
-    json.field("hasGround", environment.has_ground);
-    json.field("hasSkybox", environment.has_skybox);
-    json.field("hasImageSkybox", environment.has_image_skybox);
-    json.field("backgroundEnabledByDefault", environment.background_enabled_by_default);
-    json.field("skyboxUsesEnvironment", environment.skybox_uses_environment);
-    json.field("groundSize", environment.ground_size);
-    json.field("skyboxSize", environment.skybox_size);
-    json.field("imageSkyboxSize", environment.image_skybox_size);
-    json.field("skyboxWidth", environment.skybox_width);
-    json.field("skyboxMipCount", environment.skybox_mip_count);
-    json.field("groundPosition", environment.ground_position);
-    json.field("skyboxPosition", environment.skybox_position);
-    json.field("primaryColor", environment.primary_color);
+    json.key("backgrounds");
+    json.begin_array();
+    for (const std::shared_ptr<const SceneBackground>& background : scene.state->backgrounds)
+        write_background(json, *background);
+    json.end_array();
     json.key("sphericalHarmonics");
     json.begin_array();
     for (const Color3& harmonic : environment.spherical_harmonics) {
@@ -883,12 +892,11 @@ inline void write_environment(JsonWriter& json, const EnvironmentState& environm
 
 /**
  * The uniform blocks one draw uploads, rebuilt through the generated
- * builders both backends call. The PBR arm is the one exception: no draw
- * uploads `PbrUniforms` any more, so its dump is the reduced base-lane
- * block documented at the arm itself.
+ * builders both backends call. A PBR draw's are the pinned blocks the
+ * `pinnedMaterialBlocks` section and the scene and lights dumps hold.
  */
 inline void write_draw_uniforms(JsonWriter& json, const Scene& scene, const Engine& engine,
-                                const CameraRecord& camera, const upstream::RenderDrawCommand& draw,
+                                const upstream::RenderDrawCommand& draw,
                                 const std::array<float, 16>& view_projection,
                                 // The pass's own factors beside its product, for a shader material
                                 // that declares one.
@@ -949,31 +957,15 @@ inline void write_draw_uniforms(JsonWriter& json, const Scene& scene, const Engi
         break;
     }
     case upstream::RenderMaterialKind::pbr:
-    default: {
-        // Reduced to the base lanes: PBR draws bind the pinned
-        // material, scene and lights blocks, so the transcribed
-        // struct now carries only the scene-and-light-derived values
-        // a diff still pairs by name (analytic light slots, camera
-        // basis, base material factors, harmonics). The option-gated
-        // extension lanes it used to mirror -- fog, transmission,
-        // texture transforms, specular, extra lights, clearcoat,
-        // sheen, iridescence, occlusion -- are pruned from the
-        // generated struct; their real values are the
-        // pinnedMaterialBlocks section below and the capture's own
-        // scene and lights dumps.
-        const upstream::PbrUniforms fragment =
-            upstream::build_pbr_uniforms(scene, engine, camera, draw.item);
-        write_uniform_block(json, "fragment", 0, "PbrUniforms", fragment);
+    default:
         break;
-    }
     }
     json.end_array();
 }
 
 inline void write_draw_list(JsonWriter& json, const char* stage,
                             const upstream::RenderDrawList& list, const Scene& scene,
-                            const Engine& engine, const CameraRecord& camera,
-                            const std::array<float, 16>& view_projection,
+                            const Engine& engine, const std::array<float, 16>& view_projection,
                             const ShaderPassMatrices& pass_matrices) {
     for (const upstream::RenderDrawCommand& draw : list.commands) {
         json.begin_object();
@@ -1016,7 +1008,7 @@ inline void write_draw_list(JsonWriter& json, const char* stage,
             const MeshRecord& mesh = handle_at(engine.meshes, draw.item.mesh);
             json.field("instanceCount", mesh.thin_instances ? mesh.thin_instances->count : 0.0);
         }
-        write_draw_uniforms(json, scene, engine, camera, draw, view_projection, pass_matrices);
+        write_draw_uniforms(json, scene, engine, draw, view_projection, pass_matrices);
         json.end_object();
     }
 }
@@ -1107,14 +1099,8 @@ inline void write_splat_list(JsonWriter& json, const Scene& scene, const Engine&
  * either mesh draw list. Capture it at that same boundary so a splat-only
  * scene reports the indexed instanced draw and the exact UBO its pass writes.
  */
-inline void
-write_splat_draw_list(JsonWriter& json, const Scene& scene, const Engine& engine,
-                      // The frame's own factors, built once by the caller: the pin's splat
-                      // UBO stores the view and the projection separately.
-                      const std::array<float, 16>& view, const std::array<float, 16>& projection,
-                      // The eye a cloud carrying harmonics builds its view direction from.
-                      [[maybe_unused]] const std::array<float, 4>& camera_position, int width,
-                      int height) {
+inline void write_splat_draw_list(JsonWriter& json, const Scene& scene, const Engine& engine,
+                                  const CameraRecord& camera, int width, int height) {
     for (const SplatMeshHandle handle : scene.splat_meshes) {
         if (handle.value >= engine.splat_meshes.size())
             continue;
@@ -1122,16 +1108,8 @@ write_splat_draw_list(JsonWriter& json, const Scene& scene, const Engine& engine
         if (splat.vertex_count == 0)
             continue;
 
-        upstream::SplatUniforms uniforms;
-        upstream::write_splat_uniforms(uniforms, upstream::build_splat_world(splat), view,
-                                       projection, static_cast<double>(width),
-                                       static_cast<double>(height), splat.texture_width,
-                                       splat.texture_height
-#if BBLITE_SPLAT_SH
-                                       ,
-                                       camera_position
-#endif
-        );
+        const upstream::SplatUniforms uniforms = splat_uniforms(
+            scene, engine, camera, splat, static_cast<double>(width), static_cast<double>(height));
 
         json.begin_object();
         json.field("stage", "transparent");
@@ -1828,7 +1806,7 @@ inline void write_render_capture(const std::string& path, const char* backend, c
 
     json.key("scene");
     json.begin_object();
-    json.field("clearColor", scene.clear_color);
+    json.field("clearColor", Color4(scene.clear_color));
     json.field("fixedDeltaMs", scene.fixed_delta_ms);
     json.field("transmissionEnabled", scene.transmission_enabled);
     json.field("materialFamilyMask", scene.material_family_mask);
@@ -1870,7 +1848,7 @@ inline void write_render_capture(const std::string& path, const char* backend, c
     json.begin_object();
     json.field("kind", camera_kind_name(camera.kind));
     json.field("position", camera.position);
-    json.field("target", camera.target);
+    json.field("target", camera_target(camera));
     json.field("alpha", camera.alpha);
     json.field("beta", camera.beta);
     json.field("radius", camera.radius);
@@ -1885,7 +1863,7 @@ inline void write_render_capture(const std::string& path, const char* backend, c
     json.end_object();
 
     json.key("environment");
-    write_environment(json, scene.environment);
+    write_environment(json, scene);
 
     json.key("lights");
     json.begin_array();
@@ -1952,13 +1930,12 @@ inline void write_render_capture(const std::string& path, const char* backend, c
     frame_pass_matrices.camera = &camera;
     frame_pass_matrices.target_width = static_cast<double>(width);
     frame_pass_matrices.target_height = static_cast<double>(height);
-    write_draw_list(json, "opaque", render_plan.draw_lists.opaque, scene, engine, camera,
-                    view_projection, frame_pass_matrices);
-    write_draw_list(json, "transparent", render_plan.draw_lists.transparent, scene, engine, camera,
+    write_draw_list(json, "opaque", render_plan.draw_lists.opaque, scene, engine, view_projection,
+                    frame_pass_matrices);
+    write_draw_list(json, "transparent", render_plan.draw_lists.transparent, scene, engine,
                     view_projection, frame_pass_matrices);
 #if BBLITE_HAS_SPLATS
-    write_splat_draw_list(json, scene, engine, frame_view, frame_projection, frame_camera_position,
-                          width, height);
+    write_splat_draw_list(json, scene, engine, camera, width, height);
 #endif
 #if BBLITE_HAS_BILLBOARDS
     write_billboard_draw_list(json, scene, engine, camera, view_projection);
@@ -1973,16 +1950,15 @@ inline void write_render_capture(const std::string& path, const char* backend, c
     // capture pairs against the browser's by size.
     FrameOptions every_background;
     every_background.background_flag = "1";
-    select_pinned_backgrounds(every_background, scene.environment)
-        .for_each([&](upstream::PinnedBackgroundArmKind kind) {
-            const upstream::PinnedBackgroundArm& arm = upstream::pinned_background_arm(kind);
-            const std::vector<std::uint8_t> block =
-                upstream::pinned_background_buffers(arm, scene).mesh_block;
-            std::vector<float> floats(block.size() / sizeof(float));
-            std::memcpy(floats.data(), block.data(), floats.size() * sizeof(float));
-            write_float_block(json, "fragment", 0, std::string(arm.fragment_stem).c_str(),
-                              floats.data(), floats.size());
-        });
+    for (const PinnedBackgroundArmBuffers& drawn :
+         pinned_background_arm_buffers(every_background, scene)) {
+        const upstream::PinnedBackgroundArm& arm = upstream::pinned_background_arm(drawn.kind);
+        const std::vector<std::uint8_t>& block = drawn.buffers.mesh_block;
+        std::vector<float> floats(block.size() / sizeof(float));
+        std::memcpy(floats.data(), block.data(), floats.size() * sizeof(float));
+        write_float_block(json, "fragment", 0, std::string(arm.fragment_stem).c_str(),
+                          floats.data(), floats.size());
+    }
 #endif
     json.end_array();
 

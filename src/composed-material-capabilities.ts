@@ -6,9 +6,7 @@
 // slot and loader flag that depends on "does this scene draw X" is a fact
 // about that composed set: which extension fragments the pin spliced (the
 // variant's fragment key) and which group-1 resources the composed stages
-// bind (their binding names). Reading both here, once, is what keeps the
-// header emitter and the activation inventory on one derivation instead of
-// a per-asset predicate re-typed beside a scene-source reach.
+// bind (their binding names).
 import { variantBindings } from "./pinned-pbr-variant-cpp.js";
 
 /** A composed stage pair, whichever family produced it. */
@@ -91,6 +89,17 @@ function bindingNames(variants: readonly ComposedStages[]): Set<string> {
     );
 }
 
+/** The optional PBR maps each composed fragment binds by one name. */
+export const PBR_MAP_BINDINGS = {
+    transmissionMap: "refractionMapTexture",
+    thicknessMap: "thicknessTexture_",
+    anisotropyMap: "anisotropyTexture_",
+    translucencyColorMap: "translucencyColorTexture_",
+    translucencyIntensityMap: "translucencyIntensityTexture_",
+} as const satisfies Partial<
+    Record<keyof ComposedMaterialCapabilities, string>
+>;
+
 /** Whether the pin spliced the named fragment into some variant. */
 function composesFragment(
     variants: readonly ComposedStages[],
@@ -119,12 +128,14 @@ export function composedMaterialCapabilities(
         bentNormal: pbrBindingNames.has("bentNormalTexture_"),
         metallicReflectanceMap: pbrBindingNames.has("metallicReflectanceMap"),
         reflectanceMap: pbrBindingNames.has("reflectanceMap"),
-        transmissionMap: pbrBindingNames.has("refractionMapTexture"),
-        thicknessMap: pbrBindingNames.has("thicknessTexture_"),
-        anisotropyMap: pbrBindingNames.has("anisotropyTexture_"),
-        translucencyColorMap: pbrBindingNames.has("translucencyColorTexture_"),
+        transmissionMap: pbrBindingNames.has(PBR_MAP_BINDINGS.transmissionMap),
+        thicknessMap: pbrBindingNames.has(PBR_MAP_BINDINGS.thicknessMap),
+        anisotropyMap: pbrBindingNames.has(PBR_MAP_BINDINGS.anisotropyMap),
+        translucencyColorMap: pbrBindingNames.has(
+            PBR_MAP_BINDINGS.translucencyColorMap,
+        ),
         translucencyIntensityMap: pbrBindingNames.has(
-            "translucencyIntensityTexture_",
+            PBR_MAP_BINDINGS.translucencyIntensityMap,
         ),
         standardBump: standardBindingNames.has("bT"),
         standardReflection: standardBindingNames.has("rT"),

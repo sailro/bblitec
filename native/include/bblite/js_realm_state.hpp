@@ -31,9 +31,12 @@ public:
     RealmScope(const RealmScope&) = delete;
     RealmScope& operator=(const RealmScope&) = delete;
     ~RealmScope() {
-        for (auto clear : realm_state.clear_scratch)
+        // Clearing a value can make another one, which is then cleared too.
+        while (!realm_state.clear_scratch.empty()) {
+            const auto clear = realm_state.clear_scratch.back();
+            realm_state.clear_scratch.pop_back();
             clear();
-        realm_state.clear_scratch.clear();
+        }
         realm_state.active = false;
     }
 

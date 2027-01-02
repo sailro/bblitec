@@ -43,7 +43,7 @@ import { withoutPinnedProvenance } from "./pinned-provenance.js";
  */
 
 export interface UniformField {
-    /** `PbrUniforms.emissive_factor`, or `buffer#18 vEmissiveColor`. */
+    /** `StandardMaterialUniforms.vEmissiveColor`, or `buffer#18 vEmissiveColor`. */
     name: string;
     values: number[];
 }
@@ -51,13 +51,10 @@ export interface UniformField {
 /**
  * How a native field lines up with the browser's uploads.
  *
- * `vec3` is not a weaker `exact`: the two sides pack their spare lane
- * differently on purpose — our generated `camera_position` carries the
- * far plane in `w` where the pin's `vEyePosition` carries zero, and our
- * light slots carry range and type there. Three agreeing leading lanes
- * across two independently computed pipelines is the same evidence a
- * four-lane match is, so treating it as a difference would bury the real
- * ones under every light and camera field in the scene.
+ * `vec3` is not a weaker `exact`: the two sides may pack a vector's spare
+ * lane differently. Three agreeing leading lanes across two independently
+ * computed pipelines is the same evidence a four-lane match is, so treating
+ * it as a difference would bury the real ones.
  */
 export interface FieldCorrespondence {
     native: string;
@@ -1559,7 +1556,8 @@ export function buildRenderDiff(
     };
 }
 
-export function formatRenderDiff(report: RenderDiffReport, limit = 30): string {
+export function formatRenderDiff(report: RenderDiffReport): string {
+    const limit = 30;
     const lines: string[] = [];
     lines.push(
         `Render diff: ${report.scene} (native backend ${report.backend})`,

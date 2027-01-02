@@ -2,17 +2,18 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { lowerArcRotateUnit } from "./arc-rotate-unit.js";
 import { CameraLowerer } from "../src/lowering/camera-lowerer.js";
 import { lowerSceneBeforeRenderDispatch } from "../src/lowering/camera-control-attachment.js";
 import { lowerCameraMatrixCaches } from "../src/lowering/camera-matrix-cache.js";
 import { LoweringContext } from "../src/lowering/context.js";
-import { pinnedMatrixHeader } from "../src/lowering/pinned-matrix.js";
 import { SceneLowerer } from "../src/lowering/scene-lowerer.js";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
 import {
     cppFunction,
     optionalNativeFixtureTools,
     runGeneratedProgram,
+    pinnedTransformHeadersFlag,
 } from "./native-fixture.js";
 
 interface Input {
@@ -203,7 +204,7 @@ for (const kind of ["arc", "free"] as const) {
                 clientY: y,
             });
             cpp.push(
-                "dispatch([](auto& control) { control.pointer_down(0.0, false, bbl::PlatformMouseEvent{}); });",
+                `dispatch([](auto& control) { control.pointer_down(bbl::PlatformMouseEvent{.client_x = ${x}, .client_y = ${y}}); });`,
             );
         };
         const move = (dx: number, dy: number) => {
@@ -211,7 +212,7 @@ for (const kind of ["arc", "free"] as const) {
             y += dy;
             canvas.dispatch("pointermove", { clientX: x, clientY: y });
             cpp.push(
-                `dispatch([](auto& control) { control.pointer_move(0.0, ${dx}, ${dy}); });`,
+                `dispatch([](auto& control) { control.pointer_move(bbl::PlatformMouseEvent{.client_x = ${x}, .client_y = ${y}}); });`,
             );
         };
         const keyDown = (code: string) => {
@@ -308,17 +309,13 @@ on_before_render(scene, self_remove);`);
         }
         const context = new LoweringContext();
         const lowerer = new CameraLowerer(context);
-        const arcSource = lowerer.lowerArcRotateFactory();
+        const arcSource = lowerArcRotateUnit(lowerer);
         const controls = lowerer.lowerControls();
         const directory = resolve(`artifacts/camera-control-lifecycle-${kind}`);
         const headers = join(directory, "bblite/upstream");
         mkdirSync(headers, { recursive: true });
         writeFileSync(join(headers, "camera_math.hpp"), arcSource.header);
         writeFileSync(join(headers, "camera_controls.hpp"), controls.header);
-        writeFileSync(
-            join(headers, "pinned_matrix.hpp"),
-            pinnedMatrixHeader(context),
-        );
         const result = runGeneratedProgram(
             native,
             `camera-control-lifecycle-${kind}`,
@@ -370,7 +367,7 @@ int main() {
     ${cpp.join("\n")}
 }
 `,
-            { flags: [`/I${directory}`] },
+            { flags: [`/I${directory}`, pinnedTransformHeadersFlag()] },
         );
         const actual = result.trim().split(/\s+/).map(Number);
         assert.equal(actual.length, expected.length);

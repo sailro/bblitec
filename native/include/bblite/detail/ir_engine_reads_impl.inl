@@ -1,6 +1,7 @@
 #pragma once
 
 #include <bblite/features/has_frame_graph_renderer.hpp>
+#include <bblite/features/light_hierarchy.hpp>
 #include <bblite/ir_engine.hpp>
 #if BBLITE_HAS_DOM_INPUT && BBLITE_WEB_OBJECTS
 #include <bblite/ir_synthetic_events.hpp>
@@ -40,47 +41,50 @@ scene_node_name(Engine& engine, const SceneNodeHandle& node) {
 }
 
 /**
- * Lightweight live 3-lane view for LightHandle.position and ClusteredLightHandle
- * position/diffuse/direction: boxed as a non-traceable EngineObject (recycled
+ * Lightweight live 3-lane view for LightHandle position/direction and
+ * CameraHandle position/target, whose lanes only read: boxed as a non-traceable EngineObject (recycled
  * thread-local block, zero closures, zero define_accessor calls).
  */
 struct LiveVec3 {
     enum class Kind : std::uint8_t {
         light_position,
-        clustered_position,
-        clustered_diffuse,
-        clustered_direction,
+        light_direction,
+        camera_position,
+        camera_target,
     };
     WeakEngine engine;
     LightHandle light{};
-    ClusteredLightHandle clustered{};
     Kind kind = Kind::light_position;
+    CameraHandle camera{};
+    [[nodiscard]] bool of_light() const noexcept {
+        return kind == Kind::light_position || kind == Kind::light_direction;
+    }
     [[nodiscard]] bool operator==(const LiveVec3& other) const noexcept {
-        return kind == other.kind &&
-               (kind == Kind::light_position ? light == other.light
-                                             : clustered == other.clustered) &&
-               engine == other.engine;
+        return kind == other.kind && light == other.light &&
+               camera == other.camera && engine == other.engine;
     }
 };
 
-template <class Record>
-[[nodiscard]] inline auto& live_vec3_clustered_field(Record& cl, LiveVec3::Kind kind) noexcept {
-    return kind == LiveVec3::Kind::clustered_position
-               ? cl.position
-               : (kind == LiveVec3::Kind::clustered_diffuse ? cl.diffuse : cl.direction);
+/** A light's position was written: its version, and the meshes under it, follow. */
+inline void light_moved([[maybe_unused]] Engine& engine, LightRecord& light) {
+    light.parameter_version += 1.0;
+#if BBLITE_LIGHT_HIERARCHY
+    mark_light_children_dirty(engine, light);
+#endif
+}
+
+[[nodiscard]] inline double& vec3_lane(Vec3d& v, int axis) noexcept {
+    return axis == 0 ? v.x : axis == 1 ? v.y : v.z;
 }
 
 [[nodiscard]] BBLITE_IR_ENGINE_INLINE int live_vec3_axis(std::string_view key) noexcept {
     if (key.size() != 1)
         return -1;
     switch (key[0]) {
-    case '0':
     case 'x':
         return 0;
-    case '1':
     case 'y':
         return 1;
-    case '2':
     case 'z':
         return 2;
     default:
@@ -97,35 +101,33 @@ template <class Record>
         return Value();
     }
     Engine& eng = *lv.engine;
-    if (lv.kind == LiveVec3::Kind::light_position) {
-        const auto& p = handle_at(eng.lights, lv.light).position;
-        return Value(static_cast<double>(ax == 0 ? p.x : ax == 1 ? p.y : p.z));
+    if (lv.of_light()) {
+        auto& light = handle_at(eng.lights, lv.light);
+        return Value(vec3_lane(
+            lv.kind == LiveVec3::Kind::light_position ? light.position : light.direction, ax));
     }
-    const auto& cl = clustered_light_at(eng, lv.clustered);
-    return Value(live_vec3_clustered_field(cl, lv.kind)[static_cast<std::size_t>(ax)]);
+    auto& camera = handle_at(eng.cameras, lv.camera);
+    return Value(
+        vec3_lane(lv.kind == LiveVec3::Kind::camera_target ? camera.target : camera.position, ax));
 }
 
 BBLITE_IR_ENGINE_INLINE bool live_vec3_set(const LiveVec3& lv, std::string_view key,
                                            const Value& value) {
     const int ax = live_vec3_axis(key);
-    if (ax < 0)
+    if (ax < 0 || !lv.of_light())
         return false;
     const double number = to_number(value);
     Engine& eng = *lv.engine;
-    if (lv.kind == LiveVec3::Kind::light_position) {
-        auto& lr = handle_at(eng.lights, lv.light);
-        const float v = static_cast<float>(number);
-        if (ax == 0)
-            lr.position.x = v;
-        else if (ax == 1)
-            lr.position.y = v;
-        else
-            lr.position.z = v;
-        lr.parameter_version += 1.0;
+    auto& light = handle_at(eng.lights, lv.light);
+    const bool moves = lv.kind == LiveVec3::Kind::light_position;
+    double& lane = vec3_lane(moves ? light.position : light.direction, ax);
+    if (lane == number)
         return true;
-    }
-    auto& cl = clustered_light_at(eng, lv.clustered);
-    live_vec3_clustered_field(cl, lv.kind)[static_cast<std::size_t>(ax)] = number;
+    lane = number;
+    if (moves)
+        light_moved(eng, light);
+    else
+        light.parameter_version += 1.0;
     return true;
 }
 
@@ -153,7 +155,43 @@ template <typename Body>
         return Body{}(*std::get<0>(held), std::get<1>(held), args);
     });
 }
+
+/** Whether an element is one of `tags`, which alone have a member. */
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool
+element_has_tag(Engine& engine, UiElementHandle element,
+                std::initializer_list<std::string_view> tags) {
+    const auto& record = handle_at(engine.ui_elements, element);
+    return !record.svg_namespace && std::find(tags.begin(), tags.end(), record.tag) != tags.end();
+}
+
+/** An element's URL attribute, resolved against the document's URL as its property reads. */
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::string
+element_url(Engine& engine, UiElementHandle element, std::string_view name) {
+    const auto document_url = engine_object_reads().document_url;
+    if (!document_url)
+        throw std::logic_error("An element's URL is read without its document's.");
+    return ui_get_url_attribute(engine, element, name, document_url());
+}
 #endif
+
+/** A PBR material's `baseColorFactor`: the array the program gave it, else its record's lanes. */
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE Value
+material_base_color_factor_value(const MaterialRecord& rec) {
+    if (rec.source_base_color_factor && rec.source_base_color_factor->size() >= 4) {
+        const auto& f = *rec.source_base_color_factor;
+        return make_array({Value(f[0]), Value(f[1]), Value(f[2]), Value(f[3])});
+    }
+    const Color4& f = rec.base_color_factor;
+    return make_array({Value(static_cast<double>(f.r)), Value(static_cast<double>(f.g)),
+                       Value(static_cast<double>(f.b)), Value(static_cast<double>(f.a))});
+}
+
+/** A call's optional number: absent where the argument is undefined or missing. */
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE js::Nullable<double> present_number(Args args,
+                                                                          std::size_t index) {
+    const Value value = argument(args, index);
+    return value.is<Undefined>() ? js::Nullable<double>{} : js::Nullable<double>(to_number(value));
+}
 
 } // namespace bbl::ir::detail
 
@@ -167,6 +205,8 @@ scene_node_get(const EngineObject& object, std::string_view key) {
         return live_vec3_get(*lv, key);
     if (const auto* pool = object.get_if<std::shared_ptr<ThinInstancePoolData>>())
         return thin_instance_pool_get(**pool, key);
+    if (const auto* gpu = object.get_if<GpuHandle>())
+        return gpu_object_get(*gpu, key);
     if (const auto* tex = object.get_if<StoredTexture>()) {
         if (key == "width")
             return std::visit([](const auto& t) { return Value(static_cast<double>(t.width)); },
@@ -186,6 +226,9 @@ scene_node_get(const EngineObject& object, std::string_view key) {
         }
         return std::nullopt;
     }
+    if (object.get_if<MeshSkeleton>() || object.get_if<MeshVat>())
+        return key == "joints1Buffer" || key == "weights1Buffer" ? std::optional(Value(Null{}))
+                                                                 : std::nullopt;
     if (const auto* gti = object.get_if<GpuTextureIdentity>()) {
         if (key == "format")
             return Value(std::string(gti->texels ? "rgba32float" : "rgba8unorm"));
@@ -273,12 +316,24 @@ scene_node_get(const EngineObject& object, std::string_view key) {
             return loaded_light_get(*engine, *lh, key);
         if (const auto* clh = object.get_if<ClusteredLightHandle>())
             return clustered_light_get(*engine, *clh, key);
+        if (const auto* container = object.get_if<ClusteredLightContainerHandle>())
+            return clustered_container_get(*engine, *container, key);
         if (const auto* ch = object.get_if<CameraHandle>())
             return camera_get(*engine, *ch, key);
         if (const auto* rth = object.get_if<RenderTargetHandle>())
             return render_target_get(*engine, *rth, key);
         if (const auto* th = object.get_if<TaskHandle>())
             return task_get(*engine, *th, key);
+        // A loaded container's own; any other key is its root node's.
+        if (const auto* asset = object.get_if<AssetHandle>()) {
+            const AssetRecord& record = handle_at(engine->assets, *asset);
+            if (key == "entities")
+                return asset_entities(*engine, *asset);
+            if (key == "animationGroups")
+                return Value(engine_array(record.animation_groups));
+            if (key == "camera")
+                return record.has_camera ? box_engine(record.camera) : Value();
+        }
     }
     const auto node = scene_node_of(object);
     if (!engine || !node)
@@ -361,34 +416,38 @@ scene_node_get(const EngineObject& object, std::string_view key) {
                key == "height";
     if (object.get_if<std::shared_ptr<ThinInstancePoolData>>())
         return thin_instance_pool_has(key);
+    if (const auto* gpu = object.get_if<GpuHandle>())
+        return gpu_object_has(*gpu, key);
     if (object.get_if<PickingInfo>())
         return picking_info_has(key);
     if (object.get_if<Scene>())
         return key == "surface";
     if (object.get_if<StoredEngine>())
         return stored_engine_has(key);
-    if (object.get_if<CameraHandle>())
-        return camera_has(key);
     if (object.get_if<RenderTargetHandle>())
         return render_target_has(key);
     if (object.get_if<TaskHandle>())
         return task_has(key);
-    if (object.get_if<ClusteredLightHandle>())
-        return clustered_light_has(key);
+    if (const auto* light = object.get_if<ClusteredLightHandle>())
+        return clustered_light_has(*light, key);
+    if (object.get_if<ClusteredLightContainerHandle>())
+        return clustered_container_has(key);
 #if BBLITE_HAS_AUDIO
     if (object.get_if<pal::AudioContextHandle>())
         return key == "setSinkId";
 #endif
-#if BBLITE_HAS_UI
-    if (ui_handle_of(object))
-        return ui_element_has(key);
-#endif
     Engine* engine = reads_engine().try_get();
     if (engine) {
+#if BBLITE_HAS_UI
+        if (const auto ui = ui_handle_of(object))
+            return ui_element_has(*engine, *ui, key);
+#endif
         if (const auto* mat = object.get_if<MaterialHandle>())
             return material_has(*engine, *mat, key);
-        if (object.get_if<LightHandle>()) {
-            if (loaded_light_has_own(key))
+        if (const auto* camera = object.get_if<CameraHandle>())
+            return camera_has(*engine, *camera, key);
+        if (const auto* lh = object.get_if<LightHandle>()) {
+            if (loaded_light_has_own(*engine, *lh, key))
                 return true;
             if (key == "thinInstances" || key == "metadata")
                 return false;
@@ -429,6 +488,8 @@ BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::str
         return live_vec3_set(*lv, key, value);
     if (const auto* se = object.get_if<StoredEngine>())
         return stored_engine_set(*se, key, value);
+    if (const auto* pool = object.get_if<std::shared_ptr<ThinInstancePoolData>>())
+        return thin_instance_pool_set(**pool, key, value);
     Engine* engine = reads_engine().try_get();
     if (!engine)
         return false;
@@ -436,6 +497,8 @@ BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::str
         return task_set(*engine, *th, key, value);
     if (const auto* clh = object.get_if<ClusteredLightHandle>())
         return clustered_light_set(*engine, *clh, key, value);
+    if (const auto* container = object.get_if<ClusteredLightContainerHandle>())
+        return clustered_container_set(*engine, *container, key, value);
     if (const auto* mat = object.get_if<MaterialHandle>())
         return material_set(*engine, *mat, key, value);
 #if BBLITE_HAS_UI
@@ -483,7 +546,10 @@ BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::str
                 engine->materials.push_back(std::move(cloned));
                 const MaterialHandle next{static_cast<std::uint32_t>(engine->materials.size() - 1)};
                 each_own_property(value, {}, [&](const std::string& prop, const Value& prop_val) {
-                    static_cast<void>(material_set(*engine, next, prop, prop_val));
+                    if (!material_set(*engine, next, prop, prop_val))
+                        throw Unsupported(
+                            "A mesh's material given as an object with the property '" + prop +
+                            "'.");
                 });
                 handle_at(engine->meshes, *mesh).material = next;
                 return true;
@@ -562,18 +628,16 @@ BBLITE_IR_ENGINE_INLINE bool scene_node_set(const EngineObject& object, std::str
     return false;
 }
 
-[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool scene_node_equal(const EngineObject& left,
-                                                            const EngineObject& right) {
+/** The element an event target names, as its own box. */
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<EngineObject>
+named_element(const EngineObject& object) {
 #if BBLITE_HAS_UI
-    if (const auto a = ui_handle_of(left)) {
-        if (const auto b = ui_handle_of(right))
-            return *a == *b;
-    }
+    if (auto element = HandleUnion<UiElementRef>::widen(object))
+        return EngineObject(*std::move(element));
 #else
-    static_cast<void>(left);
-    static_cast<void>(right);
+    static_cast<void>(object);
 #endif
-    return false;
+    return std::nullopt;
 }
 
 } // namespace bbl::ir::detail
@@ -592,6 +656,20 @@ namespace bbl::ir {
     if (const Value* provider = detail::mesh_provider_object(rec))
         return *provider;
     return Value(Null{});
+}
+
+[[nodiscard]] BBLITE_IR_ENGINE_INLINE DomEventTargetValue controls_canvas(Engine& engine,
+                                                                          const Scene& scene) {
+#if BBLITE_HAS_UI
+    Engine& document = detail::ui_document_engine(engine);
+    if (scene.surface_canvas)
+        return dom_target_value(document, DomEventTarget::node(*scene.surface_canvas));
+    if (engine.ir_realm_canvas)
+        return dom_target_value(document, DomEventTarget::node(*engine.ir_realm_canvas));
+#else
+    static_cast<void>(scene);
+#endif
+    return dom_target_value(engine, DomEventTarget::canvas());
 }
 
 } // namespace bbl::ir

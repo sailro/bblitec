@@ -2,17 +2,16 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { LoweringContext } from "../src/lowering/context.js";
 import { composePinnedPbrVariant } from "../src/pinned-pbr-variants.js";
-import { pinnedPbrVariantsHeader } from "../src/pinned-pbr-variant-cpp.js";
 import {
     enablePinnedMaterialPlugins,
     pinnedPlugins,
 } from "../src/pinned-material-plugins.js";
-import { inlineCpp } from "./generated-cpp.js";
 import {
     cppFunction,
     optionalNativeFixtureTools,
     runGeneratedProgram,
 } from "./native-fixture.js";
+import { pbrTestVariantHeader } from "./variant-headers.js";
 
 test("PBR plugin writers use live closures, byte offsets and retained UBO views", async (t) => {
     const tools = optionalNativeFixtureTools(false);
@@ -32,39 +31,10 @@ test("PBR plugin writers use live closures, byte offsets and retained UBO views"
             },
         ]),
     });
-    const spec = variant.materialUboSpec as {
-        _offsets: Map<string, number>;
-        _totalBytes: number;
-        _structBody: string;
-    };
-    const header = inlineCpp(
-        pinnedPbrVariantsHeader(
-            new LoweringContext(),
-            variant.vertexWgsl,
-            368,
-            20,
-            4,
-            "test",
-            [
-                {
-                    fragmentKey: variant.fragmentKey,
-                    pipeline: "test",
-                    selectors: [],
-                    vertex: "",
-                    fragment: "",
-                    vertexWgsl: variant.vertexWgsl,
-                    fragmentWgsl: variant.fragmentWgsl,
-                    materialUbo: {
-                        ...spec,
-                        _offsets: Object.fromEntries(spec._offsets),
-                    },
-                    pluginUniformFields: ["pluginScalar", "pluginVector"],
-                },
-            ],
-            [],
-            [],
-        ),
-    );
+    const header = pbrTestVariantHeader(new LoweringContext(), variant, [
+        "pluginScalar",
+        "pluginVector",
+    ]);
     const start = header.indexOf("struct PbrTestMaterialUniforms"),
         end = header.indexOf("inline void write_PbrTest_material", start);
     assert.ok(start >= 0 && end > start);

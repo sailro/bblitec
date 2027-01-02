@@ -38,7 +38,11 @@ import {
 } from "./pinned-pbr-variants.js";
 import type { PinnedClusteredMarker } from "./pinned-clustered-lights.js";
 import { applyPinnedLocalCubemap } from "./pinned-local-cubemap.js";
-import type { PinnedSceneArm } from "./pinned-scene-arms.js";
+import {
+    sceneArmKey,
+    type PinnedSceneArm,
+    type PinnedSceneArmKey,
+} from "./pinned-scene-arms.js";
 import { rectAreaLayeredRefusal } from "./pinned-rect-area-lights.js";
 import { pinnedReceiverReachesArm } from "./pinned-light-mode.js";
 import {
@@ -144,7 +148,7 @@ function pinnedOcclusionUv2Bit(): number {
  * `writeStdMaterialData`) key every field off this map, which makes it the
  * authority on where each field sits.
  */
-export function plainUboSpec(spec: unknown): unknown {
+function plainUboSpec(spec: unknown): unknown {
     const record = spec as
         | { _totalBytes?: number; _offsets?: unknown; _structBody?: string }
         | undefined;
@@ -503,17 +507,6 @@ function meshNameSelected(
 }
 
 /**
- * The glTF material indices a scene's lightmap walk stamps.
- *
- * The walk is over `scene.meshes`, which after `addToScene` is this
- * container's renderables — one per node primitive, in the loader's own
- * node-major, primitive-minor order — and each carries the name
- * `load-gltf.ts` gives it: its glTF MESH's name, or the pinned fallback
- * prefix plus that walk counter. So the selection is read off the document
- * rather than guessed, and a material drawn by any selected renderable
- * composes the lightmap arm.
- */
-/**
  * Which of a document's materials a scene stamped with a lightmap, and the
  * options it stamped them with.
  *
@@ -526,6 +519,17 @@ export interface SceneLightmapSelection {
     options: ScenePbrLightmapManifest;
 }
 
+/**
+ * The glTF material indices a scene's lightmap walk stamps.
+ *
+ * The walk is over `scene.meshes`, which after `addToScene` is this
+ * container's renderables — one per node primitive, in the loader's own
+ * node-major, primitive-minor order — and each carries the name
+ * `load-gltf.ts` gives it: its glTF MESH's name, or the pinned fallback
+ * prefix plus that walk counter. So the selection is read off the document
+ * rather than guessed, and a material drawn by any selected renderable
+ * composes the lightmap arm.
+ */
 export async function gltfLightmapMaterials(
     document: JsonObject,
     predicate: SceneMeshNamePredicate,
@@ -793,39 +797,6 @@ export function unionArms(
 }
 
 /**
- * Fails when a material composes an arm the emitted fragment does not carry.
- *
- * `emitted` is what the fragment was actually built with. Extra arms there are
- * fine — the fragment is a scene-wide union and scene code contributes to it —
- * so only missing ones are reported, with the material that needs each.
- */
-export function assertArmsCovered(
-    materials: readonly PinnedComposedMaterial[],
-    emitted: Partial<PinnedMaterialArms>,
-    asset: string,
-): void {
-    const missing: string[] = [];
-    for (const material of materials) {
-        for (const arm of Object.keys(noArms) as (keyof PinnedMaterialArms)[]) {
-            if (material.arms[arm] && emitted[arm] !== true) {
-                missing.push(
-                    `  ${JSON.stringify(material.name)} composes ` +
-                        `${material.fragmentKey} and needs '${arm}'`,
-                );
-            }
-        }
-    }
-    if (missing.length === 0) return;
-    refuseGeneration(
-        asset,
-        `The PBR fragment emitted for ${asset} is missing arms Babylon Lite ` +
-            `composes for its own materials:\n${missing.join("\n")}\n` +
-            "Each of these would render as a shading bias rather than a " +
-            "failure, so it is refused here instead.",
-    );
-}
-
-/**
  * One composed renderable variant: the stages to execute, and the tuple that
  * selects it.
  *
@@ -835,7 +806,7 @@ export function assertArmsCovered(
  * material on a skinned mesh and on a static one composes two fragments, and so
  * does the same mesh under one light and under three.
  */
-export interface PinnedRenderableVariant {
+export interface PinnedRenderableVariant extends PinnedSceneArmKey {
     materialIndex: number;
     materialName: string;
     /** The source record's render view; absent is its ordinary colour view. */
@@ -844,13 +815,6 @@ export interface PinnedRenderableVariant {
     meshFeatures: number;
     /** The material's `_computePbrMaterialFeatures` word, which `_lazyPbrCaps` reads. */
     materialFeatures: number;
-    lightMode: 0 | 1 | 2;
-    singleLightType: string;
-    toneMapping: boolean;
-    /** The arm's IBL environment key (`PinnedSceneArm.environment`). */
-    environment?: boolean;
-    /** The arm's area lighting key (`PinnedSceneArm.areaLighting`). */
-    areaLighting?: number;
     /** Active shadow-filter signature (`shadowFilterSignature`) when the
      *  scene swaps receiver filters at runtime; absent for single-filter scenes. */
     shadowFilter?: number;
@@ -1076,15 +1040,7 @@ export async function composeRenderableVariants(
                             : {}),
                         meshFeatures,
                         materialFeatures: variant.features,
-                        lightMode: arm.lightMode,
-                        singleLightType: arm.singleLightType,
-                        toneMapping: arm.toneMapping,
-                        ...(arm.environment !== undefined
-                            ? { environment: arm.environment }
-                            : {}),
-                        ...(arm.areaLighting !== undefined
-                            ? { areaLighting: arm.areaLighting }
-                            : {}),
+                        ...sceneArmKey(arm),
                         ...(shadowFilter !== undefined ? { shadowFilter } : {}),
                         ...(await areaSelectedRefusal(
                             state.input,
@@ -1202,15 +1158,7 @@ async function composeGeometryTaskVariants(
                 materialName,
                 meshFeatures,
                 materialFeatures: geometry.features,
-                lightMode: arm.lightMode,
-                singleLightType: arm.singleLightType,
-                toneMapping: arm.toneMapping,
-                ...(arm.environment !== undefined
-                    ? { environment: arm.environment }
-                    : {}),
-                ...(arm.areaLighting !== undefined
-                    ? { areaLighting: arm.areaLighting }
-                    : {}),
+                ...sceneArmKey(arm),
                 ...(shadowFilter !== undefined ? { shadowFilter } : {}),
                 geometryTask: task.index,
                 armLabel:
@@ -1262,18 +1210,6 @@ function pluginVariantFields(
     };
 }
 
-/**
- * Composes the variants for a scene's own `createPbrMaterial(...)` calls.
- *
- * The pin's `createPbrMaterial(props)` is `{...props}` — the props ARE the
- * material record its feature derivation and extension detects read — so the
- * composer input carries the recorded option values verbatim under the pin's
- * own names, textures as presence. Loader-only stamps such as `_hasUvTx` and
- * the per-loader option sets stay absent; `enableSpecularAA` is also a public
- * creation option, so the scene manifest carries it only when the call does.
- * That is why this does not share the glTF input builder, which enables the
- * flag unconditionally.
- */
 /** The material construction count across the source's base and variant phases. */
 export async function gltfMaterialCount(document: JsonObject): Promise<number> {
     const plan = await gltfVariantPlan(document);
@@ -1412,6 +1348,18 @@ function scenePbrSetters(): Promise<ScenePbrSetters> {
     return scenePbrSettersPromise;
 }
 
+/**
+ * Composes the variants for a scene's own `createPbrMaterial(...)` calls.
+ *
+ * The pin's `createPbrMaterial(props)` is `{...props}` — the props ARE the
+ * material record its feature derivation and extension detects read — so the
+ * composer input carries the recorded option values verbatim under the pin's
+ * own names, textures as presence. Loader-only stamps such as `_hasUvTx` and
+ * the per-loader option sets stay absent; `enableSpecularAA` is also a public
+ * creation option, so the scene manifest carries it only when the call does.
+ * That is why this does not share the glTF input builder, which enables the
+ * flag unconditionally.
+ */
 export async function composeScenePbrVariants(
     materials: readonly ScenePbrMaterialManifest[],
     arms: readonly PinnedSceneArm[],
@@ -1801,15 +1749,7 @@ export async function composeScenePbrVariants(
                               : {}),
                         meshFeatures,
                         materialFeatures: variant.features,
-                        lightMode: arm.lightMode,
-                        singleLightType: arm.singleLightType,
-                        toneMapping: arm.toneMapping,
-                        ...(arm.environment !== undefined
-                            ? { environment: arm.environment }
-                            : {}),
-                        ...(arm.areaLighting !== undefined
-                            ? { areaLighting: arm.areaLighting }
-                            : {}),
+                        ...sceneArmKey(arm),
                         ...(shadowFilter !== undefined ? { shadowFilter } : {}),
                         ...(await areaSelectedRefusal(
                             state.input,

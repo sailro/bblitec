@@ -156,6 +156,15 @@ export function uiSetInnerRmlCpp(
     return `bbl::ui_set_inner_rml(${engine}, ${element}, ${markup})`;
 }
 
+/** `element`'s content parsed from `markup` at run time into retained elements. */
+export function uiSetInnerHtmlCpp(
+    engine: string,
+    element: string,
+    markup: string,
+): string {
+    return `bbl::ui_set_inner_html(${engine}, ${element}, ${markup})`;
+}
+
 /** `parent`'s first child node other than `moved` (the nodes a prepend moves): what they go before. */
 export function uiFirstChildNodeCpp(
     engine: string,
@@ -378,13 +387,9 @@ export function uiFindElementByIdCpp(engine: string, id: string): string {
     return `bbl::ui_find_element_by_id(${engine}, ${id})`;
 }
 
-/** `element.focus(options?)` on a retained UI element, `visible` its `focusVisible` where named. */
-export function uiFocusCpp(
-    engine: string,
-    element: string,
-    visible?: string,
-): string {
-    return `bbl::ui_focus(${engine}, ${element}${visible === undefined ? "" : `, ${visible}`})`;
+/** `element.focus()` on a retained UI element. */
+export function uiFocusCpp(engine: string, element: string): string {
+    return `bbl::ui_focus(${engine}, ${element})`;
 }
 
 /** `canvas.focus()` on the canvas the engine draws to: the native surface takes keyboard focus. */
@@ -533,13 +538,14 @@ export function uiFormValueCpp(engine: string, element: string): string {
     return `bbl::ui_get_form_value(${engine}, ${element})`;
 }
 
-/** A link's `href`: its attribute resolved against the document's URL (`documentUrlCpp`). */
-export function uiLinkHrefCpp(
+/** An element's URL attribute (a link's `href`), resolved against the document's URL (`documentUrlCpp`). */
+export function uiUrlAttributeCpp(
     engine: string,
     element: string,
+    attribute: string,
     documentUrl: string,
 ): string {
-    return `bbl::js::hyperlink_href(bbl::ui_dataset_value(${engine}, ${element}, "href"), ${documentUrl})`;
+    return `bbl::ui_get_url_attribute(${engine}, ${element}, ${stringLiteral(attribute)}, ${documentUrl})`;
 }
 
 /** A store to a form control's `value` (`UI_FORM_VALUE_TAGS`). */
@@ -598,6 +604,25 @@ export const UI_REFLECTED_ATTRIBUTES: ReadonlyMap<
         },
     ],
     ["htmlFor", { attribute: "for", readable: true, tags: ["label"] }],
+    [
+        "name",
+        {
+            attribute: "name",
+            readable: true,
+            tags: [
+                "input",
+                "button",
+                "select",
+                "textarea",
+                "output",
+                "form",
+                "fieldset",
+                "details",
+                "iframe",
+                "a",
+            ],
+        },
+    ],
     // A loading hint: its getter is the normalized keyword, not lowered.
     [
         "loading",
@@ -685,7 +710,6 @@ export type UiIdlAttribute = {
     | {
           kind: "url";
           attribute: "src" | "poster";
-          fetches: "script" | "image" | "none";
       }
     | { kind: "max-length" }
     | { kind: "draggable" }
@@ -727,13 +751,11 @@ export const UI_IDL_ATTRIBUTES: ReadonlyMap<string, readonly UiIdlAttribute[]> =
                 {
                     kind: "url",
                     attribute: "src",
-                    fetches: "script",
                     tags: ["script"],
                 },
                 {
                     kind: "url",
                     attribute: "src",
-                    fetches: "none",
                     tags: ["video"],
                 },
             ],
@@ -744,7 +766,6 @@ export const UI_IDL_ATTRIBUTES: ReadonlyMap<string, readonly UiIdlAttribute[]> =
                 {
                     kind: "url",
                     attribute: "poster",
-                    fetches: "image",
                     tags: ["video"],
                 },
             ],

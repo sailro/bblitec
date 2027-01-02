@@ -5,9 +5,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { LoweringContext } from "../src/lowering/context.js";
 import { lowerGltfHierarchy } from "../src/lowering/gltf/hierarchy.js";
-import { gltfMatrixReaderCpp } from "../src/lowering/gltf/local-matrix.js";
 import { lowerGltfParserJson } from "../src/lowering/gltf/parser-json.js";
-import { GltfLowerer } from "../src/lowering/gltf-lowerer.js";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
 import {
     transpileCommonJs,
@@ -103,20 +101,16 @@ test("glTF parent publication and texture sources follow the pin; matrix storage
             textureOutputs,
         }),
     );
-    const loader = new GltfLowerer(context).lowerLoaderAdapter().source;
     const source = join(directory, "check.cpp"),
         executable = join(directory, "check.exe");
     writeFileSync(
         source,
-        `#include <bblite/ts_runtime.hpp>
+        `#include <bblite/units/gltf_loader.hpp>
 #include <cassert>
 #include <fstream>
 namespace bbl {
-using JsonArray=ts::JsonValue::Array;
-using Matrix=std::array<float,16>;
-${["std::optional<ts::JsonValue> optional(const ts::JsonValue& object,", "std::vector<double> double_array("].map((signature) => cppFunction(loader, signature)).join("\n")}
+using namespace gltf_detail;
 ${lowerGltfParserJson(context)}
-${gltfMatrixReaderCpp()}
 ${lowerGltfHierarchy(context)}
 ${cppFunction(lowerGltfHierarchy(mapContext), "std::vector<int> build_gltf_parents(").replace("build_gltf_parents(", "changed_parents(")}
 ${cppFunction(lowerGltfParserJson(textureContext), "std::size_t texture_image_index(").replace("texture_image_index(", "changed_texture(")}

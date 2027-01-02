@@ -10,6 +10,7 @@
 // `features.cmake`, and its feature-keyed adaptation rows. The capabilities
 // an asset and a scene call can both activate are decided here once, with
 // their reasons, as the activation plan every consumer reads.
+import { defaultToneMappingName } from "./pinned-tone-mapping.js";
 import type { CompileAsset, CompileResult } from "./compiler/types.js";
 import type { Feature } from "./compiler/types.js";
 import {
@@ -199,6 +200,14 @@ export async function joinAssetFeatures({
         if (gltfHasImageBasedLight(document)) {
             imageBasedLight = true;
             join("environment:ibl", asset.output);
+            const { toneMappings } = manifest;
+            if (
+                manifest.unsetAssetToneMapping &&
+                toneMappings?.includes(defaultToneMappingName) === false
+            ) {
+                toneMappings.push(defaultToneMappingName);
+                join("renderer:tone-mapping-curves", asset.output);
+            }
         }
         if (gltfHasGaussianSplats(document)) join("loader:splat", asset.output);
         if (gltfHasCompressedImages(document))
@@ -315,7 +324,7 @@ export async function joinAssetFeatures({
             gpuDeformation: activation([
                 [
                     specialization.gpuDeformation,
-                    "a glTF asset carries animations",
+                    "a glTF asset carries animations, skins or morph targets",
                 ],
                 [
                     has("mesh:morph-targets"),

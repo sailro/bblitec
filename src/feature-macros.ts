@@ -48,7 +48,13 @@ export const featureMacros: readonly FeatureMacro[] = [
         macro: "BBLITE_SCENE_NODE_TRANSFORMS",
         anyOf: ["scene:node-transforms", "scene:node-hierarchy"],
     },
+    { macro: "BBLITE_LIGHT_HIERARCHY", anyOf: ["light:hierarchy"] },
     { macro: "BBLITE_MESH_OPACITY", anyOf: ["mesh:opacity"] },
+    { macro: "BBLITE_LATE_FOG", anyOf: ["renderer:late-fog"] },
+    {
+        macro: "BBLITE_TONE_MAPPING_CURVES",
+        anyOf: ["renderer:tone-mapping-curves"],
+    },
     { macro: "BBLITE_COMPUTE_TEXTURES", anyOf: ["compute:storage-texture"] },
     { macro: "BBLITE_COMPUTE_MIPMAPS", anyOf: ["compute:texture-mipmaps"] },
     {
@@ -83,6 +89,7 @@ export const featureMacros: readonly FeatureMacro[] = [
     { macro: "BBLITE_HAS_GAMEPAD", anyOf: ["input:gamepad"] },
     { macro: "BBLITE_HAS_DOM_INPUT", anyOf: ["input:dom"] },
     { macro: "BBLITE_HAS_BROWSER_FILE", anyOf: ["browser:file"] },
+    { macro: "BBLITE_HAS_FILE_SYSTEM", anyOf: ["browser:file-system"] },
     { macro: "BBLITE_HAS_UI", anyOf: ["ui:rml"] },
     { macro: "BBLITE_UI_SVG_IMAGES", anyOf: ["ui:svg-image"] },
     // SVG text draws and measures faces through the plugin's LunaSVG/plutovg.

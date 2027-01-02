@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import type { AssetSpecializationFeatures } from "../src/asset-specializer.js";
@@ -12,14 +12,24 @@ import type { PinnedStandardVariantManifestEntry } from "../src/pinned-standard-
 import type { UpstreamEmitOptions } from "../src/upstream-lower.js";
 import type { Feature } from "../src/compiler/types.js";
 import { featureSources } from "../src/compiler/output-projection.js";
-import { generatedSourceRules } from "../src/generated-sources.js";
+import { reachedGeneratedSources } from "../src/generated-sources.js";
 import { featureMacrosOf } from "../src/feature-macros.js";
+import {
+    renderCapabilities,
+    renderCapabilitiesHeader,
+} from "../src/render-capabilities.js";
+import { sharedPinnedContext } from "../src/lowering/context.js";
+import {
+    reachedToneMappingStates,
+    type ToneMappingState,
+} from "../src/pinned-tone-mapping-states.js";
 import {
     featureActivationRows,
     inventoriedRuntimeFeatures,
     type FeatureActivationInputs,
     type FeatureActivationRow,
 } from "../src/feature-activation.js";
+import { sharedUpstreamStore } from "../src/upstream-source.js";
 
 function specialization(
     overrides: Partial<AssetSpecializationFeatures> = {},
@@ -88,18 +98,9 @@ function emitOptions(
         animationPointerMaterials: false,
 
         transmission: false,
-        selectedMaterialVariant: "",
         standardLightLists: false,
-        imageBasedLighting: false,
         gpuInstancing: false,
-        gpuInstanceColors: false,
         punctualLights: false,
-        clearcoat: false,
-        sheen: false,
-        iridescence: false,
-        specularGlossiness: false,
-        dispersion: false,
-        occlusionUv2: false,
         ...overrides,
     };
 }
@@ -137,7 +138,7 @@ function metallicReflectanceMapInputs(
 ): FeatureActivationInputs {
     const sampler = `${binding}Sampler`;
     return {
-        features: ["material:metallic-reflectance"],
+        features: ["material:pbr"],
         assetJoinedFeatures: new Map(),
         specialization: specialization(),
         activation: activationPlan(),
@@ -151,12 +152,12 @@ function metallicReflectanceMapInputs(
                 },
             ],
         }),
+        imageBasedLighting: false,
         imageCodecs: [],
         gltfAssetNames: [],
         composition: {
             lightKinds: [],
-            toneMappingStates: [false],
-            mutableToneMappingEnabled: false,
+            toneMappingStates: [toneMapping(false)],
         },
     };
 }
@@ -217,6 +218,7 @@ function scene33Inputs(): FeatureActivationInputs {
             assetLightNodes: { count: 5, asset: lamp },
             pinnedVariants: variants(18),
         }),
+        imageBasedLighting: false,
         imageCodecs: ["png"],
         gltfAssetNames: [lamp],
         pinnedMaxLights: 8,
@@ -229,8 +231,7 @@ function scene33Inputs(): FeatureActivationInputs {
         },
         composition: {
             lightKinds: ["point"],
-            toneMappingStates: [true],
-            mutableToneMappingEnabled: false,
+            toneMappingStates: [toneMapping(true)],
         },
     };
 }
@@ -263,22 +264,24 @@ function dispersiveInputs(): FeatureActivationInputs {
             ),
         }),
         emit: emitOptions({
-            iridescence: true,
-            dispersion: true,
-
             transmission: true,
             pinnedVariants: variants(2, {
                 fragmentKey: "ibl|iridescence|refraction",
             }),
         }),
+        imageBasedLighting: false,
         imageCodecs: ["png"],
         gltfAssetNames: ["dispersive.glb"],
         composition: {
             lightKinds: [],
-            toneMappingStates: [false],
-            mutableToneMappingEnabled: false,
+            toneMappingStates: [toneMapping(false)],
         },
     };
+}
+
+/** A composed tone-mapping state, reached for a reason of its own. */
+function toneMapping(enabled: boolean): ToneMappingState {
+    return { enabled, reason: `fixture state ${enabled}` };
 }
 
 /** Every mechanism activated at once, to walk every row's active arm. */
@@ -298,7 +301,9 @@ function everythingOnInputs(): FeatureActivationInputs {
             eightInfluenceSkinning: true,
         }),
         activation: activationPlan({
-            gpuDeformation: decided("a glTF asset carries animations"),
+            gpuDeformation: decided(
+                "a glTF asset carries animations, skins or morph targets",
+            ),
             morphStorage: decided("a glTF asset runs the pinned morph feature"),
             gpuInstancing: decided("an asset uses EXT_mesh_gpu_instancing"),
             nodeVisibility: decided("an asset uses KHR_node_visibility"),
@@ -324,28 +329,21 @@ function everythingOnInputs(): FeatureActivationInputs {
 
             transmission: true,
             standardLightLists: true,
-            imageBasedLighting: true,
             gpuInstancing: true,
             // Derived the way cli-generate.ts derives it: the feature list above
             // includes mesh:thin-instance-colors, so the emitted define is
             // on and the new capability row's cross-check must agree.
-            gpuInstanceColors: true,
             punctualLights: true,
             // The arms as the CLI derives them: the union over the composed
             // variants, which the entries below carry in their keys and
             // bindings so the rows' second reading agrees.
-            clearcoat: true,
-            sheen: true,
-            iridescence: true,
-            dispersion: true,
-            specularGlossiness: true,
-            occlusionUv2: true,
             assetLightNodes: { count: 4, asset: "a.glb" },
             pinnedVariants: variants(7, {
                 fragmentKey: "ibl|clearcoat-IRNX|sheen|iridescence|refraction",
                 fragmentWgsl: specGlossAndOcclusionUv2Bindings,
             }),
         }),
+        imageBasedLighting: true,
         imageCodecs: ["png", "jpeg", "webp"],
         gltfAssetNames: ["a.glb"],
         pinnedMaxLights: 8,
@@ -361,8 +359,7 @@ function everythingOnInputs(): FeatureActivationInputs {
         },
         composition: {
             lightKinds: ["hemispheric", "directional", "point", "spot"],
-            toneMappingStates: [false, true],
-            mutableToneMappingEnabled: true,
+            toneMappingStates: [toneMapping(false), toneMapping(true)],
         },
     };
 }
@@ -462,10 +459,8 @@ function familyInputs(): FeatureActivationInputs {
             "renderer:sprite",
             "sprite:2d",
             "sprite:billboard",
-            "sprite:custom-shader",
             "particle:node",
             "physics:world",
-            "physics:aggregate",
             "texture:compressed",
             "loader:splat",
             "material:shader",
@@ -497,12 +492,12 @@ function familyInputs(): FeatureActivationInputs {
             pinnedStandardVariants: [standardVariant],
             nodeVariants: [nodeVariant],
         }),
+        imageBasedLighting: false,
         imageCodecs: ["png"],
         gltfAssetNames: [],
         composition: {
             lightKinds: [],
-            toneMappingStates: [false],
-            mutableToneMappingEnabled: false,
+            toneMappingStates: [toneMapping(false)],
         },
     };
 }
@@ -526,6 +521,7 @@ function graphOnlyMorphInputs(): FeatureActivationInputs {
                 },
             ],
         }),
+        imageBasedLighting: false,
         imageCodecs: [],
     };
 }
@@ -593,20 +589,6 @@ test("capability rows carry the composed set's activation", () => {
     assert.match(iridescence.upstreamProvenance, /gltf-ext-iridescence\.ts/);
     assert.ok(iridescence.consumers.includes("render_capabilities.hpp"));
 
-    // The same arm reached from scene source names the reach beside the
-    // composition, and the composition is still what activates it.
-    const sceneCoat = named(
-        featureActivationRows({
-            ...dispersiveInputs(),
-            features: [...dispersiveInputs().features, "material:iridescence"],
-        }),
-        "BBLITE_MATERIAL_IRIDESCENCE",
-    );
-    assert.match(
-        sceneCoat.activatedBy,
-        /scene source reached material:iridescence/,
-    );
-
     // The transmission define reports the composed refraction fragment
     // only: the scene never reached scene transmission.
     const transmission = named(rows, "BBLITE_RENDERER_TRANSMISSION");
@@ -651,6 +633,22 @@ test("metallic-reflectance maps follow composition for both asset and source mat
     }
 });
 
+test("a translucency-only scene compiles the thickness map without the grab", () => {
+    const rows = featureActivationRows({
+        ...familyInputs(),
+        emit: emitOptions({
+            pinnedVariants: variants(1, {
+                fragmentWgsl:
+                    "@group(1) @binding(2) var thicknessTexture_: texture_2d<f32>;\n" +
+                    "@group(1) @binding(3) var thicknessSampler_: sampler;",
+            }),
+        }),
+    });
+    assert.equal(named(rows, "BBLITE_MATERIAL_THICKNESS_MAP").active, true);
+    assert.equal(named(rows, "BBLITE_MATERIAL_TRANSMISSION_MAP").active, false);
+    assert.equal(named(rows, "BBLITE_RENDERER_TRANSMISSION").active, false);
+});
+
 test("spec-gloss and uv2 occlusion key on the composed bindings", () => {
     // (iv) Active: a composed variant binds the pair, and the emitted
     // arm agrees.
@@ -659,8 +657,6 @@ test("spec-gloss and uv2 occlusion key on the composed bindings", () => {
         ...inputs,
         emit: emitOptions({
             ...inputs.emit,
-            specularGlossiness: true,
-            occlusionUv2: true,
             pinnedVariants: variants(1, {
                 fragmentWgsl: specGlossAndOcclusionUv2Bindings,
             }),
@@ -680,17 +676,6 @@ test("spec-gloss and uv2 occlusion key on the composed bindings", () => {
     );
     assert.equal(inactive.active, false);
     assert.match(inactive.activatedBy, /metallic-roughness\s+path/);
-
-    // An emitted arm no composed variant binds is the drift the checked
-    // row refuses: the define would allocate a slot nothing reads.
-    assert.throws(
-        () =>
-            featureActivationRows({
-                ...inputs,
-                emit: emitOptions({ ...inputs.emit, specularGlossiness: true }),
-            }),
-        /BBLITE_MATERIAL_SPEC_GLOSS/,
-    );
 });
 
 test("composition and refusal rows report this scene's facts", () => {
@@ -746,12 +731,16 @@ function sourceFiles(
 
 /**
  * Every `#define BBLITE_*` a generated tree can carry, by the emitter that
- * writes it. The emitters are the authority: scanning them is scanning
- * every tree at once, before any is generated, and holds for the pair
- * metallicReflectanceCapabilityDefines emits and the derived expressions.
+ * writes it: the capability units, and the defines other emitters spell in
+ * their own source.
  */
 function emittedDefines(): Map<string, string> {
-    const defines = new Map<string, string>();
+    const defines = new Map<string, string>(
+        renderCapabilities([], emitOptions()).map(({ define }) => [
+            define,
+            join("src", "render-capabilities.ts"),
+        ]),
+    );
     for (const file of sourceFiles("src", [".ts"])) {
         for (const match of readFileSync(file, "utf8").matchAll(
             /#define (BBLITE_[A-Z0-9_]+)/g,
@@ -785,9 +774,41 @@ test("every emitted BBLITE_ define has a capability row", () => {
                 (row) => row.name === define && row.mechanism === "capability",
             ),
             `${emitter} can emit ${define} with no capability row; add it ` +
-                "to capabilityRows in src/feature-activation.ts",
+                "to renderCapabilities in src/render-capabilities.ts",
         );
     }
+});
+
+test("the capability header and the inventory state one value per define", () => {
+    for (const inputs of [
+        scene33Inputs(),
+        dispersiveInputs(),
+        everythingOnInputs(),
+        familyInputs(),
+    ]) {
+        const rows = featureActivationRows(inputs);
+        const header = renderCapabilitiesHeader(
+            renderCapabilities(inputs.features, inputs.emit),
+        );
+        const plain = [
+            ...header.matchAll(/^#define (BBLITE_\w+) (\d+)$/gm),
+        ].map(([, define, value]) => [define!, Number(value) > 0] as const);
+        assert.ok(plain.length > 40);
+        for (const [define, on] of plain)
+            assert.equal(named(rows, define).active, on, define);
+    }
+});
+
+test("the harmonic degree and payload count are written as numbers", () => {
+    const inputs = familyInputs();
+    const header = renderCapabilitiesHeader(
+        renderCapabilities(inputs.features, {
+            ...inputs.emit,
+            splatSh: { degree: 3, textureCount: 3, base: "", wgsl: "" },
+        }),
+    );
+    assert.match(header, /^#define BBLITE_SPLAT_SH 3$/m);
+    assert.match(header, /^#define BBLITE_SPLAT_SH_TEXTURES 3$/m);
 });
 
 test("every emitted BBLITE_ define has a reader", () => {
@@ -860,21 +881,17 @@ test("an unmapped manifest feature surfaces as the 'none' drift row", () => {
     assert.equal(drifted.active, true);
 });
 
-test("a merge that stops matching its recorded reasons fails loudly", () => {
-    const inputs = scene33Inputs();
-    // The emitted define says clearcoat, but no composed variant spliced
-    // the fragment: the emit options and the composed set have drifted
-    // apart, which must refuse rather than publish a wrong row.
+test("an emitted capability its plan gives no reason for fails loudly", () => {
+    // The emit option says the scene transmits while the activation plan
+    // decided it does not: refuse rather than publish a row without a reason.
+    const inputs = familyInputs();
     assert.throws(
         () =>
             featureActivationRows({
                 ...inputs,
-                emit: emitOptions({
-                    ...inputs.emit,
-                    clearcoat: true,
-                }),
+                emit: emitOptions({ ...inputs.emit, transmission: true }),
             }),
-        /BBLITE_MATERIAL_CLEARCOAT/,
+        /BBLITE_RENDERER_TRANSMISSION/,
     );
 });
 
@@ -994,15 +1011,6 @@ test("emit-option rows cover the sprite, effect and particle options", () => {
     assert.match(palette.activatedBy, /per-bone\s+texture/);
     assert.match(palette.upstreamProvenance, /gltf-feature-skeleton\.ts/);
 
-    // The derived colour-lane option cross-checks its feature, like its
-    // capability twin.
-    const colors = named(
-        featureActivationRows(everythingOnInputs()),
-        "gpuInstanceColors",
-    );
-    assert.equal(colors.active, true);
-    assert.match(colors.activatedBy, /mesh:thin-instance-colors/);
-
     // The inactive arms on a scene that reaches none of the families.
     const off = featureActivationRows(scene33Inputs());
     assert.equal(named(off, "spriteCustomShaders").active, false);
@@ -1059,7 +1067,10 @@ test("the new families' generation refusals are inventoried", () => {
     const physics = named(rows, "refusal:physics-shapes");
     assert.equal(physics.active, false);
     assert.equal(physics.mechanism, "generation-refusal");
-    assert.match(physics.activatedBy, /^checked: every reached physics shape/);
+    assert.match(
+        physics.activatedBy,
+        /^checked: every createPhysicsShape call/,
+    );
     assert.match(physics.upstreamProvenance, /havok\.ts/);
 
     assert.match(
@@ -1071,14 +1082,14 @@ test("the new families' generation refusals are inventoried", () => {
     assert.match(liveSet.activatedBy, /^checked 1 frozen/);
     assert.match(
         liveSet.upstreamProvenance,
-        /particle-scene\.ts registerNodeParticleSet/,
+        /particle-scene\.ts#registerNodeParticleSet/,
     );
 
     // The nothing-to-check arms.
     const off = featureActivationRows(scene33Inputs());
     assert.equal(
         named(off, "refusal:physics-shapes").activatedBy,
-        "no physics shapes to check",
+        "no physics world to check",
     );
     assert.equal(
         named(off, "refusal:ktx-format").activatedBy,
@@ -1186,11 +1197,10 @@ test("every claimed reader of a runtime feature reads it", () => {
         )
         .map((file) => readFileSync(file, "utf8"))
         .join("\n");
+    const always = reachedGeneratedSources([]).length;
     const buildReads = (name: string): boolean =>
         (featureSources[name as Feature] ?? []).length > 0 ||
-        generatedSourceRules.some((rule) =>
-            rule.features.some((feature) => feature === name),
-        ) ||
+        reachedGeneratedSources([name]).length > always ||
         cmake.includes(`"${name}"`) ||
         featureMacrosOf(name).length > 0;
     const rows = featureActivationRows(everythingOnInputs()).filter(
@@ -1199,24 +1209,22 @@ test("every claimed reader of a runtime feature reads it", () => {
     const wrong: string[] = [];
     for (const row of rows) {
         const quoted = `"${row.name}"`;
-        // Every reached feature is listed in features.cmake; claiming it as
-        // the consumer means something past the walk tests the name.
-        const read =
-            buildReads(row.name) ||
-            readers.includes(quoted) ||
-            adaptations.includes(quoted);
+        const built = buildReads(row.name);
+        const generated =
+            readers.includes(quoted) || adaptations.includes(quoted);
         for (const consumer of row.consumers) {
             const reads =
                 consumer === "inventory"
-                    ? !read
+                    ? !built && !generated
                     : consumer === "feature macros"
                       ? featureMacrosOf(row.name).length > 0
-                      : consumer === "features.cmake" ||
-                          consumer === "vcpkg manifest"
-                        ? read
-                        : consumer === "fidelity.json"
-                          ? adaptations.includes(quoted)
-                          : readers.includes(quoted);
+                      : consumer === "features.cmake"
+                        ? built
+                        : consumer === "generator"
+                          ? generated && !built
+                          : consumer === "fidelity.json"
+                            ? adaptations.includes(quoted)
+                            : readers.includes(quoted);
             if (!reads) wrong.push(`${row.name} claims '${consumer}'`);
         }
     }
@@ -1227,40 +1235,101 @@ test("every claimed reader of a runtime feature reads it", () => {
     );
 });
 
-test("scene-arms:tone-mapping accepts combined scene environment:ibl and asset EXT_lights_image_based", () => {
-    // Scene code already reached `environment:ibl`, so asset-feature-join
-    // does not record `"environment:ibl"` in `assetJoinedFeatures`, while
-    // `emit.imageBasedLighting` is true from the asset's EXT_lights_image_based
-    // and compose-pipeline includes tone mapping `[true]`.
-    const rows = featureActivationRows({
-        features: [
-            "core",
-            "backend:sdl",
-            "renderer:scene",
-            "environment:ibl",
-            "loader:gltf",
-        ],
-        assetJoinedFeatures: new Map(),
-        specialization: specialization(),
-        activation: activationPlan(),
-        emit: emitOptions({
-            imageBasedLighting: true,
-            pinnedVariants: variants(1, { fragmentKey: "ibl" }),
-        }),
-        imageCodecs: [],
-        gltfAssetNames: ["ibl.glb"],
-        composition: {
-            lightKinds: [],
-            toneMappingStates: [true],
-            mutableToneMappingEnabled: false,
-        },
-    });
-    const toneMapping = rows.find(
-        (row) => row.name === "scene-arms:tone-mapping",
+test("every provenance names files and symbols that exist", () => {
+    const store = sharedUpstreamStore();
+    const sources = new Map<string, string | undefined>();
+    // A pinned file, or one of this repository's the text names beside it.
+    const sourceOf = (path: string): string | undefined => {
+        if (!sources.has(path))
+            sources.set(
+                path,
+                store.hasSource(path)
+                    ? store.getSource(path)
+                    : existsSync(path)
+                      ? readFileSync(path, "utf8")
+                      : undefined,
+            );
+        return sources.get(path);
+    };
+    const wrong: string[] = [];
+    for (const { name, upstreamProvenance } of featureActivationRows(
+        everythingOnInputs(),
+    ))
+        // `path#symbol`, or a camel-case name right after the path.
+        for (const [, path, mark, symbol] of upstreamProvenance.matchAll(
+            /(src\/[\w./-]+?\.ts)(?:(#| \(?)([A-Za-z_$][\w$]*))?/g,
+        )) {
+            const source = sourceOf(path!);
+            if (source === undefined) wrong.push(`${name}: no file ${path}`);
+            else if (
+                symbol !== undefined &&
+                (mark === "#" || /[a-z0-9][A-Z]/.test(symbol)) &&
+                !source.split(/[^\w$]+/).includes(symbol)
+            )
+                wrong.push(`${name}: no ${symbol} in ${path}`);
+        }
+    assert.deepEqual(wrong, []);
+});
+
+test("tone-mapping states are the ones the pinned loaders write", () => {
+    const states = (
+        features: string[],
+        program: {
+            imageBasedLight?: boolean;
+            optionalEnvironment?: boolean;
+            mutable?: boolean;
+        } = {},
+    ): boolean[] =>
+        reachedToneMappingStates(sharedPinnedContext(), {
+            features,
+            imageBasedLight: false,
+            optionalEnvironment: false,
+            mutable: false,
+            ...program,
+        }).map(({ enabled }) => enabled);
+    assert.deepEqual(states([]), [false]);
+    assert.deepEqual(states(["environment:ibl", "environment:env"]), [true]);
+    for (const feature of [
+        "environment:hdr",
+        "environment:dds",
+        "environment:procedural-sky",
+    ])
+        assert.deepEqual(states(["environment:ibl", feature]), [false]);
+    assert.deepEqual(states(["environment:ibl"], { imageBasedLight: true }), [
+        true,
+    ]);
+    assert.deepEqual(states(["environment:env", "environment:hdr"]), [
+        true,
+        false,
+    ]);
+    assert.deepEqual(
+        states(["environment:env"], { optionalEnvironment: true }),
+        [false, true],
     );
-    assert.ok(toneMapping);
-    assert.equal(toneMapping.active, true);
-    assert.match(toneMapping.activatedBy, /EXT_lights_image_based/);
+    assert.deepEqual(states([], { mutable: true }), [false, false, true]);
+});
+
+test("scene-arms:tone-mapping gives the reasons the states were reached for", () => {
+    const inputs = scene33Inputs();
+    const toneMappingStates = reachedToneMappingStates(sharedPinnedContext(), {
+        features: inputs.features,
+        imageBasedLight: true,
+        optionalEnvironment: false,
+        mutable: false,
+    });
+    const row = named(
+        featureActivationRows({
+            ...inputs,
+            composition: { ...inputs.composition, toneMappingStates },
+        }),
+        "scene-arms:tone-mapping",
+    );
+    assert.equal(row.active, true);
+    assert.match(row.activatedBy, /environment:env turns tone mapping on/);
+    assert.match(
+        row.activatedBy,
+        /EXT_lights_image_based turns tone mapping on/,
+    );
 });
 
 test("checked emit-option rows refuse drift against specialization and asset lights", () => {
@@ -1270,12 +1339,12 @@ test("checked emit-option rows refuse drift against specialization and asset lig
         specialization: specialization(),
         activation: activationPlan(),
         emit: emitOptions(),
+        imageBasedLighting: false,
         imageCodecs: [],
         gltfAssetNames: ["scene.glb"],
         composition: {
             lightKinds: [],
-            toneMappingStates: [false],
-            mutableToneMappingEnabled: false,
+            toneMappingStates: [toneMapping(false)],
         },
     });
     for (const [label, mutate] of [
@@ -1300,7 +1369,6 @@ test("checked emit-option rows refuse drift against specialization and asset lig
         [
             "animationPointerMaterials",
             (inputs: FeatureActivationInputs) => {
-                inputs.specialization.animationPointerMaterials = true;
                 inputs.emit.animationPointerMaterials = true;
             },
         ],

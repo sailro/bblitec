@@ -124,8 +124,11 @@ public:
             algorithm(settled);
         }
         // A listener removed by an earlier one, or by an abort algorithm above, does not run.
-        current.listeners.dispatch_with([](Listener& listener) { invoke(listener); });
+        current.listeners.dispatch_while([&current] { return !listeners_stopped(current.event); },
+                                         [](Listener& listener) { invoke(listener); });
     }
+    /** What the listeners' event methods do to the `abort` event, the one a signal fires. */
+    [[nodiscard]] const TargetEventFlags& abort_event() const { return state().event; }
 
     [[nodiscard]] const void* get() const noexcept { return state_.get(); }
     explicit operator bool() const noexcept { return static_cast<bool>(state_); }
@@ -145,6 +148,7 @@ private:
         bool aborted = false;
         std::optional<Error> reason;
         PlatformEventListeners<void(), ListenerKey> listeners;
+        TargetEventFlags event;
         std::vector<std::pair<AlgorithmId, Algorithm>> algorithms;
         AlgorithmId next_algorithm = 1;
         void gc_trace(const TraceVisitor& visitor) const {
@@ -206,31 +210,5 @@ public:
 private:
     AbortSignal signal_;
 };
-
-/**
- * DOM "add an event listener" with a `signal` option. An empty signal (the option absent) adds
- * plainly; an aborted one adds nothing. Otherwise `add(lease)` adds the listener (false for a
- * duplicate, which the signal never removes) and abort removes exactly that listener, before the
- * signal's own `abort` listeners run.
- */
-template <typename Add> void add_event_listener(const AbortSignal& signal, Add&& add) {
-    if (!signal) {
-        static_cast<void>(add(ListenerLeasePtr{}));
-        return;
-    }
-    if (signal.aborted())
-        return;
-    auto lease = std::make_shared<ListenerLease>();
-    if (!add(lease))
-        return;
-    const auto algorithm =
-        signal.add_algorithm([weak = std::weak_ptr<ListenerLease>(lease)](const Error&) {
-            if (const auto held = weak.lock()) {
-                held->removed = true;
-                held->release = nullptr;
-            }
-        });
-    lease->release = signal.algorithm_release(algorithm);
-}
 
 } // namespace bbl::js

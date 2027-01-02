@@ -89,19 +89,24 @@ upstream::SceneUniforms billboard_scene_block(const Scene& scene, const Engine& 
                                               const std::array<float, 16>& view);
 #endif
 
-#if BBLITE_EXTERNAL_RENDERABLES
-class ExternalRenderablePass;
+/** The extent a render task's bindings update for. */
+struct TaskUpdateExtent {
+    double width = 0, height = 0;
+};
 
 /** _buildBindings takes the update extent from config.depth ?? config.rt.
  * A geometry wrapper's texture is allocated at the frame-graph extent. */
 template <class State, class Target>
-GpuDrawUpdateContext task_draw_update_context(const FrameTaskRecord& task, const State& state,
-                                              const Target& pass_depth,
-                                              std::optional<CameraHandle> camera) {
+TaskUpdateExtent task_update_extent(const FrameTaskRecord& task, const State& state,
+                                    const Target& pass_depth) {
     const bool geometry = task.render.depth.source == RenderTextureSource::geometry_depth;
     return {static_cast<double>(geometry ? state.frame_graph_width : pass_depth.width),
-            static_cast<double>(geometry ? state.frame_graph_height : pass_depth.height), camera};
+            static_cast<double>(geometry ? state.frame_graph_height : pass_depth.height)};
 }
+
+#if BBLITE_EXTERNAL_RENDERABLES
+class ExternalRenderablePass;
+
 /**
  * The engine's scene layout rows (`Engine::webgpu_scene_uniform_bindings`):
  * the pin's `getSceneBindGroupLayout` rows its composed shaders declare, set
@@ -160,9 +165,10 @@ inline void pinned_mesh_light_selection(const Scene& scene, const Engine& engine
                       block.lc;
                   }) {
         std::uint32_t count = 0;
+        const MeshRecord& record = handle_at(engine.meshes, mesh);
         for_each_packed_light(scene, engine, upstream::pinned_max_lights,
                               [&](const LightRecord& light, std::size_t slot) {
-                                  if (!upstream::light_affects_mesh(light, mesh))
+                                  if (!upstream::light_affects_mesh(light, record))
                                       return;
                                   block.li[count / 4][count % 4] = static_cast<std::uint32_t>(slot);
                                   ++count;

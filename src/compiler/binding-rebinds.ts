@@ -15,7 +15,7 @@ const indexes = new WeakMap<
  * `x ??= v`, a pattern leaf, `x++`, a for-in/of target, a hoisted `var`'s
  * declaration -- by the binding they rebind.
  */
-export function fileRebinds(
+function fileRebinds(
     checker: ts.TypeChecker,
     file: ts.SourceFile,
 ): ReadonlyMap<ts.Symbol, readonly WriteSite[]> {

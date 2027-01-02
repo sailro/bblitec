@@ -46,13 +46,14 @@ import { LoweredSource, LoweringContext } from "./context.js";
 import { COMPOSITE_GIZMOS, EDIT_GIZMOS } from "../gizmo-shapes.js";
 import { snakeCase } from "../cpp-literals.js";
 import {
-    MAT4_BUFFER_ANNOTATION,
+    lowerMat4ComposeWriterCpp,
     vec3MemberBindings,
     lowerObjectComponents,
     lowerPinnedFunction,
     lowerTupleComponents,
 } from "./pinned-function-lowerer.js";
 import {
+    type PinnedCallSpelling,
     type PinnedBinding,
     type PinnedNumericScope,
     PinnedNumericLowerer,
@@ -73,13 +74,18 @@ import {
 import { pinnedPolyhedron } from "../pinned-polyhedra.js";
 import { lowerPointerDrag } from "./pointer-drag-lowerer.js";
 import {
+    pinnedVec3Call,
+    pinnedVec3Calls,
+    pinnedVec3Include,
+} from "./pinned-vec3.js";
+import {
     pinnedGizmoBoundsGeometry,
     pinnedGizmoFollowGeometry,
     pinnedGizmoGeometry,
 } from "./pinned-gizmo-geometry.js";
 import { lowerComputeAabb } from "./pinned-compute-aabb.js";
 import { recordAt } from "../compiler/record-access.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, sameSyntax } from "../compiler/syntax.js";
 import { transformNodeDefaults } from "../pinned-mesh-defaults.js";
 
 const UTILITY_MODULE = "src/gizmo/utility-layer.ts";
@@ -87,8 +93,6 @@ const MATH_MODULE = "src/gizmo/gizmo-math.ts";
 const CORE_MODULE = "src/gizmo/gizmo-core.ts";
 const CAMERA_MODULE = "src/gizmo/camera-gizmo.ts";
 const LIGHT_MODULE = "src/gizmo/light-gizmo.ts";
-const LENGTH_MODULE = "src/math/length-vec3.ts";
-const NORMALIZE_MODULE = "src/math/normalize-vec3.ts";
 const AXIS_DRAG_MODULE = "src/gizmo/axis-drag-gizmo.ts";
 const AXIS_SCALE_MODULE = "src/gizmo/axis-scale-gizmo.ts";
 const PLANE_DRAG_MODULE = "src/gizmo/plane-drag-gizmo.ts";
@@ -117,7 +121,6 @@ function vec4f(lanes: readonly string[]): string {
 }
 
 const MAT4_FROM_QUAT_MODULE = "src/math/create-mat4-from-quat.ts";
-const MAT4_COMPOSE_MODULE = "src/math/compose-mat4-into-buffer.ts";
 
 /**
  * Where a folded sub-gizmo call may be broken across lines. The composite
@@ -369,17 +372,13 @@ export class GizmoLowerer {
 
     /** The pin's own quaternion helpers, as C++. */
     private mathHelpers(): string {
-        const calls = new Map([
+        const calls = new Map<string, PinnedCallSpelling>([
             [
                 "quatFromBjsEuler",
                 (args: readonly string[]): string =>
                     `quat_from_bjs_euler(${args.join(", ")})`,
             ],
-            [
-                "lengthVec3",
-                (args: readonly string[]): string =>
-                    `length_vec3(${args.join(", ")})`,
-            ],
+            ...pinnedVec3Calls("lengthVec3", "normalizeVec3"),
             [
                 "quatFromAxisAngle",
                 (args: readonly string[]): string =>
@@ -462,29 +461,11 @@ export class GizmoLowerer {
             this.context,
             MATH_MODULE,
             "directionToQuat",
-            [
-                {
-                    pinned: "dir",
-                    kind: "record",
-                    cpp: "dir",
-                    // `const auto&`: the pin's `Vec3` is a JavaScript
-                    // number triple, and the two callers hold it at
-                    // different widths -- a light's `direction` is the
-                    // float the record stores, a gizmo's drag axis is the
-                    // double the scene wrote. The annotation below is
-                    // what checks the pin still spells it `Vec3`.
-                    cppType: "auto",
-                    annotation: "Vec3",
-                },
-            ],
+            [{ pinned: "dir", kind: "vec3", cpp: "dir" }],
             {
                 cppName: "direction_to_quat",
                 calls,
                 memberBindings: new Map([
-                    ...vec3MemberBindings(
-                        "dir",
-                        (axis) => "static_cast<double>(dir." + axis + ")",
-                    ),
                     // The pin's own constant, at the width its body reads
                     // it: a JavaScript number, so a double here.
                     ["Math.PI", { cpp: "pi_double", type: "scalar" as const }],
@@ -527,80 +508,9 @@ export class GizmoLowerer {
                     "decomposeMat4(m).rotation.",
             );
         }
-        // The four the editing widgets add. `lookAtQuat` is what orients
-        // every one of their roots onto its drag axis or plane normal,
-        // and it is the pin's own shortest-arc rotation rather than a
-        // second copy of it -- so are the three helpers under it, down to
-        // the `Math.hypot(...) || 1` guard `quatNormalize` opens with.
-        const lengthVec3 = lowerPinnedFunction(
-            this.context,
-            LENGTH_MODULE,
-            "lengthVec3",
-            [
-                {
-                    pinned: "v",
-                    kind: "record",
-                    cpp: "v",
-                    cppType: "auto",
-                    annotation: "Vec3",
-                },
-            ],
-            {
-                cppName: "length_vec3",
-                calls,
-                memberBindings: new Map([
-                    ...vec3MemberBindings(
-                        "v",
-                        (axis) => "static_cast<double>(v." + axis + ")",
-                    ),
-                ]),
-                returns: "double",
-            },
-        );
-        const normalizeVec3 = lowerPinnedFunction(
-            this.context,
-            NORMALIZE_MODULE,
-            "normalizeVec3",
-            [
-                {
-                    pinned: "v",
-                    kind: "record",
-                    cpp: "v",
-                    cppType: "auto",
-                    annotation: "Vec3",
-                },
-            ],
-            {
-                cppName: "normalize_vec3",
-                calls,
-                memberBindings: new Map([
-                    ...vec3MemberBindings(
-                        "v",
-                        (axis) => "static_cast<double>(v." + axis + ")",
-                    ),
-                ]),
-                returns: {
-                    type: "Vec3d",
-                    value: (lowerer, expression) =>
-                        vec3d(
-                            lowerObjectComponents(
-                                this.context,
-                                lowerer,
-                                expression ??
-                                    this.context.contractError(
-                                        this.context.functionDeclaration(
-                                            NORMALIZE_MODULE,
-                                            "normalizeVec3",
-                                        ).declaration,
-                                        "Expected pinned normalizeVec3 to " +
-                                            "return a value.",
-                                    ),
-                                ["x", "y", "z"],
-                            ),
-                        ),
-                },
-            },
-        );
+        // What the editing widgets add. `lookAtQuat` orients every one of
+        // their roots onto its drag axis or plane normal: the pin's own
+        // shortest-arc rotation, over the helpers below.
         const quatFromAxisAngle = lowerPinnedFunction(
             this.context,
             MATH_MODULE,
@@ -680,24 +590,11 @@ export class GizmoLowerer {
                     cppType: "std::array<float, 16>",
                     annotation: "Mat4",
                 },
-                {
-                    pinned: "dir",
-                    kind: "record",
-                    cpp: "dir",
-                    cppType: "auto",
-                    annotation: "Vec3",
-                },
+                { pinned: "dir", kind: "vec3", cpp: "dir" },
             ],
             {
                 cppName: "transform_direction_by_world",
-                calls: new Map([
-                    ...calls,
-                    [
-                        "normalizeVec3",
-                        (args: readonly string[]): string =>
-                            `normalize_vec3(${args.join(", ")})`,
-                    ],
-                ]),
+                calls,
                 memberBindings: new Map([
                     ...([0, 1, 2, 4, 5, 6, 8, 9, 10] as const).map(
                         (index): [string, PinnedBinding] => [
@@ -707,10 +604,6 @@ export class GizmoLowerer {
                                 type: "scalar",
                             },
                         ],
-                    ),
-                    ...vec3MemberBindings(
-                        "dir",
-                        (axis) => "static_cast<double>(dir." + axis + ")",
                     ),
                 ]),
                 returns: {
@@ -737,14 +630,16 @@ export class GizmoLowerer {
                                     "combination.",
                             );
                         }
-                        return `normalize_vec3(${vec3d(
-                            lowerObjectComponents(
-                                this.context,
-                                lowerer,
-                                returned.arguments[0]!,
-                                ["x", "y", "z"],
+                        return pinnedVec3Call("normalizeVec3", [
+                            vec3d(
+                                lowerObjectComponents(
+                                    this.context,
+                                    lowerer,
+                                    returned.arguments[0]!,
+                                    ["x", "y", "z"],
+                                ),
                             ),
-                        )})`;
+                        ]);
                     },
                 },
             },
@@ -753,33 +648,19 @@ export class GizmoLowerer {
             this.context,
             MATH_MODULE,
             "lookAtQuat",
-            [
-                {
-                    pinned: "dir",
-                    kind: "record",
-                    cpp: "dir",
-                    cppType: "auto",
-                    annotation: "Vec3",
-                },
-            ],
+            [{ pinned: "dir", kind: "vec3", cpp: "dir" }],
             {
                 cppName: "look_at_quat",
                 calls,
-                memberBindings: new Map([
-                    ...vec3MemberBindings(
-                        "dir",
-                        (axis) => "static_cast<double>(dir." + axis + ")",
-                    ),
-                ]),
+                memberBindings: new Map([]),
                 returns: this.quatReturn(MATH_MODULE, "lookAtQuat"),
             },
         );
         // Each helper is emitted beside the widgets that call it, because
         // an emitted static function nothing calls is an error under
-        // -Werror. `lengthVec3` and `normalizeVec3` serve `directionToQuat`,
-        // which the light gizmo and the editing widgets reach; the
-        // shortest-arc trio is called only from an editing widget's root
-        // orientation; the rotation decomposition from the camera follow,
+        // -Werror. `directionToQuat` turns the light gizmo and the axis-scale
+        // widget; the shortest-arc trio is called only from an editing
+        // widget's root orientation; the rotation decomposition from the camera follow,
         // the editing follow and the cage's refresh.
         const camera = this.reachesCameraGizmo();
         const light = this.reachesLightGizmo();
@@ -788,8 +669,8 @@ export class GizmoLowerer {
         return [
             ...(camera || light || editing ? [quatFromBjsEuler] : []),
             ...(light || boundingBox ? [rotateVec3ByQuat] : []),
-            ...(light || editing
-                ? [directionToQuat, lengthVec3, normalizeVec3]
+            ...(light || this.features.includes("gizmo:axis-scale")
+                ? [directionToQuat]
                 : []),
             ...(editing
                 ? [
@@ -1075,7 +956,9 @@ export class GizmoLowerer {
                     node.expression.text === "normalizeVec3") &&
                 node.arguments.length === 1
             ) {
-                return `normalize_vec3(${render(node.arguments[0]!)})`;
+                return pinnedVec3Call("normalizeVec3", [
+                    render(node.arguments[0]!),
+                ]);
             }
             if (ts.isObjectLiteralExpression(node)) {
                 return vec3d(
@@ -1585,26 +1468,6 @@ MaterialHandle gizmo_material(
     return material;
 }
 
-/** A widget's root: a node at the origin, oriented onto its axis. */
-TransformNodeHandle edit_gizmo_root(
-    Engine& engine,
-    Scene& scene,
-    const std::array<double, 4>& rotation,
-    Vec3 scaling) {
-    const TransformNodeHandle root = create_transform_node(
-        engine,
-        "gizmoRoot",
-        Vec3d{0.0, 0.0, 0.0},
-        Vec4{
-            static_cast<float>(rotation[0]),
-            static_cast<float>(rotation[1]),
-            static_cast<float>(rotation[2]),
-            static_cast<float>(rotation[3])},
-        scaling);
-    add_to_scene(scene, root);
-    return root;
-}
-
 /** One rendered widget part, placed the way the pinned body places it. */
 void edit_gizmo_mesh(
     Engine& engine,
@@ -1732,16 +1595,12 @@ EditGizmoHandle push_edit_gizmo(
         // Every one of the four attaches the same way upstream -- bind the
         // node, enable the drag -- so one generated entry point serves all
         // four, and a pin that changed one of the bodies fails here.
-        const attachBodies = EDIT_MODULES.map(({ modulePath, attach }) =>
-            this.context
-                .functionDeclaration(modulePath, attach)
-                .declaration.body!.getText(this.context.sourceFile(modulePath)),
+        const [firstAttach, ...otherAttaches] = EDIT_MODULES.map(
+            ({ modulePath, attach }) =>
+                this.context.functionDeclaration(modulePath, attach).declaration
+                    .body!,
         );
-        if (
-            new Set(
-                attachBodies.map((body) => body.replace(/\s+/g, " ").trim()),
-            ).size !== 1
-        ) {
+        if (!otherAttaches.every((body) => sameSyntax(body, firstAttach!))) {
             this.context.contractError(
                 this.context.functionDeclaration(
                     AXIS_DRAG_MODULE,
@@ -2542,7 +2401,7 @@ EditGizmoHandle create_axis_scale_gizmo(
     const std::array<double, 4> baked =
         uniform_scaling
             ? std::array<double, 4>{${identityRotation.join(", ")}}
-            : direction_to_quat(normalize_vec3(drag_axis));
+            : direction_to_quat(${pinnedVec3Call("normalizeVec3", ["drag_axis"])});
     const TransformNodeHandle root = edit_gizmo_root(
         engine,
         scene,
@@ -3175,7 +3034,7 @@ ${
                 ],
             ]),
             tupleCalls: new Map([["rotateVec3ByQuat", 3]]),
-            vec3Literal: (x, y, z) => vec3d([x, y, z]),
+            recordLiteral: recordLiteralCpp,
             returnValue: (expression) =>
                 expression
                     ? lowerer!.expression(expression)
@@ -3348,7 +3207,7 @@ std::array<float, 16> bbox_mat4_from_quat(
                 ],
             ]),
 
-            vec3Literal: (x, y, z) => vec3d([x, y, z]),
+            recordLiteral: recordLiteralCpp,
         };
     }
 
@@ -3678,7 +3537,7 @@ std::array<float, 16> bbox_mat4_from_quat(
             new PinnedNumericLowerer(file, {
                 bindings: new Map(),
                 calls: new Map(),
-                vec3Literal: (x, y, z) => vec3d([x, y, z]),
+                recordLiteral: recordLiteralCpp,
             }).expression(element),
         );
 
@@ -4074,97 +3933,17 @@ std::array<float, 16> bbox_mat4_from_quat(
                 "createBoundingBoxGizmo",
             )}
 
-/** The pin's AabbBounds, which its layout reads four vectors off. */
-struct BoundingBoxBounds {
-    Vec3d min{};
-    Vec3d max{};
-    Vec3d centre{};
-    Vec3d size{};
-};
-
 ${pinnedGizmoBoundsGeometry(this.context)}
 
 using upstream::mat4_multiply_into;
 
-${lowerPinnedFunction(
-    this.context,
-    MAT4_COMPOSE_MODULE,
-    "composeMat4IntoBuffer",
-    [
-        {
-            pinned: "dst",
-            kind: "mat4",
-            annotation: MAT4_BUFFER_ANNOTATION,
-            cpp: "dst",
-        },
-        { pinned: "off", kind: "number", cpp: "off" },
-        { pinned: "tx", kind: "number", cpp: "tx" },
-        { pinned: "ty", kind: "number", cpp: "ty" },
-        { pinned: "tz", kind: "number", cpp: "tz" },
-        { pinned: "qx", kind: "number", cpp: "qx" },
-        { pinned: "qy", kind: "number", cpp: "qy" },
-        { pinned: "qz", kind: "number", cpp: "qz" },
-        { pinned: "qw", kind: "number", cpp: "qw" },
-        { pinned: "sx", kind: "number", cpp: "sx" },
-        { pinned: "sy", kind: "number", cpp: "sy" },
-        { pinned: "sz", kind: "number", cpp: "sz" },
-    ],
-    { cppName: "mat4_compose_into", returns: "void" },
-)}
+${lowerMat4ComposeWriterCpp(this.context, { cppName: "mat4_compose_into" })}
 
 ${fromQuat}
 
 ${computeAabb}
 
 ${rotatePoint}
-
-/**
- * The three TRS writes a pinned placement callback performs.
- *
- * A cage handle carries no parent and is positioned directly in world
- * space, so each write is one record store plus a dirty mark -- and the
- * quaternion goes through the setter, which is what selects the quaternion
- * lane over the record's Euler one.
- */
-void bbox_set_position(
-    Engine& engine,
-    MeshHandle mesh,
-    double x,
-    double y,
-    double z) {
-    ${recordAt("engine.meshes", "mesh")}.position = Vec3d{x, y, z};
-    mark_mesh_dirty(engine, mesh);
-}
-
-void bbox_set_scaling(
-    Engine& engine,
-    MeshHandle mesh,
-    double x,
-    double y,
-    double z) {
-    ${recordAt("engine.meshes", "mesh")}.scaling = Vec3{
-        static_cast<float>(x),
-        static_cast<float>(y),
-        static_cast<float>(z)};
-    mark_mesh_dirty(engine, mesh);
-}
-
-void bbox_set_rotation(
-    Engine& engine,
-    MeshHandle mesh,
-    double x,
-    double y,
-    double z,
-    double w) {
-    set_mesh_rotation_quaternion(
-        engine,
-        mesh,
-        Vec4{
-            static_cast<float>(x),
-            static_cast<float>(y),
-            static_cast<float>(z),
-            static_cast<float>(w)});
-}
 
 // ${this.context.provenance(BOUNDING_BOX_MODULE, "buildEdge")}
 void bbox_place_edge(
@@ -4211,32 +3990,6 @@ void bbox_layout(
     Vec3d world_center{};
 ${boxAxes}
 ${layoutBody}
-}
-
-/**
- * computeBoundsRecursive's parent-chain test, over the native tables.
- *
- * Upstream one SceneNode walks its own parent link to the root; a mesh here
- * parents to a mesh or to a transform node and the two live in different
- * tables, so the walk asks each link which it has.
- */
-bool bbox_is_descendant(
-    const Engine& engine,
-    const MeshRecord& mesh,
-    TransformNodeHandle root) {
-    if (mesh.transform_parent.value >= engine.transform_nodes.size()) {
-        if (mesh.parent.value >= engine.meshes.size()) return false;
-        return bbox_is_descendant(
-            engine,
-            ${recordAt("engine.meshes", "mesh.parent")},
-            root);
-    }
-    TransformNodeHandle node = mesh.transform_parent;
-    while (node.value < engine.transform_nodes.size()) {
-        if (node.value == root.value) return true;
-        node = ${recordAt("engine.transform_nodes", "node")}.parent;
-    }
-    return false;
 }
 
 /**
@@ -4647,6 +4400,35 @@ void attach_bounding_box_gizmo_to_node(
         );
     }
 
+    /** The colour a pinned factory takes where the caller gives none. */
+    private optionColor(
+        modulePath: string,
+        factory: ts.FunctionDeclaration,
+        member: string,
+    ): string {
+        return pinnedOptionTuple(
+            this.context,
+            factory,
+            { member },
+            this.context.sourceFile(modulePath),
+        )
+            .map((lane) => this.context.doubleLiteral(lane))
+            .join(", ");
+    }
+
+    /** The one colour a pinned factory writes to a record's `member`. */
+    private writtenColor(
+        factory: ts.FunctionDeclaration,
+        member: string,
+    ): [number, number, number] {
+        const { right } = this.context.soleMemberAssignment(
+            factory,
+            member,
+            `Expected one pinned '${member}' write.`,
+        );
+        return this.context.numericTuple(right, factory.getSourceFile());
+    }
+
     /**
      * `createCameraGizmo` and `attachCameraGizmoToCamera`, emitted only for
      * a scene that builds a camera gizmo (`gizmo:camera`).
@@ -4706,14 +4488,14 @@ void attach_bounding_box_gizmo_to_node(
     gizmo.layer = layer;
     gizmo.material = create_standard_material(engine);
     set_material_diffuse_color(engine, gizmo.material,
-        js::Array<double>{0.5, 0.5, 0.5});
+        js::Array<double>{${this.optionColor(CAMERA_MODULE, cameraFactory, "color")}});
     ${recordAt("engine.materials", "gizmo.material")}.specular_color =
-        Color3{0.1f, 0.1f, 0.1f};
+        ${this.context.cppColor3(this.writtenColor(cameraFactory, "specularColor"))};
     gizmo.frustum_material = create_standard_material(engine);
     set_material_diffuse_color(engine, gizmo.frustum_material,
-        js::Array<double>{1.0, 1.0, 1.0});
+        js::Array<double>{${this.optionColor(CAMERA_MODULE, cameraFactory, "frustumColor")}});
     ${recordAt("engine.materials", "gizmo.frustum_material")}.emissive_factor =
-        Color3{1.0f, 1.0f, 1.0f};
+        ${this.context.cppColor3(this.writtenColor(cameraFactory, "emissiveColor"))};
     ${recordAt("engine.materials", "gizmo.frustum_material")}.disable_lighting = true;
     gizmo.root = create_transform_node(
         engine,
@@ -4925,7 +4707,7 @@ void attach_camera_gizmo_to_camera(
                         ts.isIdentifier(node.expression) &&
                         node.expression.text === direction.text
                     )
-                        return `static_cast<double>(light.direction.${node.name.text})`;
+                        return `light.direction.${node.name.text}`;
                     return undefined;
                 },
                 // `const dir = (light as ...).direction`: the light record's own.
@@ -5187,9 +4969,9 @@ void build_light_lines(
     gizmo.layer = layer;
     gizmo.material = create_standard_material(engine);
     set_material_diffuse_color(engine, gizmo.material,
-        js::Array<double>{0.5, 0.5, 0.5});
+        js::Array<double>{${this.optionColor(LIGHT_MODULE, lightFactory, "color")}});
     ${recordAt("engine.materials", "gizmo.material")}.specular_color =
-        Color3{0.1f, 0.1f, 0.1f};
+        ${this.context.cppColor3(this.writtenColor(lightFactory, "specularColor"))};
     gizmo.root = create_transform_node(
         engine,
         ${this.displayNodeArguments(lightFactory, "root", lightMath)});
@@ -5384,8 +5166,6 @@ void attach_light_gizmo_to_light(
             [AXIS_DRAG_MODULE, ["buildArrow"]],
             [AXIS_SCALE_MODULE, ["buildScaleArrow"]],
             [MATH_MODULE, ["lookAtQuat", "quatNormalize", "quatFromAxisAngle"]],
-            [LENGTH_MODULE, ["lengthVec3"]],
-            [NORMALIZE_MODULE, ["normalizeVec3"]],
             // The bounding-box cage, anchored whole: its factory, its
             // attach and the four builders behind its handle groups, so
             // a pin that renamed one fails generation by name rather
@@ -5475,7 +5255,7 @@ export async function registerUtilityLayer(utility: UtilityLayer): Promise<void>
         );
         const utilityDirection = this.context
             .numericTuple(utilityLight.arguments[0]!, utilityFile)
-            .map((component) => this.context.floatLiteral(component))
+            .map((component) => this.context.doubleLiteral(component))
             .join(", ");
         // `light.intensity = options.lightIntensity ?? 2` -- the pin's own
         // default, read from the coalesce rather than restated.
@@ -5488,6 +5268,7 @@ export async function registerUtilityLayer(utility: UtilityLayer): Promise<void>
         const camera = this.reachesCameraGizmo();
         const light = this.reachesLightGizmo();
         const editing = this.reachesEditGizmos();
+        const pointerDrag = this.features.includes("gizmo:pointer-drag");
         const lightGizmo = light ? this.lightGizmoSource() : undefined;
         return {
             modulePath: CAMERA_MODULE,
@@ -5502,10 +5283,12 @@ export async function registerUtilityLayer(utility: UtilityLayer): Promise<void>
 #include <bblite/runtime.hpp>
 #include <bblite/mesh_cpu_streams.hpp>
 #include <bblite/js_data.hpp>
-#include <bblite/upstream/camera_math.hpp>
+${boundingBox ? "#include <bblite/units/bounding_box_gizmo.hpp>\n" : ""}#include <bblite/units/gizmo.hpp>
+#include <bblite/units/mat4_decompose.hpp>
+${pointerDrag ? "#include <bblite/units/pointer_drag.hpp>\n" : ""}#include <bblite/upstream/camera_math.hpp>
 #include <bblite/upstream/renderer_plan.hpp>
 #include <bblite/upstream/pinned_matrix.hpp>
-#include <bblite/upstream/pinned_world_transform.hpp>
+${pinnedVec3Include}#include <bblite/upstream/pinned_world_transform.hpp>
 
 #include <algorithm>
 #include <array>
@@ -5517,66 +5300,13 @@ export async function registerUtilityLayer(utility: UtilityLayer): Promise<void>
 #include <string>
 
 namespace bbl {
+using namespace gizmo_detail;
 
 namespace {
 
 ${this.mathHelpers()}
 
-UtilityLayerRecord& layer_record(
-    Engine& engine,
-    UtilityLayerHandle layer) {
-    if (layer.value >= engine.utility_layers.size()) {
-        throw std::runtime_error("Invalid utility layer handle.");
-    }
-    return *${recordAt("engine.utility_layers", "layer")};
-}
-
-${
-    camera || light
-        ? `/** One gizmo mesh: the shared material, unpickable, added to the layer. */
-MeshHandle gizmo_mesh(
-    Engine& engine,
-    Scene& scene,
-    MeshHandle mesh,
-    MaterialHandle material) {
-    ${recordAt("engine.meshes", "mesh")}.material = material;
-    ${recordAt("engine.meshes", "mesh")}.pickable = false;
-    add_to_scene(scene, mesh);
-    return mesh;
-}
-
-`
-        : ""
-}${
-                camera || light || editing
-                    ? `void place_mesh(
-    Engine& engine,
-    MeshHandle mesh,
-    Vec3d position,
-    Vec3 scaling,
-    const std::array<double, 4>& rotation,
-    TransformNodeHandle parent) {
-    MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
-    record.position = position;
-    record.scaling = scaling;
-    // Through the setter rather than the field: a quaternion write also
-    // selects the quaternion lane over the record's Euler one, which is
-    // what the world composition reads.
-    set_mesh_rotation_quaternion(
-        engine,
-        mesh,
-        Vec4{
-            static_cast<float>(rotation[0]),
-            static_cast<float>(rotation[1]),
-            static_cast<float>(rotation[2]),
-            static_cast<float>(rotation[3])});
-    set_mesh_transform_parent(engine, mesh, parent);
-    mark_mesh_dirty(engine, mesh);
-}
-
-`
-                    : ""
-            }${pinnedGizmoGeometry(this.context, { camera, light })}
+${pinnedGizmoGeometry(this.context, { camera, light })}
 
 ${pinnedGizmoFollowGeometry(this.context, { camera, light, editing })}
 
@@ -5600,140 +5330,23 @@ UtilityLayerHandle create_utility_layer(Scene& main_scene, OverlayTargets target
     });
     const LightHandle light = create_hemispheric_light(
         engine,
-        Vec3{${utilityDirection}},
-        ${this.context.floatLiteral(utilityIntensity)});
-    ${recordAt("engine.lights", "light")}.ground_color = Color3{0.5f, 0.5f, 0.5f};
+        Vec3d{${utilityDirection}},
+        ${this.context.doubleLiteral(utilityIntensity)});
+    ${recordAt("engine.lights", "light")}.ground_color = ${this.context.cppColor3d(this.writtenColor(utility.declaration, "groundColor"))};
     add_to_scene(record->scene, light);
     engine.utility_layers.push_back(std::move(record));
     return UtilityLayerHandle{
         static_cast<std::uint32_t>(engine.utility_layers.size() - 1u)};
 }
 
-Scene& utility_layer_scene(Engine& engine, UtilityLayerHandle layer) {
-    return layer_record(engine, layer).scene;
-}
-
-void register_utility_layer(Engine& engine, UtilityLayerHandle layer) {
-    UtilityLayerRecord& record = layer_record(engine, layer);
-    register_scene(record.scene);
-    if (rendering_context_index(engine, *record.scene.identity()))
-        move_swapchain_overlays_after_base(*record.main_scene);
-}
-
-void dispose_utility_layer(Engine& engine, UtilityLayerHandle layer) {
-    dispose_scene(layer_record(engine, layer).scene);
-}
-
-${camera ? this.cameraGizmoSource() : ""}${lightGizmo ? lightGizmo.source : ""}${this.features.includes("gizmo:pointer-drag") ? "void initialize_pointer_gizmo(Engine&, UtilityLayerHandle, EditGizmoHandle, MaterialHandle, bool);" : ""}
+${camera ? this.cameraGizmoSource() : ""}${lightGizmo ? lightGizmo.source : ""}${pointerDrag ? "void initialize_pointer_gizmo(Engine&, UtilityLayerHandle, EditGizmoHandle, MaterialHandle, bool);" : ""}
 ${this.reachesEditGizmos() ? this.editGizmos() : ""}
 
-// ${this.context.provenance(
-                AXIS_DRAG_MODULE,
-                "attachAxisDragGizmoToNode",
-                "the three sibling widgets' identical attach bodies",
-            )}
-void attach_gizmo_to_node(
-    Engine& engine,
-    EditGizmoHandle gizmo,
-    MeshHandle node) {
-    EditGizmoRecord& record = ${recordAt("engine.edit_gizmos", "gizmo")};
-    record.attached_node = node;
-    record.attached_name = node.value != invalid_handle ? name_mesh(engine, node) : MeshName{};
-    record.enabled = node.value != invalid_handle;
-}
-
-bool pointer_drag_has_collider(
-    const Engine& engine,
-    PointerDragHandle drag,
-    MeshHandle mesh) {
-    if (
-        drag.value >= engine.edit_gizmos.size() ||
-        mesh.value >= engine.meshes.size()) {
-        return false;
-    }
-    // Visible geometry and enlarged invisible colliders share one root;
-    // both identify the widget, as in the pinned collider list.
-    return ${recordAt("engine.meshes", "mesh")}.transform_parent.value ==
-        ${recordAt("engine.edit_gizmos", "drag")}.root.value;
-}
-
-${
-    this.reachedComposites().length > 0
-        ? `
-// The pin keeps useLocalCoordinates as a plain mutable field on each
-// widget, read by its follow; this is that write. It sits inside the
-// composite gate because the composite fan-out below and the composite
-// factory bodies are its only callers -- a scene reaching the four single
-// widgets alone never sets the mode, and an emitted function nothing calls
-// is a -Werror failure.
-void set_edit_gizmo_local_coordinates(
-    Engine& engine,
-    EditGizmoHandle gizmo,
-    bool use_local) {
-    ${recordAt("engine.edit_gizmos", "gizmo")}.use_local_coordinates = use_local;
-}
-
-// ${this.context.provenance(
-              COMPOSITE_MODULE,
-              "attachPositionGizmoToNode",
-              "the composite coordinate-mode fan-out beside it",
-          )}
-void attach_composite_gizmo_to_node(
-    Engine& engine,
-    CompositeGizmoHandle gizmo,
-    MeshHandle node) {
-    for (std::uint32_t i = 0; i < gizmo.part_count; ++i) {
-        attach_gizmo_to_node(engine, gizmo.parts[i], node);
-    }
-}
-
-void set_composite_gizmo_local_coordinates(
-    Engine& engine,
-    CompositeGizmoHandle gizmo,
-    bool use_local) {
-    for (std::uint32_t i = 0; i < gizmo.local_coordinate_count; ++i) {
-        set_edit_gizmo_local_coordinates(
-            engine, gizmo.parts[i], use_local);
-    }
-}
-
-void dispose_composite_gizmo(
-    Engine& engine,
-    CompositeGizmoHandle gizmo,
-    UtilityLayerHandle layer) {
-    Scene& scene = utility_layer_scene(engine, layer);
-    for (std::uint32_t i = 0; i < gizmo.part_count; ++i) {
-        const EditGizmoHandle part = gizmo.parts[i];
-        if (part.value >= engine.edit_gizmos.size()) continue;
-        EditGizmoRecord& record = ${recordAt("engine.edit_gizmos", "part")};
-        record.dispose_pointer();
-        record.dispose_pointer = []() {};
-        std::vector<MeshHandle> meshes;
-        for (const MeshHandle mesh : scene.meshes) {
-            if (
-                mesh.value < engine.meshes.size() &&
-                ${recordAt("engine.meshes", "mesh")}.transform_parent.value ==
-                    record.root.value) {
-                meshes.push_back(mesh);
-            }
-        }
-        for (const MeshHandle mesh : meshes) {
-            remove_from_scene(scene, mesh);
-        }
-        record.attached_node = {};
-        record.attached_name.reset();
-        record.enabled = false;
-        record.dragging = false;
-        record.hovering = false;
-    }
-}
-`
-        : ""
-}
 ${boundingBox ? boundingBox.factories : ""}
-${this.features.includes("gizmo:pointer-drag") ? lowerPointerDrag(this.context, this.features.includes("gizmo:plane-rotation")) : ""}
+${pointerDrag ? lowerPointerDrag(this.context, this.features.includes("gizmo:plane-rotation")) : ""}
 } // namespace bbl
-`,
+#include <bblite/detail/gizmo_impl.inl>
+${this.reachedComposites().length > 0 ? "#include <bblite/detail/edit_gizmo_impl.inl>\n" : ""}${pointerDrag ? "#include <bblite/detail/pointer_drag_impl.inl>\n" : ""}`,
         };
     }
 }

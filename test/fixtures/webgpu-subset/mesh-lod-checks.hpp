@@ -132,7 +132,7 @@ inline js::Promise<js::PromiseVoid> check_selection(std::shared_ptr<bbl::GpuDevi
                         (meta.bounds_min[1] + meta.bounds_max[1]) / 2,
                         meta.bounds_min[2] - 1.5 * (meta.bounds_max[2] - meta.bounds_min[2])};
     frame.vertical_fov = 0.8;
-    frame.near = 0.1;
+    frame.near_ = 0.1;
     frame.target_width = 1280;
     frame.target_height = 720;
     frame.view_projection = js::Array<double>(16, 0.0);
@@ -164,7 +164,7 @@ inline js::Promise<js::PromiseVoid> check_selection(std::shared_ptr<bbl::GpuDevi
             params.precision(17);
             params << "{\"cameraPos\":[" << frame.camera_pos[0] << "," << frame.camera_pos[1] << ","
                    << frame.camera_pos[2] << "],\"verticalFov\":" << frame.vertical_fov
-                   << ",\"near\":" << frame.near << ",\"targetWidth\":" << frame.target_width
+                   << ",\"near\":" << frame.near_ << ",\"targetWidth\":" << frame.target_width
                    << ",\"targetHeight\":" << frame.target_height
                    << ",\"screenSpaceError\":" << frame.screen_space_error
                    << ",\"lodHysteresis\":" << frame.lod_hysteresis

@@ -27,7 +27,11 @@
 import ts from "typescript";
 import type { LoweringContext } from "./context.js";
 
-import { type PinnedBinding } from "./pinned-numeric-lowerer.js";
+import {
+    PinnedNumericLowerer,
+    type PinnedBinding,
+} from "./pinned-numeric-lowerer.js";
+import { standardFeatureRecordSources } from "./standard-material-record-sources.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 
 /** The module the extension and both its writers live in. */
@@ -47,21 +51,18 @@ interface PinnedChannel {
 }
 
 /**
- * Where this port keeps each channel's texture, by the pin's own slot name.
- *
- * A `null` means the generated loader fills no such slot, so the channel
- * writes the untextured identity — which is what the pin's own
- * `texture?.x ?? default` reads produce for an absent texture.
+ * The record member keeping the texture of a pinned slot. One filled by a
+ * render target carries the identity transform, which is what the pin's own
+ * `texture?.x ?? default` reads produce for it.
  */
-const channelSlots: Readonly<Record<string, string | null>> = {
-    diffuseTexture: "material.base_color_texture",
-    _emissiveTexture: null,
-    _bumpTexture: "material.bump_texture",
-    _specularTexture: "material.specular_texture",
-    _ambientTexture: "material.ambient_texture",
-    [LIGHTMAP_SLOT]: "material.lightmap_texture",
-    _opacityTexture: "material.opacity_texture",
-};
+function standardTextureSlot(property: string): string {
+    const source = standardFeatureRecordSources[property];
+    if (source?.kind !== "texture" || !source.slot)
+        throw new Error(
+            `The pinned Standard slot '${property}' has no record member in this port.`,
+        );
+    return source.slot;
+}
 
 /**
  * The pinned `Texture2D` transform properties, as this port's record spells
@@ -82,6 +83,14 @@ export const TEXTURE_UV_PROPERTIES: Readonly<
     invertY: { record: "uv_invert_y", value: "boolean" },
 };
 
+/** Where the record keeps `member` of the texture in a pinned slot. */
+export function standardTextureMember(
+    property: string,
+    member: "uAng" | "invertY",
+): string {
+    return `${standardTextureSlot(property)}.${TEXTURE_UV_PROPERTIES[member]!.record}`;
+}
+
 /** Why a store of a `TEXTURE_UV_PROPERTIES` property refuses. */
 export const TEXTURE_UV_REFUSALS = {
     storage: (property: string): string =>
@@ -99,21 +108,6 @@ export const TEXTURE_UV_REFUSALS = {
         "extension folds it against `uAng` — so it settles at " +
         "generation.",
 } as const;
-
-/**
- * The record correspondences the caller holds, passed in rather than
- * restated.
- *
- * `presence` maps a pinned slot name to the expression that says the record
- * carries it — the same one `standardFeatureRecordSources` derives that
- * channel's feature bit from, so a channel cannot compose while its texture
- * reads as absent. `coordIndex` likewise maps the pin's own `coordIndexKey`
- * to the record's UV-set field, or null where the loader fills none.
- */
-interface ChannelSources {
-    presence: Readonly<Record<string, string | null | undefined>>;
-    coordIndex: Readonly<Record<string, string | null | undefined>>;
-}
 
 /** The pinned `CHANNELS` table, read out of its own declaration. */
 function pinnedChannels(context: LoweringContext): PinnedChannel[] {
@@ -148,57 +142,76 @@ function pinnedChannels(context: LoweringContext): PinnedChannel[] {
     });
 }
 
-/** The three arguments one unrolled call site folds. */
+/**
+ * The three arguments one unrolled call site folds. Presence and UV set are
+ * the expressions the channel's feature bits derive from, so a channel
+ * cannot compose while its texture reads as absent.
+ */
 function channelArguments(
+    context: LoweringContext,
     channel: PinnedChannel,
-    sources: ChannelSources,
+    lightmapFlip: ts.Expression,
 ): { texture: string; usesUv2: string; legacyFlipV: string } {
-    if (!(channel.textureKey in channelSlots)) {
-        throw new Error(
-            `Pinned CHANNELS names slot '${channel.textureKey}', which has ` +
-                "no record source in this port.",
+    const recordSource = (property: string): string =>
+        standardFeatureRecordSources[property]?.cpp ??
+        context.contractError(
+            context.sourceFile(MODULE),
+            `Pinned CHANNELS names '${property}', which has no record source in this port.`,
         );
-    }
-    const slot = channelSlots[channel.textureKey]!;
-    const present = sources.presence[channel.textureKey];
-    if (slot !== null && !present) {
-        throw new Error(
-            `Pinned CHANNELS slot '${channel.textureKey}' has a record ` +
-                "member but no presence expression, so its channel could " +
-                "compose while its texture read as absent.",
-        );
-    }
-    const texture =
-        slot === null ? "nullptr" : `(${present}) ? &${slot} : nullptr`;
-    // `coordIndexKey !== null && material[coordIndexKey] === 1`: the first
-    // conjunct is the table's own answer, and the second folds to false for a
-    // UV set the generated loader never records.
-    const coordIndex =
-        channel.coordIndexKey === null
-            ? null
-            : (sources.coordIndex[channel.coordIndexKey] ?? null);
+    const present = recordSource(channel.textureKey);
+    const slot = standardTextureSlot(channel.textureKey);
     return {
-        texture,
-        usesUv2: coordIndex === null ? "false" : `${coordIndex} == 1`,
+        texture: `(${present}) ? &${slot} : nullptr`,
+        // `coordIndexKey !== null && material[coordIndexKey] === 1`: the
+        // first conjunct is the table's own answer.
+        usesUv2:
+            channel.coordIndexKey === null
+                ? "false"
+                : `${recordSource(channel.coordIndexKey)} == 1`,
+        // `textureKey === "_lightmapTexture" && ...`, likewise.
         legacyFlipV:
-            channel.textureKey === LIGHTMAP_SLOT && slot !== null
-                ? `(${present}) && ${slot}.uv_transform.u_ang == ${Math.PI}`
+            channel.textureKey === LIGHTMAP_SLOT
+                ? new PinnedNumericLowerer(context.sourceFile(MODULE), {
+                      bindings: new Map<string, PinnedBinding>([
+                          [
+                              "Math.PI",
+                              { cpp: "std::numbers::pi", type: "scalar" },
+                          ],
+                          [
+                              "texture",
+                              {
+                                  cpp: slot,
+                                  type: "scalar",
+                                  optional: {
+                                      present: `(${present})`,
+                                      // An absent texture is no angle: any
+                                      // value but the pin's own compares so.
+                                      members: new Map([
+                                          [
+                                              "uAng",
+                                              {
+                                                  cpp: standardTextureMember(
+                                                      LIGHTMAP_SLOT,
+                                                      "uAng",
+                                                  ),
+                                                  absent: "0.0",
+                                              },
+                                          ],
+                                      ]),
+                                  },
+                              },
+                          ],
+                      ]),
+                      calls: new Map(),
+                  }).truthTest(lightmapFlip)
                 : "false",
     };
-}
-
-interface LoweredStandardUvTransform {
-    /** Floats the whole block occupies. */
-    floatCount: number;
-    /** The struct, its size assertion, and the two emitted functions. */
-    source: string;
 }
 
 /** The pinned channel writer plus the unrolled data writer, as C++. */
 export function lowerStandardUvTransformWriter(
     context: LoweringContext,
-    sources: ChannelSources,
-): LoweredStandardUvTransform {
+): string {
     const file = context.sourceFile(MODULE);
     const constant = (name: string): number =>
         context.numericValue(context.variableInitializer(file, name), file);
@@ -291,14 +304,23 @@ export function lowerStandardUvTransformWriter(
         "coordIndexKey !== null && material[coordIndexKey] === 1",
         "writeUvTransformData usesUv2",
     );
-    context.assertExpressionShape(
-        call.arguments[7]!,
-        `textureKey === "${LIGHTMAP_SLOT}" && texture?.uAng === Math.PI`,
-        "writeUvTransformData legacyFlipV",
-    );
+    const legacyFlipV = context.unwrapExpression(call.arguments[7]!);
+    if (
+        !ts.isBinaryExpression(legacyFlipV) ||
+        legacyFlipV.operatorToken.kind !==
+            ts.SyntaxKind.AmpersandAmpersandToken ||
+        !context.expressionMatchesShape(
+            legacyFlipV.left,
+            `textureKey === "${LIGHTMAP_SLOT}"`,
+        )
+    )
+        return context.contractError(
+            legacyFlipV,
+            "Expected writeUvTransformData to flip the lightmap channel alone.",
+        );
 
     const calls = channels.map((channel, index) => {
-        const emit = channelArguments(channel, sources);
+        const emit = channelArguments(context, channel, legacyFlipV.right);
         return `    // channel ${index}: ${channel.name} (${channel.textureKey})
     write_std_uv_transform_channel(
         out.data,
@@ -353,5 +375,5 @@ inline void write_std_uv_transform_data(
 ${calls.join("\n")}
 }
 `;
-    return { floatCount, source };
+    return source;
 }

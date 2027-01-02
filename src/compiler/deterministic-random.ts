@@ -1,4 +1,4 @@
-import type { LoweringServices } from "./lowering-services.js";
+import type { ReachServices } from "./reach-services.js";
 import { declaredSymbol } from "./symbols.js";
 // `Math.random = <arrow>`: the deterministic seed a scene installs before
 // stepping a node-particle simulation.
@@ -50,8 +50,8 @@ import {
 } from "./syntax.js";
 
 export interface DeterministicRandomContext extends Pick<
-    LoweringServices,
-    "libraryGlobal" | "sceneManifest" | "emit" | "fail"
+    ReachServices,
+    "libraryGlobal" | "sceneManifest" | "fail"
 > {}
 
 /** Whether an expression is the bare `Math.random` function reference. */

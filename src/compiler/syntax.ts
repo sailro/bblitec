@@ -7,6 +7,7 @@
  * wrappers and find the same chain root. A helper that needs symbols or
  * values belongs beside its consumer, not here.
  */
+import { createHash } from "node:crypto";
 import ts from "typescript";
 
 /** Literal delimiters are syntax; the native regex consumes only its pattern and flags. */
@@ -32,25 +33,16 @@ export function isParsedSource(node: ts.Node): boolean {
     return node.pos >= 0 && (node.flags & ts.NodeFlags.Synthesized) === 0;
 }
 
-/** What may run code or change state when an expression is evaluated now. */
-interface EffectOptions {
-    /** A call that runs nothing of the program's (a library formatter). */
-    readonly pureCall?: (call: ts.CallExpression) => boolean;
-}
-
 /**
  * Whether evaluating `expression` now has an effect a second evaluation
  * would repeat: it calls (a tag included), constructs, suspends or writes
  * (`delete` included). A nested function is a value, not run.
  */
-export function expressionHasEffects(
-    expression: ts.Expression,
-    options: EffectOptions = {},
-): boolean {
+export function expressionHasEffects(expression: ts.Expression): boolean {
     return someAnalysisNode(
         expression,
         (node) =>
-            (ts.isCallExpression(node) && !options.pureCall?.(node)) ||
+            ts.isCallExpression(node) ||
             ts.isNewExpression(node) ||
             ts.isTaggedTemplateExpression(node) ||
             isSuspensionPoint(node) ||
@@ -62,12 +54,9 @@ export function expressionHasEffects(
 interface UnwrapOptions {
     /**
      * Strip `await` as well. Only a reader that already knows the awaited
-     * value lands where the expression sits asks for this — the static
-     * evaluator, which records each stripped `await` through `onAwait` so
-     * the frame boundary it names is not lost.
+     * value lands where the expression sits asks for this.
      */
     readonly await?: boolean;
-    readonly onAwait?: (expression: ts.AwaitExpression) => void;
 }
 
 /**
@@ -131,6 +120,13 @@ export function isGroupingParentheses(
     return ts.isParenthesizedExpression(node);
 }
 
+/** `node` without the parentheses around it. */
+export function skipParentheses<T extends ts.Node>(node: T): T | ts.Expression {
+    return isGroupingParentheses(node)
+        ? skipParentheses(node.expression)
+        : node;
+}
+
 /** Whether a wrapper exists only in TypeScript: `as`, `<T>`, `!`, `satisfies`. */
 export function isTypeOnlyWrapper(
     node: ts.Node,
@@ -155,12 +151,11 @@ export function isTypeAssertion(
 /** The wrappers under an expression, outermost first, down to the value they wrap. */
 export function wrappersUnder(
     expression: ts.Expression,
-    options?: UnwrapOptions,
 ): readonly ts.Expression[] {
     const wrappers: ts.Expression[] = [];
     for (
         let current = expression;
-        isExpressionWrapper(current, options);
+        isExpressionWrapper(current);
         current = current.expression
     )
         wrappers.push(current);
@@ -180,22 +175,8 @@ export function unwrapExpression(
     options?: UnwrapOptions,
 ): ts.Expression {
     let current = expression;
-    while (isExpressionWrapper(current, options)) {
-        if (ts.isAwaitExpression(current)) options?.onAwait?.(current);
-        current = current.expression;
-    }
+    while (isExpressionWrapper(current, options)) current = current.expression;
     return current;
-}
-
-interface ClimbOptions {
-    /**
-     * Also climb out of an operand whose value its parent yields
-     * ({@link operandYield}); `"objects"` only where an object passes, not
-     * out of `&&`'s left operand.
-     */
-    readonly branches?: boolean | "objects";
-    /** Also climb out of an `await`, for a reader of the settled value. */
-    readonly await?: boolean;
 }
 
 /**
@@ -296,9 +277,8 @@ export interface YieldedOperand {
  */
 export function yieldedOperands(
     expression: ts.Expression,
-    unwrap: (node: ts.Expression) => ts.Expression = unwrapExpression,
 ): readonly YieldedOperand[] {
-    const node = unwrap(expression);
+    const node = unwrapExpression(expression);
     const operands = ts.isConditionalExpression(node)
         ? [node.whenTrue, node.whenFalse]
         : ts.isBinaryExpression(node) && isOperandSelection(node)
@@ -308,7 +288,7 @@ export function yieldedOperands(
     return operands.flatMap((operand) => {
         const passed = operandYield(node, operand);
         if (!passed) return [];
-        return yieldedOperands(operand, unwrap).flatMap((inner) => {
+        return yieldedOperands(operand).flatMap((inner) => {
             const classes = new Set(
                 [...inner.classes].filter((kind) => passed.has(kind)),
             );
@@ -322,52 +302,28 @@ export function yieldedOperands(
 /** The operands whose objects (truthy values) an expression can yield. */
 export function valueOperands(
     expression: ts.Expression,
-    unwrap: (node: ts.Expression) => ts.Expression = unwrapExpression,
 ): readonly ts.Expression[] {
-    return yieldedOperands(expression, unwrap).flatMap((entry) =>
+    return yieldedOperands(expression).flatMap((entry) =>
         entry.classes.has("truthy") ? [entry.operand] : [],
     );
 }
 
 /**
  * The outermost node around `node` that yields its value: past the wrappers
- * around it and, with `branches`, the parents {@link operandYield} names.
+ * around it.
  */
-export function outermostWrapper(
-    node: ts.Expression,
-    options?: ClimbOptions,
-): ts.Expression;
-export function outermostWrapper(
-    node: ts.Node,
-    options?: ClimbOptions,
-): ts.Node;
-export function outermostWrapper(
-    node: ts.Node,
-    options: ClimbOptions = {},
-): ts.Node {
+export function outermostWrapper(node: ts.Expression): ts.Expression;
+export function outermostWrapper(node: ts.Node): ts.Node;
+export function outermostWrapper(node: ts.Node): ts.Node {
     let current = node;
     for (
         let parent = current.parent;
         // A source file has no parent.
-        parent !== undefined &&
-        (isExpressionWrapper(parent, options) ||
-            climbsOperand(parent, current, options.branches));
+        parent !== undefined && isExpressionWrapper(parent);
         parent = current.parent
     )
         current = parent;
     return current;
-}
-
-function climbsOperand(
-    parent: ts.Node,
-    operand: ts.Node,
-    branches: ClimbOptions["branches"],
-): boolean {
-    const yielded = branches ? operandYield(parent, operand) : undefined;
-    return (
-        yielded !== undefined &&
-        (branches !== "objects" || yielded.has("truthy"))
-    );
 }
 
 /** A callback the lowering inlines per call: a local function's name or a function literal. */
@@ -394,7 +350,6 @@ export type StaticIterationMethod = "map" | "some" | "forEach";
 export function staticIterationCall(
     call: ts.CallExpression,
     method: string,
-    unwrap: (expression: ts.Expression) => ts.Expression = unwrapExpression,
 ):
     | {
           readonly method: StaticIterationMethod;
@@ -410,13 +365,8 @@ export function staticIterationCall(
         return {
             refusal: `Compile-time Array.${method} requires exactly one callback and no thisArg.`,
         };
-    const callback = unwrap(argument);
+    const callback = unwrapExpression(argument);
     return { method, callback, local: localCallback(callback) };
-}
-
-/** The node that consumes an expression, past the wrappers around it. */
-export function wrappedParent(expression: ts.Expression): ts.Node {
-    return outermostWrapper(expression).parent;
 }
 
 /**
@@ -680,21 +630,15 @@ export function valueUse(value: ts.Expression): ValueUse {
  *
  * The unwrap has to run BETWEEN chain steps, not only once: `(a as X).b[i]`
  * roots at `a`. Every mutation walk in this compiler depends on that, so
- * the loop lives here once; a caller whose unwrap records what it strips
- * (the static evaluator's, which notes each `await`) passes its own.
+ * the loop lives here once.
  */
-export function rootExpression(
-    expression: ts.Expression,
-    unwrap: (expression: ts.Expression) => ts.Expression = unwrapExpression,
-    isRoot?: (access: MemberAccess) => boolean,
-): ts.Expression {
-    let current = unwrap(expression);
+function rootExpression(expression: ts.Expression): ts.Expression {
+    let current = unwrapExpression(expression);
     while (
-        (ts.isPropertyAccessExpression(current) ||
-            ts.isElementAccessExpression(current)) &&
-        !isRoot?.(current)
+        ts.isPropertyAccessExpression(current) ||
+        ts.isElementAccessExpression(current)
     ) {
-        current = unwrap(current.expression);
+        current = unwrapExpression(current.expression);
     }
     return current;
 }
@@ -705,29 +649,22 @@ export function rootExpression(
  * may yield (`(c ? a : b).n` is in `a` or in `b`). An assignment yields the
  * value it stores (`(x ??= {}).n` is in `x` or the new object, `(x = y).n`
  * in what both hold); an arithmetic one yields a primitive. A root that is
- * no name -- a call, a literal -- is its caller's to follow; `isRoot` names
- * an access that is a root itself (a binding the caller models, a private
- * field).
+ * no name -- a call, a literal -- is its caller's to follow.
  */
 export function referenceBases(
     expression: ts.Expression,
-    unwrap: (expression: ts.Expression) => ts.Expression = unwrapExpression,
-    isRoot?: (access: MemberAccess) => boolean,
 ): readonly ts.Expression[] {
-    const root = rootExpression(expression, unwrap, isRoot);
+    const root = rootExpression(expression);
     if (isAssignmentExpression(root)) {
         const kind = root.operatorToken.kind;
         return kind === ts.SyntaxKind.EqualsToken ||
             isLogicalAssignmentOperator(kind)
-            ? [
-                  ...referenceBases(root.left, unwrap, isRoot),
-                  ...referenceBases(root.right, unwrap, isRoot),
-              ]
+            ? [...referenceBases(root.left), ...referenceBases(root.right)]
             : [];
     }
     if (!isOperandSelection(root)) return [root];
-    return valueOperands(root, unwrap).flatMap((operand) =>
-        operand === root ? [root] : referenceBases(operand, unwrap, isRoot),
+    return valueOperands(root).flatMap((operand) =>
+        operand === root ? [root] : referenceBases(operand),
     );
 }
 
@@ -748,9 +685,8 @@ export function directCallOf(
 /** The identifier a property/element-access chain is rooted at, if any. */
 export function rootIdentifier(
     expression: ts.Expression,
-    unwrap: (expression: ts.Expression) => ts.Expression = unwrapExpression,
 ): ts.Identifier | undefined {
-    const root = rootExpression(expression, unwrap);
+    const root = rootExpression(expression);
     return ts.isIdentifier(root) ? root : undefined;
 }
 
@@ -782,9 +718,8 @@ export function identifierText(expression: ts.Expression): string | undefined {
 /** The identifier an expression is once its wrappers are stripped, or undefined. */
 export function unwrappedIdentifier(
     expression: ts.Expression,
-    unwrap: (expression: ts.Expression) => ts.Expression = unwrapExpression,
 ): ts.Identifier | undefined {
-    const unwrapped = unwrap(expression);
+    const unwrapped = unwrapExpression(expression);
     return ts.isIdentifier(unwrapped) ? unwrapped : undefined;
 }
 
@@ -814,30 +749,6 @@ export function equalityOperator(
         default:
             return undefined;
     }
-}
-
-/**
- * Whether the node around `use` (its outermost wrapper) reads only its
- * truthiness, so no reference it holds goes further: `!use`, the test of an
- * `if`, `while`, `do`, `for` or `?:`, or the left of `&&` (which yields
- * `use` only when falsy, a primitive).
- */
-export function testsTruthinessOnly(use: ts.Expression): boolean {
-    const parent = use.parent;
-    return (
-        (ts.isPrefixUnaryExpression(parent) &&
-            parent.operator === ts.SyntaxKind.ExclamationToken) ||
-        ((ts.isIfStatement(parent) ||
-            ts.isWhileStatement(parent) ||
-            ts.isDoStatement(parent)) &&
-            parent.expression === use) ||
-        (ts.isForStatement(parent) && parent.condition === use) ||
-        (ts.isConditionalExpression(parent) && parent.condition === use) ||
-        (ts.isBinaryExpression(parent) &&
-            parent.operatorToken.kind ===
-                ts.SyntaxKind.AmpersandAmpersandToken &&
-            parent.left === use)
-    );
 }
 
 /** Whether a binary operator token is `=` or one of its compound forms. */
@@ -908,51 +819,6 @@ export function isAssignmentExpression(
         ts.isBinaryExpression(node) &&
         isAssignmentOperator(node.operatorToken.kind)
     );
-}
-
-/** What one parameter of a called declaration receives from a call. */
-export type ParameterInput =
-    /** The argument at its position. */
-    | { readonly kind: "argument"; readonly argument: ts.Expression }
-    /** A rest parameter: the arguments from its position on. */
-    | { readonly kind: "rest"; readonly arguments: readonly ts.Expression[] }
-    /** No argument: its default, or undefined. */
-    | { readonly kind: "default"; readonly initializer?: ts.Expression }
-    /**
-     * An element of a spread bounded tuple at its position (`f(...pair)`,
-     * `pair: [Kind, string?]`): the checker's `parameterInput` decides it.
-     */
-    | {
-          readonly kind: "element";
-          readonly spread: ts.Expression;
-          readonly index: number;
-      }
-    /** A spread at or before its position leaves it to the run time. */
-    | { readonly kind: "unknown" };
-
-/**
- * What `declaration`'s parameter `parameterIndex` receives from `call`,
- * with spreads, rest parameters and defaults as JavaScript binds them.
- */
-export function argumentForParameter(
-    call: ts.CallExpression | ts.NewExpression,
-    declaration: { readonly parameters: readonly ts.ParameterDeclaration[] },
-    parameterIndex: number,
-): ParameterInput {
-    const parameter = declaration.parameters[parameterIndex];
-    const args = call.arguments ?? [];
-    if (args.slice(0, parameterIndex).some(ts.isSpreadElement))
-        return { kind: "unknown" };
-    if (parameter?.dotDotDotToken)
-        return { kind: "rest", arguments: args.slice(parameterIndex) };
-    const argument = args[parameterIndex];
-    if (argument === undefined)
-        return parameter?.initializer
-            ? { kind: "default", initializer: parameter.initializer }
-            : { kind: "default" };
-    return ts.isSpreadElement(argument)
-        ? { kind: "unknown" }
-        : { kind: "argument", argument };
 }
 
 /** A function's own parameters: a TypeScript `this` parameter types its receiver and takes no argument. */
@@ -1068,25 +934,6 @@ export interface WriteSite {
      * the collection a loop target takes each element of.
      */
     readonly from?: ts.Expression;
-}
-
-/**
- * Whether an array or object literal is a destructuring pattern: the left
- * side of `=` or a for-of or for-in loop's target, or one nested in such.
- */
-export function isDestructuringPattern(
-    literal: ts.ArrayLiteralExpression | ts.ObjectLiteralExpression,
-): boolean {
-    if (inDestructuringPattern(literal)) return true;
-    const root = outermostWrapper(literal);
-    const consumer = root.parent;
-    return (
-        (ts.isBinaryExpression(consumer) &&
-            consumer.left === root &&
-            consumer.operatorToken.kind === ts.SyntaxKind.EqualsToken) ||
-        ((ts.isForOfStatement(consumer) || ts.isForInStatement(consumer)) &&
-            consumer.initializer === root)
-    );
 }
 
 /**
@@ -1445,7 +1292,7 @@ export function updateStep(node: UpdateExpression): 1 | -1 {
  * `false` or `null` as its word. Undefined for any other expression: only
  * the run time knows its key.
  */
-export function literalKey(expression: ts.Expression): string | undefined {
+function literalKey(expression: ts.Expression): string | undefined {
     const literal = unwrapExpression(expression);
     // The scanner already spells a numeric literal canonically.
     if (ts.isStringLiteralLike(literal) || ts.isNumericLiteral(literal))
@@ -1606,7 +1453,7 @@ export type ObjectMember =
  * the new object's prototype and creates no own key. A computed
  * `["__proto__"]`, a shorthand or a method named so are own keys.
  */
-export function isProtoSetter(member: ts.ObjectLiteralElementLike): boolean {
+function isProtoSetter(member: ts.ObjectLiteralElementLike): boolean {
     return (
         ts.isPropertyAssignment(member) &&
         !ts.isComputedPropertyName(member.name) &&
@@ -1627,8 +1474,32 @@ export function refuseProtoSetter(
 }
 
 /**
+ * `members` where V8 sets them: of a literal that starts with a spread, the
+ * accessors between it and the next spread or computed key come after the
+ * other members there.
+ */
+function accessorsLast(
+    members: readonly ts.ObjectLiteralElementLike[],
+): readonly ts.ObjectLiteralElementLike[] {
+    const [first, ...rest] = members;
+    if (!first || !ts.isSpreadAssignment(first)) return members;
+    const end = rest.findIndex(
+        (member) =>
+            ts.isSpreadAssignment(member) ||
+            ts.isComputedPropertyName(member.name),
+    );
+    const run = rest.slice(0, end < 0 ? rest.length : end);
+    return [
+        first,
+        ...run.filter((member) => !ts.isAccessor(member)),
+        ...run.filter(ts.isAccessor),
+        ...rest.slice(run.length),
+    ];
+}
+
+/**
  * The members of an object literal (or of its properties, spreads already
- * expanded), in evaluation order. `keyOf` reads a key: the syntax's by
+ * expanded), in the order they set it. `keyOf` reads a key: the syntax's by
  * default, a lowering's resolver where the checker or generation fixes a
  * computed key.
  */
@@ -1636,32 +1507,31 @@ export function objectLiteralMembers(
     object: ts.ObjectLiteralExpression | readonly ts.ObjectLiteralElementLike[],
     keyOf: (name: ts.PropertyName) => string | undefined = propertyKey,
 ): ObjectMember[] {
-    return ("properties" in object ? object.properties : object).map(
-        (node): ObjectMember => {
-            if (ts.isSpreadAssignment(node)) return { kind: "spread", node };
-            if (ts.isShorthandPropertyAssignment(node))
-                return {
-                    kind: "shorthand",
-                    node,
-                    key: node.name.text,
-                    value: node.name,
-                };
-            if (ts.isPropertyAssignment(node))
-                return isProtoSetter(node)
-                    ? { kind: "proto", node, value: node.initializer }
-                    : {
-                          kind: "property",
-                          node,
-                          key: keyOf(node.name),
-                          value: node.initializer,
-                      };
+    const members = "properties" in object ? object.properties : object;
+    return accessorsLast(members).map((node): ObjectMember => {
+        if (ts.isSpreadAssignment(node)) return { kind: "spread", node };
+        if (ts.isShorthandPropertyAssignment(node))
             return {
-                kind: ts.isMethodDeclaration(node) ? "method" : "accessor",
+                kind: "shorthand",
                 node,
-                key: keyOf(node.name),
+                key: node.name.text,
+                value: node.name,
             };
-        },
-    );
+        if (ts.isPropertyAssignment(node))
+            return isProtoSetter(node)
+                ? { kind: "proto", node, value: node.initializer }
+                : {
+                      kind: "property",
+                      node,
+                      key: keyOf(node.name),
+                      value: node.initializer,
+                  };
+        return {
+            kind: ts.isMethodDeclaration(node) ? "method" : "accessor",
+            node,
+            key: keyOf(node.name),
+        };
+    });
 }
 
 /** A member storing named data: a property or shorthand with a known key. */
@@ -2095,48 +1965,6 @@ export function evaluationContainer(node: ts.Node): EvaluationContainer {
     );
 }
 
-/**
- * A node holding a list of statements: a block, a source file, a namespace
- * body, a `case` or `default` clause.
- */
-type StatementList =
-    ts.Block | ts.SourceFile | ts.ModuleBlock | ts.CaseOrDefaultClause;
-
-/** Whether a statement list is a block or a source file: no namespace body or clause. */
-export function isBlockOrSourceFile(
-    list: ts.Node,
-): list is ts.Block | ts.SourceFile {
-    return ts.isBlock(list) || ts.isSourceFile(list);
-}
-
-/**
- * The statements on one side of `statement` in the list holding it, in
- * source order; undefined where its parent is no statement list `holds`
- * accepts (any, by default).
- */
-export function statementsBeside(
-    statement: ts.Node,
-    side: "before" | "after",
-    holds: (list: StatementList) => boolean = () => true,
-): readonly ts.Statement[] | undefined {
-    const list: ts.Node | undefined = statement.parent;
-    if (
-        !list ||
-        !(
-            ts.isBlock(list) ||
-            ts.isSourceFile(list) ||
-            ts.isModuleBlock(list) ||
-            ts.isCaseOrDefaultClause(list)
-        ) ||
-        !holds(list)
-    )
-        return undefined;
-    const index = list.statements.findIndex((child) => child === statement);
-    return side === "before"
-        ? list.statements.slice(0, index)
-        : list.statements.slice(index + 1);
-}
-
 /** Whether a node is written inside another. */
 export function isDeclaredInside(
     node: ts.Node,
@@ -2494,63 +2322,6 @@ export function containsSuspension(
     );
 }
 
-/**
- * Whether `node`, in the activation running `body`, runs before that
- * activation first suspends: no suspension point comes before it in source
- * order (the operand an `await` evaluates comes before it), and no loop
- * around it suspends, which would run it again after resuming.
- */
-export function runsBeforeFirstSuspension(
-    body: ts.Node,
-    node: ts.Node,
-): boolean {
-    const suspension = firstSuspension(body);
-    if (suspension !== undefined) {
-        const awaited = ts.isAwaitExpression(suspension)
-            ? suspension.expression
-            : undefined;
-        const operand =
-            awaited !== undefined &&
-            ts.findAncestor(node, (ancestor) => ancestor === awaited) !==
-                undefined;
-        if (!operand && suspension.getStart() <= node.getStart()) return false;
-    }
-    for (let at = node.parent; at && at !== body; at = at.parent)
-        if (ts.isIterationStatement(at, false) && loopSuspends(at))
-            return false;
-    return true;
-}
-
-/** Parsed syntax is immutable: a body's first suspension point, or null, kept. */
-const firstSuspensions = new WeakMap<ts.Node, ts.Node | null>();
-
-/** The first suspension point, in source order, of the activation running `body`. */
-function firstSuspension(body: ts.Node): ts.Node | undefined {
-    let known = firstSuspensions.get(body);
-    if (known === undefined) {
-        let first: ts.Node | undefined;
-        const visit = (child: ts.Node): void => {
-            if (first !== undefined || ts.isFunctionLike(child)) return;
-            if (isSuspensionPoint(child)) first = child;
-            else ts.forEachChild(child, visit);
-        };
-        ts.forEachChild(body, visit);
-        firstSuspensions.set(body, (known = first ?? null));
-    }
-    return known ?? undefined;
-}
-
-/** Parsed syntax is immutable: whether a loop suspends, kept. */
-const suspendingLoops = new WeakMap<ts.IterationStatement, boolean>();
-
-/** {@link containsSuspension} of a loop, kept per loop. */
-function loopSuspends(loop: ts.IterationStatement): boolean {
-    let known = suspendingLoops.get(loop);
-    if (known === undefined)
-        suspendingLoops.set(loop, (known = containsSuspension(loop)));
-    return known;
-}
-
 /** Parsed syntax is immutable: a queried node's fingerprint, kept. */
 const sourceFingerprints = new WeakMap<ts.Node, string>();
 
@@ -2754,6 +2525,17 @@ export function sameSyntax(left: ts.Node, right: ts.Node): boolean {
 }
 
 /**
+ * A digest of `nodes` as syntax: equal exactly when `sameSyntax` holds for
+ * each pair. How a contract records a pinned body it does not restate.
+ */
+export function syntaxDigest(nodes: readonly ts.Node[]): string {
+    return createHash("sha256")
+        .update(JSON.stringify(nodes.map(sourceFingerprint)))
+        .digest("hex")
+        .slice(0, 32);
+}
+
+/**
  * Whether `actual` is `template` with each free identifier in `substitutions`
  * replaced by the expression parsed from its mapped source text.
  */
@@ -2806,6 +2588,19 @@ export function sameKeys(
         left.length === right.length &&
         left.every((key, index) => key === right[index])
     );
+}
+
+/** The declaration of a statement, or of a loop's head, that declares one variable alone. */
+export function soleDeclaration(
+    node: ts.Node | undefined,
+): ts.VariableDeclaration | undefined {
+    const list =
+        node && ts.isVariableStatement(node) ? node.declarationList : node;
+    return list &&
+        ts.isVariableDeclarationList(list) &&
+        list.declarations.length === 1
+        ? list.declarations[0]
+        : undefined;
 }
 
 /**

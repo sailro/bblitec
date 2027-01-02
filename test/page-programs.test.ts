@@ -4,7 +4,7 @@ import test from "node:test";
 import { hostPageCompileOptions, readHostPage } from "../src/host-page.js";
 import { compileIrSource } from "../src/ir/compile.js";
 import { emitUpstreamGenerated } from "../src/upstream-lower.js";
-import { cppFunction, runRmlUiFixture } from "./native-fixture.js";
+import { runRmlUiFixture } from "./native-fixture.js";
 
 interface PageProgram {
     /** The program under `test/fixtures`; none where the fixture builds its page itself. */
@@ -21,6 +21,7 @@ const objects = { BBLITE_WEB_OBJECTS: 1 } as const;
 
 /** Each `<name>-check.cpp` hosts its page: a realm, or a hidden Window it drives with input. */
 const PROGRAMS: Readonly<Record<string, PageProgram>> = {
+    "canvas-input": { macros: { BBLITE_HAS_PBR_RENDERER: 1 } },
     "display-scale": {},
     "dom-programs": { entry: "dom-programs/index.ts", macros: objects },
     "dom-input": { entry: "window-programs/dom-input.ts", macros: objects },
@@ -77,13 +78,6 @@ const PROGRAMS: Readonly<Record<string, PageProgram>> = {
     "window-targets": { entry: "window-programs/window-targets.ts" },
 };
 
-/** The generated scene runtime's own functions a page host links. */
-const sceneRuntime = [
-    "void focus_canvas(",
-    "void on_visibility_change(",
-    "void off_visibility_change(",
-];
-
 for (const [name, program] of Object.entries(PROGRAMS))
     test(`the ${name} page runs in its native host`, (t) => {
         const directory = resolve("artifacts", name);
@@ -105,13 +99,6 @@ for (const [name, program] of Object.entries(PROGRAMS))
             );
             writeFileSync(join(directory, "program.hpp"), cpp);
         }
-        const scene = readFileSync("src/lowering/scene-lowerer.ts", "utf8");
-        writeFileSync(
-            join(directory, "scene.hpp"),
-            `namespace bbl {\n${sceneRuntime
-                .map((signature) => cppFunction(scene, signature))
-                .join("\n")}\n}\n`,
-        );
         program.prepare?.(directory);
         emitUpstreamGenerated(directory, ["core", "backend:sdl"]);
         runRmlUiFixture(t, name, {

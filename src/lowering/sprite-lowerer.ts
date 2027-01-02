@@ -16,6 +16,8 @@ import {
 } from "./pinned-grid-atlas.js";
 import { frameSpriteAtlasCpp } from "./pinned-frame-atlas.js";
 import { lowerSpriteCapacity } from "./pinned-sprite-capacity.js";
+import { pinnedErrorCode } from "./pinned-error.js";
+import { lowerSprite2DHandles } from "./sprite-handles.js";
 import { lowerSpriteInstances } from "./pinned-sprite-instances.js";
 import {
     type PinnedVertexAttribute,
@@ -490,7 +492,13 @@ export class SpriteLowerer {
         const body = lowerPinnedBody(file, declaration.body!.statements, {
             bindings: new Map<string, PinnedBinding>([
                 ["frame", { cpp: "frame", type: "scalar" }],
-                ["atlas.frames", { cpp: "atlas.frames", type: "record-list" }],
+                [
+                    "atlas.frames.length",
+                    {
+                        cpp: "bbl::js::array_length(atlas.frames)",
+                        type: "scalar",
+                    },
+                ],
             ]),
             calls: new Map(),
             returnValue: (expression, lowerer) =>
@@ -700,10 +708,6 @@ ${body}
     }
 
     /**
-     * `compareLayers`, the comparator `spriteRendererUpdate` sorts a
-     * renderer's layers by, translated from `sprite-renderer.ts`.
-     */
-    /**
      * `spriteRendererUpdate`'s `if (rr.layers.length > 1) rr._layers.sort(
      * compareLayers)`: the renderer's own list sorted IN PLACE once per frame,
      * after its hooks ran and before anything reads it. JavaScript's sort is
@@ -789,6 +793,10 @@ inline void sort_sprite_renderer_layers(
 }`;
     }
 
+    /**
+     * `compareLayers`, the comparator `spriteRendererUpdate` sorts a
+     * renderer's layers by, translated from `sprite-renderer.ts`.
+     */
     private compareLayersCpp(): string {
         const layer = (name: string) => ({
             pinned: name,
@@ -1094,6 +1102,28 @@ ${body}
         // the always-loaded paths below reach it through the layer's own
         // state pointer and the engine's one lazily-installed hook.
         const ySortSource = this.ySortSource(ySort);
+        const handles = lowerSprite2DHandles(this.context, { ySort });
+        const thrownBy = (path: string, name: string): number =>
+            pinnedErrorCode(
+                this.context,
+                this.context.functionDeclaration(path, name).declaration,
+            );
+        const uvRangeError = thrownBy(
+            "src/sprite/sprite-2d-uvscroll.ts",
+            "setSprite2DUvOffset",
+        );
+        const rendererLayerError = thrownBy(
+            "src/sprite/sprite-renderer.ts",
+            "assertSpriteRendererLayer",
+        );
+        const rendererDisposedError = thrownBy(
+            "src/sprite/sprite-renderer.ts",
+            "addSpriteRendererLayer",
+        );
+        const depthHostedError = thrownBy(
+            "src/sprite/sprite-scene.ts",
+            "addDepthHostedSpriteLayerToScene",
+        );
         const ySortEntryPoints = this.ySortEntryPoints(ySort);
 
         const provenance = this.context.provenance(
@@ -1116,6 +1146,7 @@ ${body}
 
 // ${this.context.provenance(pipelineModule, "buildSpriteLayerUbo")}
 #include <bblite/runtime.hpp>
+#include <bblite/units/sprite_layer_types.hpp>
 #include <bblite/js_data.hpp>
 #include <bblite/pinned_records.hpp>
 
@@ -1137,19 +1168,6 @@ ${body}
 ${gridSpriteAtlasCpp(this.context)}
 
 namespace bbl::upstream {
-
-/**
- * sprite-pipeline.ts: the pure-2D per-instance vertex attributes at the
- * pin's own byte offsets, and the stride sprite-2d.ts derives from
- * PURE_2D_INSTANCE_FLOATS_PER_SPRITE. Both render backends translate
- * these rows into their API's vertex-attribute descriptors, so the
- * numbers exist once, here.
- */
-struct SpriteInstanceAttribute {
-    std::uint32_t shader_location;
-    std::uint32_t byte_offset;
-    std::uint32_t float_count;
-};
 
 ${this.lowerFrameResolver()}
 
@@ -1217,8 +1235,9 @@ ${this.pickSprite2DCpp()}
 #include <bblite/pal_image.hpp>
 #include <bblite/pal_texture_texels.hpp>
 #include <bblite/runtime.hpp>
+#include <bblite/units/sprite_2d.hpp>
 #include <bblite/upstream/sprite_layer.hpp>
-
+${handles.includes.map((path) => `#include <${path}>\n`).join("")}
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -1228,6 +1247,8 @@ ${this.pickSprite2DCpp()}
 ${frameSpriteAtlasCpp(this.context)}
 
 namespace bbl {
+using namespace sprite_2d_detail;
+${handles.declarations}
 namespace {
 
 // sprite-2d.ts: the pure-2D instance layout and the CPU-side shadow that
@@ -1239,44 +1260,16 @@ constexpr std::uint32_t sprite_saved_size_floats = ${layout.savedSizeFloats}u;
 constexpr std::uint32_t sprite_uvscroll_extra_floats = ${this.uvScrollExtraFloats()}u;
 
 ${ySortSource}
-void touch_sprite_instances(
-    Sprite2DLayerRecord& layer,
-    std::uint32_t begin,
-    std::uint32_t end) {
-    if (begin < end) {
-        layer.dirty_sprite_begin = std::min(
-            layer.dirty_sprite_begin,
-            begin);
-        layer.dirty_sprite_end = std::max(
-            layer.dirty_sprite_end,
-            end);
-    }
-    layer.version += 1u;${
-        ySort
-            ? `
-    // markDirty's own last act: the Y-sort hook inspects the range the
-    // canonical write already landed.
-    observe_y_sort_dirty(layer, begin, end);`
-            : ""
-    }
-}
-
 ${lowerSpriteCapacity(this.context)}
 
 } // namespace
 
-// sprite-2d.ts _setSprite2DCount / _markSprite2DDirty: the pin exports these
-// two internals for the pure-2D particle bridge, which owns a layer's whole
-// live range and writes it without going through add/update.
-void set_sprite_2d_count(Sprite2DLayerRecord& layer, std::uint32_t count) {
-    layer.count = count;
+void set_sprite_2d_count(Sprite2DLayerRecord& layer, double count) {
+    set_sprite2_d_count(Sprite2DLayerView{&layer}, count);
 }
 
-void mark_sprite_2d_dirty(
-    Sprite2DLayerRecord& layer,
-    std::uint32_t lo,
-    std::uint32_t hi) {
-    touch_sprite_instances(layer, lo, hi);
+void mark_sprite_2d_dirty(Sprite2DLayerRecord& layer, double lo, double hi) {
+    mark_sprite2_d_dirty(Sprite2DLayerView{&layer}, lo, hi);
 }
 
 // sprite-2d-uvscroll.ts ensureWide: widen a layer from the narrow base
@@ -1307,19 +1300,8 @@ void ensure_sprite_uv_scroll(Sprite2DLayerRecord& layer) {
     layer.instance_data = std::move(next);
     layer.instance_floats_per_sprite = new_stride;
     layer.uv_scroll = true;
-    touch_sprite_instances(layer, 0u, layer.count);
+    mark_sprite_2d_dirty(layer, 0.0, layer.count);
     layer.pipeline_version += 1u;
-}
-
-// setSprite2DShaderParams: the fx UBO the pipeline binds reads these four
-// floats each frame. A layer without a custom shader has no fx block to
-// read them, which is the pin's own "no visual effect unless" -- so the
-// write stands on its own and the renderer decides whether it is bound.
-void set_sprite_2d_shader_params(
-    Engine& engine,
-    Sprite2DLayerHandle layer_handle,
-    Vec4 params) {
-    ${recordAt("engine.sprite_layers", "layer_handle")}.shader_params = params;
 }
 
 // setSprite2DUvOffset: the two floats sit right after the base layout, and
@@ -1331,14 +1313,9 @@ void set_sprite_2d_uv_offset(
     Vec2 uv_offset) {
     Sprite2DLayerRecord& layer =
         ${recordAt("engine.sprite_layers", "layer_handle")};
+    if (index < 0.0 || index >= static_cast<double>(layer.count))
+        throw std::runtime_error("#${uvRangeError}");
     const std::uint32_t slot_index = gpu_u32(gpu_size(index));
-    if (index < 0.0 ||
-        index >= static_cast<double>(layer.count)) {
-        throw std::runtime_error(
-            "setSprite2DUvOffset: index " +
-            js::number_to_string(index) +
-            " out of range [0, " + std::to_string(layer.count) + ")");
-    }
     ensure_sprite_uv_scroll(layer);
     const std::size_t base =
         static_cast<std::size_t>(slot_index) *
@@ -1348,10 +1325,7 @@ void set_sprite_2d_uv_offset(
         sprite_uvscroll_extra_floats;
     layer.instance_data[slot] = uv_offset.x;
     layer.instance_data[slot + 1u] = uv_offset.y;
-    touch_sprite_instances(
-        layer,
-        slot_index,
-        slot_index + 1u);
+    mark_sprite_2d_dirty(layer, index, index + 1.0);
 }
 
 SpriteAtlasHandle load_sprite_atlas(
@@ -1444,36 +1418,6 @@ SpriteAtlasHandle create_grid_sprite_atlas(
 ${pushAtlasHandleCpp()}
 }
 
-SpriteRenderTextureHandle create_sprite_render_texture(
-    Engine& engine,
-    double width,
-    double height) {
-    SpriteRenderTextureRecord texture;
-    texture.width = js::to_uint32(width);
-    texture.height = js::to_uint32(height);
-    engine.sprite_render_textures.push_back(texture);
-    return SpriteRenderTextureHandle{
-        static_cast<std::uint32_t>(
-            engine.sprite_render_textures.size() - 1u)};
-}
-
-void dispose_sprite_render_texture(
-    Engine& engine,
-    SpriteRenderTextureHandle texture) {
-    ${recordAt("engine.sprite_render_textures", "texture")}.disposed = true;
-}
-
-void set_sprite_renderer_target(
-    Engine& engine,
-    SpriteRendererHandle renderer,
-    SpriteRenderTextureHandle target,
-    bool has_target) {
-    SpriteRendererRecord& record =
-        ${recordAt("engine.sprite_renderers", "renderer")};
-    record.has_target = has_target;
-    record.target = target;
-}
-
 SpriteAtlasHandle create_sprite_atlas_from_frames(
     Engine& engine,
     const std::vector<SpriteAtlasFramePixelsView>& sources,
@@ -1522,25 +1466,11 @@ void add_depth_hosted_sprite_layer(
     const Sprite2DLayerRecord& layer =
         ${recordAt("scene.engine->sprite_layers", "layer_handle")};
     if (layer.depth_mode == Sprite2DDepthMode::none) {
-        throw std::runtime_error(
-            "Depth-hosted sprites require depth != none.");
+        throw std::runtime_error("#${depthHostedError}");
     }
     add_scene_renderable(scene, scene.state->depth_sprite_members, layer_handle.value, [layer_handle](SceneState& state) {
         state.depth_hosted_sprite_layers.push_back(layer_handle);
     });
-}
-
-// render/alpha-to-coverage.ts: immutable pipeline state, read when the
-// scene-hosted pipeline is created.
-void set_sprite_2d_alpha_to_coverage(
-    Engine& engine,
-    Sprite2DLayerHandle layer_handle,
-    bool enabled) {
-    Sprite2DLayerRecord& layer =
-        ${recordAt("engine.sprite_layers", "layer_handle")};
-    if (layer.alpha_to_coverage == enabled) return;
-    layer.alpha_to_coverage = enabled;
-    layer.pipeline_version += 1u;
 }
 
 namespace {
@@ -1549,251 +1479,65 @@ ${lowerSpriteInstances(this.context)}
 
 } // namespace
 
-double add_sprite_2d_index(
-    Engine& engine,
-    Sprite2DLayerHandle layer_handle,
-    Sprite2DProps props) {
-    Sprite2DLayerRecord& layer =
-        ${recordAt("engine.sprite_layers", "layer_handle")};
-    const SpriteAtlasRecord& atlas =
-        ${recordAt("engine.sprite_atlases", "layer.atlas")};
-    if (!props.has_position_px) {
-        throw std::runtime_error(
-            "addSprite2DIndex: positionPx required.");
-    }
-    const std::uint32_t index = layer.count;
-    if (index >= layer.capacity) {
-        grow_sprite_capacity(layer, static_cast<double>(index) + 1.0);
-    }
-    write_sprite_instance(layer, atlas, index, props, true);
-    layer.count = index + 1u;${
-        ySort
-            ? `
-    observe_y_sort_add(layer, index);`
-            : ""
-    }
-    touch_sprite_instances(layer, index, index + 1u);
-    return static_cast<double>(index);
+${handles.definitions}
+
+/** The pin's layer over its native record. */
+static Sprite2DLayerView sprite_layer_view(Engine& engine, Sprite2DLayerHandle handle) {
+    Sprite2DLayerRecord& layer = ${recordAt("engine.sprite_layers", "handle")};
+    return {&layer, &${recordAt("engine.sprite_atlases", "layer.atlas")}};
 }
 
-// sprite-2d.ts#updateSprite2DIndex: rewrite one slot in place, preserving
-// every field the patch did not supply. The range check is the pin's own
-// throw rather than a native guard.
+static Sprite2DHandleView sprite_handle_view(
+    Engine& engine, Sprite2DLayerHandle layer, std::uint32_t sprite_id) {
+    return {sprite_layer_view(engine, layer), static_cast<double>(sprite_id)};
+}
+
+double add_sprite_2d_index(Engine& engine, Sprite2DLayerHandle layer, Sprite2DProps props) {
+    return add_sprite2_d_index(sprite_layer_view(engine, layer), props);
+}
+
 void update_sprite_2d_index(
-    Engine& engine,
-    Sprite2DLayerHandle layer_handle,
-    double index_value,
-    Sprite2DProps props) {
-    Sprite2DLayerRecord& layer =
-        ${recordAt("engine.sprite_layers", "layer_handle")};
-    if (!(index_value >= 0.0) ||
-        index_value >= static_cast<double>(layer.count)) {
-        throw std::runtime_error(
-            "updateSprite2DIndex: index out of range.");
-    }
-    const SpriteAtlasRecord& atlas =
-        ${recordAt("engine.sprite_atlases", "layer.atlas")};
-    const std::uint32_t index =
-        gpu_u32(gpu_size(index_value));
-    write_sprite_instance(
-        layer,
-        atlas,
-        index,
-        props,
-        false);
-    touch_sprite_instances(layer, index, index + 1u);
+    Engine& engine, Sprite2DLayerHandle layer, double index, Sprite2DProps props) {
+    update_sprite2_d_index(sprite_layer_view(engine, layer), index, props);
 }
 
-// sprite-2d-handle.ts: a stable id over a moving index. Upstream keeps the
-// pair in a Map and a Uint32Array beside the layer, updated by a hook the
-// layer calls on every removal; the same two tables live on the record here,
-// and the same hook is the removal below. A layer only grows them once a
-// scene asks for a handle, which is what keeps an index-only layer free of
-// them.
-double add_sprite_2d(
-    Engine& engine,
-    Sprite2DLayerHandle layer_handle,
-    Sprite2DProps props) {
-    const double index = add_sprite_2d_index(engine, layer_handle, props);
-    Sprite2DLayerRecord& layer =
-        ${recordAt("engine.sprite_layers", "layer_handle")};
-    const std::uint32_t id = layer.next_sprite_id;
-    if (id == invalid_handle) {
-        throw std::runtime_error("addSprite2D: handle id space exhausted.");
-    }
-    layer.next_sprite_id = id + 1u;
-    const std::uint32_t slot = static_cast<std::uint32_t>(index);
-    if (layer.sprite_index_to_id.size() <= slot) {
-        layer.sprite_index_to_id.resize(slot + 1u, 0u);
-    }
-    layer.sprite_id_to_index[id] = slot;
-    layer.sprite_index_to_id[slot] = id;
-    return static_cast<double>(id);
+void clear_sprite_2d_layer(Engine& engine, Sprite2DLayerHandle layer) {
+    clear_sprite2_d_layer(sprite_layer_view(engine, layer));
 }
 
-/** The slot an id names, or the layer's count where it names none. */
-std::uint32_t sprite_2d_slot_of(
-    const Sprite2DLayerRecord& layer,
-    std::uint32_t sprite_id) {
-    const auto found = layer.sprite_id_to_index.find(sprite_id);
-    return found == layer.sprite_id_to_index.end() ? layer.count
-                                                   : found->second;
+double add_sprite_2d(Engine& engine, Sprite2DLayerHandle layer, Sprite2DProps props) {
+    return add_sprite2_d(sprite_layer_view(engine, layer), props).id;
 }
 
-bool sprite_2d_id_alive(
-    const Engine& engine,
-    Sprite2DLayerHandle layer_handle,
-    std::uint32_t sprite_id) {
-    const Sprite2DLayerRecord& layer =
-        ${recordAt("engine.sprite_layers", "layer_handle")};
-    return sprite_2d_slot_of(layer, sprite_id) < layer.count;
+bool sprite_2d_id_alive(Engine& engine, Sprite2DLayerHandle layer, std::uint32_t sprite_id) {
+    return is_sprite2_d_handle_alive(sprite_handle_view(engine, layer, sprite_id));
 }
 
-// sprite-2d.ts#setSprite2DFrameIndex: rewrite the slot's four UV floats from
-// the atlas frame, keeping whichever axes the sprite was flipped on -- which
-// the pin reads back off the stored UVs rather than a stored flag.
 void set_sprite_2d_frame_id(
-    Engine& engine,
-    Sprite2DLayerHandle layer_handle,
-    std::uint32_t sprite_id,
-    double frame) {
-    Sprite2DLayerRecord& layer =
-        ${recordAt("engine.sprite_layers", "layer_handle")};
-    const std::uint32_t index =
-        sprite_2d_slot_of(layer, sprite_id);
-    const SpriteAtlasRecord& atlas =
-        ${recordAt("engine.sprite_atlases", "layer.atlas")};
-    set_sprite_frame(layer, atlas, static_cast<double>(index), frame);
+    Engine& engine, Sprite2DLayerHandle layer, std::uint32_t sprite_id, double frame) {
+    set_sprite2_d_frame(sprite_handle_view(engine, layer, sprite_id), frame);
 }
 
-// sprite-2d.ts#removeSprite2DIndex: a swap-remove. The last sprite moves
-// into the hole, so the id tables move with it -- that reindexing is the
-// whole reason a handle exists, and dropping it would leave every animation
-// past the removed one driving the wrong sprite.
-void remove_sprite_2d_id(
-    Engine& engine,
-    Sprite2DLayerHandle layer_handle,
-    std::uint32_t sprite_id) {
-    Sprite2DLayerRecord& layer =
-        ${recordAt("engine.sprite_layers", "layer_handle")};
-    const std::uint32_t index = sprite_2d_slot_of(layer, sprite_id);
-    // removeSprite2D: a handle already gone does nothing, which is what
-    // lets an animation's own removeWhenFinished race a scene's own remove.
-    // The throw belongs to the INDEX form, whose caller has no id to miss.
-    if (index >= layer.count) {
-        return;
-    }
-    const std::uint32_t last = layer.count - 1u;
-    const std::uint32_t moved_id =
-        last < layer.sprite_index_to_id.size()
-            ? layer.sprite_index_to_id[last]
-            : 0u;
-    layer.sprite_id_to_index.erase(sprite_id);
-    if (index != last) {
-        if (moved_id != 0u) {
-            layer.sprite_id_to_index[moved_id] = index;
-        }
-        if (index < layer.sprite_index_to_id.size()) {
-            layer.sprite_index_to_id[index] = moved_id;
-        }
-        const std::size_t stride = layer.instance_floats_per_sprite;
-        std::copy(
-            layer.instance_data.begin() +
-                static_cast<std::ptrdiff_t>(last * stride),
-            layer.instance_data.begin() +
-                static_cast<std::ptrdiff_t>((last + 1u) * stride),
-            layer.instance_data.begin() +
-                static_cast<std::ptrdiff_t>(index * stride));
-        layer.saved_size[index * 2u] = layer.saved_size[last * 2u];
-        layer.saved_size[index * 2u + 1u] = layer.saved_size[last * 2u + 1u];
-    } else if (index < layer.sprite_index_to_id.size()) {
-        layer.sprite_index_to_id[index] = 0u;
-    }
-    if (last < layer.sprite_index_to_id.size()) {
-        layer.sprite_index_to_id[last] = 0u;
-    }
-    layer.saved_size[last * 2u] = 0.0f;
-    layer.saved_size[last * 2u + 1u] = 0.0f;
-    layer.count = last;${
-        ySort
-            ? `
-    observe_y_sort_remove(layer, index, last);`
-            : ""
-    }
-    // Only a swap writes a row that remains active. Removing the tail still
-    // bumps the version because a second GPU consumer must observe the new
-    // draw count, but it needs no byte upload.
-    touch_sprite_instances(
-        layer,
-        index,
-        index == last ? index : index + 1u);
+void remove_sprite_2d_id(Engine& engine, Sprite2DLayerHandle layer, std::uint32_t sprite_id) {
+    remove_sprite2_d(sprite_handle_view(engine, layer, sprite_id));
 }
 
-// sprite-2d.ts#clearSprite2DLayer: drop the count and the size shadow, and
-// leave the instance floats where they are -- nothing reads past the count.
-// An already-empty layer returns before the version moves, which is what
-// keeps a per-frame clear on an idle layer from re-uploading.
-void clear_sprite_2d_layer(
-    Engine& engine,
-    Sprite2DLayerHandle layer_handle) {
-    Sprite2DLayerRecord& layer =
-        ${recordAt("engine.sprite_layers", "layer_handle")};
-    // The pin's clear runs the handle hooks' own clear first, so a layer
-    // emptied under live handles answers "gone" rather than naming a slot
-    // it no longer has.
-    layer.sprite_id_to_index.clear();
-    std::fill(
-        layer.sprite_index_to_id.begin(),
-        layer.sprite_index_to_id.end(),
-        0u);
-    const std::uint32_t count = layer.count;
-    if (count == 0u) return;
-    std::fill_n(
-        layer.saved_size.begin(),
-        static_cast<std::size_t>(count) *
-            sprite_saved_size_floats,
-        0.0f);
-    layer.count = 0u;${
-        ySort
-            ? `
-    observe_y_sort_clear(layer, count);`
-            : ""
-    }
-    layer.dirty_sprite_begin = invalid_handle;
-    layer.dirty_sprite_end = 0u;
-    layer.version += 1u;
+double sprite_2d_handle_index(Engine& engine, Sprite2DLayerHandle layer, std::uint32_t sprite_id) {
+    return get_sprite2_d_handle_index(sprite_handle_view(engine, layer, sprite_id));
 }
 
-// sprite-2d-handle.ts#getSprite2DHandleIndex: the slot a stable id names
-// right now. The throw is the pin's own -- a handle whose sprite was
-// removed has no slot, and answering with one would drive another sprite.
-double sprite_2d_handle_index(
-    const Engine& engine,
-    Sprite2DLayerHandle layer_handle,
-    std::uint32_t sprite_id) {
-    const Sprite2DLayerRecord& layer =
-        ${recordAt("engine.sprite_layers", "layer_handle")};
-    const std::uint32_t index = sprite_2d_slot_of(layer, sprite_id);
-    if (index >= layer.count) {
-        throw std::runtime_error(
-            "getSprite2DHandleIndex: the handle is not alive.");
-    }
-    return static_cast<double>(index);
-}
-
-// sprite-2d-handle.ts#updateSprite2D: the index form over the slot the id
-// currently names, so the same patch rules apply.
 void update_sprite_2d_id(
-    Engine& engine,
-    Sprite2DLayerHandle layer_handle,
-    std::uint32_t sprite_id,
-    Sprite2DProps props) {
-    update_sprite_2d_index(
-        engine,
-        layer_handle,
-        sprite_2d_handle_index(engine, layer_handle, sprite_id),
-        props);
+    Engine& engine, Sprite2DLayerHandle layer, std::uint32_t sprite_id, Sprite2DProps props) {
+    update_sprite2_d(sprite_handle_view(engine, layer, sprite_id), props);
 }${ySortEntryPoints}
+
+/** assertSpriteRendererLayer: a depth-hosted layer draws in a scene, not here. */
+static void assert_sprite_renderer_layer(const Engine& engine, Sprite2DLayerHandle layer) {
+    if (layer.value >= engine.sprite_layers.size())
+        throw std::runtime_error("SpriteRenderer received an unknown layer.");
+    if (${recordAt("engine.sprite_layers", "layer")}.depth_mode != Sprite2DDepthMode::none)
+        throw std::runtime_error("#${rendererLayerError}");
+}
 
 SpriteRendererHandle create_sprite_renderer(
     Engine& engine,
@@ -1803,17 +1547,8 @@ SpriteRendererHandle create_sprite_renderer(
     renderer.clear = options.clear;
     renderer.clear_value = options.clear_value;
     renderer.clear_value_reader = std::move(options.clear_value_reader);
-    for (const Sprite2DLayerHandle& layer : renderer.layers) {
-        if (layer.value >= engine.sprite_layers.size()) {
-            throw std::runtime_error(
-                "SpriteRenderer received an unknown layer.");
-        }
-        if (${recordAt("engine.sprite_layers", "layer")}.depth_mode !=
-            Sprite2DDepthMode::none) {
-            throw std::runtime_error(
-                "SpriteRenderer requires layers with depth == none.");
-        }
-    }
+    for (const Sprite2DLayerHandle& layer : renderer.layers)
+        assert_sprite_renderer_layer(engine, layer);
     engine.sprite_renderers.push_back(std::move(renderer));
     return SpriteRendererHandle{
         static_cast<std::uint32_t>(
@@ -1828,19 +1563,8 @@ void add_sprite_renderer_layer(
     Sprite2DLayerHandle layer) {
     SpriteRendererRecord& record =
         ${recordAt("engine.sprite_renderers", "renderer")};
-    if (record.disposed) {
-        throw std::runtime_error(
-            "SpriteRenderer has been disposed.");
-    }
-    if (layer.value >= engine.sprite_layers.size()) {
-        throw std::runtime_error(
-            "SpriteRenderer received an unknown layer.");
-    }
-    if (${recordAt("engine.sprite_layers", "layer")}.depth_mode !=
-        Sprite2DDepthMode::none) {
-        throw std::runtime_error(
-            "SpriteRenderer requires layers with depth == none.");
-    }
+    if (record.disposed) throw std::runtime_error("#${rendererDisposedError}");
+    assert_sprite_renderer_layer(engine, layer);
     std::vector<Sprite2DLayerHandle>& layers = record.layers;
     const auto present = std::any_of(
         layers.begin(),
@@ -1853,55 +1577,6 @@ void add_sprite_renderer_layer(
     record.layers_version += 1u;
 }
 
-// sprite-renderer.ts#removeSpriteRendererLayer: reports whether the layer
-// was a member. Upstream also drops that layer's GPU state here; each
-// backend does the same by rebuilding its pass off \`layers_version\`.
-bool remove_sprite_renderer_layer(
-    Engine& engine,
-    SpriteRendererHandle renderer,
-    Sprite2DLayerHandle layer) {
-    SpriteRendererRecord& record =
-        ${recordAt("engine.sprite_renderers", "renderer")};
-    std::vector<Sprite2DLayerHandle>& layers = record.layers;
-    const auto found = std::find_if(
-        layers.begin(),
-        layers.end(),
-        [&](const Sprite2DLayerHandle& candidate) {
-            return candidate.value == layer.value;
-        });
-    if (found == layers.end()) return false;
-    layers.erase(found);
-    record.layers_version += 1u;
-    return true;
-}
-
-// sprite-renderer.ts#unregisterSpriteRenderer: drop the renderer from the
-// engine's rendering contexts, which is what stops the frame loop walking
-// it. Its own entry point in the pin, so its own function here.
-void unregister_sprite_renderer(
-    Engine& engine,
-    SpriteRendererHandle renderer) {
-    const auto index = engine.rendering_contexts.index_of(renderer);
-    if (index != -1.0) engine.rendering_contexts.erase_at(static_cast<std::size_t>(index));
-}
-
-// sprite-renderer.ts#disposeSpriteRenderer: idempotent, and the observable
-// half is the unregistration -- a disposed renderer stops being walked by
-// the frame loop. The pin's remaining work is releasing GPU objects, which
-// each backend does when it sees the emptied layer list.
-void dispose_sprite_renderer(
-    Engine& engine,
-    SpriteRendererHandle renderer) {
-    SpriteRendererRecord& record =
-        ${recordAt("engine.sprite_renderers", "renderer")};
-    if (record.disposed) return;
-    unregister_sprite_renderer(engine, renderer);
-    record.disposed = true;
-    record.clear_value_reader = {};
-    record.layers.clear();
-    record.layers_version += 1u;
-}
-
 void register_sprite_renderer(
     Engine& engine,
     SpriteRendererHandle renderer) {
@@ -1909,19 +1584,8 @@ void register_sprite_renderer(
     engine.rendering_contexts.push_back(${renderingContextKind(this.context, "src/sprite/sprite-renderer.ts")}, renderer);
 }
 
-// sprite-renderer.ts: \`_beforeUpdate\` is an ordinary array a caller
-// pushes onto, and \`spriteRendererUpdate\` runs it with the frame's delta
-// before it reads the renderer's layers. Both pure-2D node-particle
-// bridges push their per-frame step here too.
-void sprite_renderer_before_update(
-    Engine& engine,
-    SpriteRendererHandle renderer,
-    std::function<void(double)> callback) {
-    ${recordAt("engine.sprite_renderers", "renderer")}.before_update.push_back(
-        std::move(callback));
-}
-
 } // namespace bbl
+#include <bblite/detail/sprite_2d_impl.inl>
 `,
         };
     }
@@ -1945,23 +1609,6 @@ ${ySortCoreCpp(this.context)}
             ? `
 
 ${ySortEntryPointsCpp(this.context)}
-
-/**
- * The state's own live \`enabled\`.
- *
- * Upstream flips it false and detaches the state in the same call, and
- * \`disableSprite2DYSort\` is the only thing that reaches either, so a
- * scene holding the state and the layer holding its attachment answer the
- * same question. The disabler is not lowered, which is what keeps that
- * true -- re-enabling after a disable would build a fresh state and leave
- * the old one reading false while the layer read true.
- */
-bool sprite_2d_y_sort_enabled(
-    const Engine& engine,
-    Sprite2DLayerHandle layer_handle) {
-    return static_cast<bool>(
-        ${recordAt("engine.sprite_layers", "layer_handle")}.y_sort);
-}
 `
             : "";
     }

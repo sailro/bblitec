@@ -7,8 +7,8 @@
  *
  * The domain is the pin's own `MeshLoDShaderFeatures`: each boolean member
  * either way, `hasIbl` only with a reachable environment, `fog` only with
- * reachable scene fog, and the tone mapping off or the program's curve (the
- * pin's default curve when the program selects none).
+ * reachable scene fog, and the tone mapping off or a curve of the program's
+ * (the pin's default one when the program selects none).
  */
 import ts from "typescript";
 import { importPinnedModule } from "./pinned-shader-composer.js";
@@ -71,12 +71,12 @@ async function featureDomain(
 /** Every distinct WGSL text the program's MeshLoD renderables can compose. */
 export async function meshLoDShaderVariants(
     features: readonly string[],
-    toneMapping: string | undefined,
+    toneMappings: readonly string[] = [defaultToneMappingName],
 ): Promise<string[]> {
     const { composeMeshLoDWgsl } = await importPinnedModule<MeshLoDComposer>(
         "material/pbr/pbr-mesh-lod-compose.js",
     );
-    const curve = pinnedToneMapping(toneMapping ?? defaultToneMappingName);
+    const curves = toneMappings.map((name) => pinnedToneMapping(name));
     let combinations: Record<string, unknown>[] = [{}];
     for (const [name, values] of await featureDomain(features))
         combinations = combinations.flatMap((combination) =>
@@ -84,7 +84,7 @@ export async function meshLoDShaderVariants(
         );
     const texts = new Set<string>();
     for (const combination of combinations)
-        for (const selected of [undefined, curve])
+        for (const selected of [undefined, ...curves])
             texts.add(composeMeshLoDWgsl(combination, selected));
     return [...texts];
 }

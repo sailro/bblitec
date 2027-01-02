@@ -6,7 +6,7 @@ import test from "node:test";
 import { suiteBrowserModuleDigest } from "../src/capture-suite-reference.js";
 import { getScene, sceneReferencePage, scenes } from "../src/scene-registry.js";
 import { compareImages, compareRegion } from "../src/parity.js";
-import { pinnedLabMaterializedDirectories } from "../src/pinned-lab-materializers.js";
+import { pinnedLabMaterializers } from "../src/pinned-lab-materializers.js";
 import { readUpstreamPin } from "../src/upstream-source.js";
 import { readBabylonLiteCorpus } from "../src/upstream-corpus.js";
 
@@ -203,7 +203,9 @@ test("lists every corpus file in the pinned manifest", () => {
     ]);
     // Written by a pinned tooling script, which verifies each file's Git
     // blob digest; ignored by git like the pin's own copies.
-    const materialized = pinnedLabMaterializedDirectories(".");
+    const materialized = pinnedLabMaterializers(".").map(
+        ({ output }) => `corpus/babylon-lite/${output}`,
+    );
     const unlisted: string[] = [];
     for (const entry of readdirSync("corpus", {
         recursive: true,

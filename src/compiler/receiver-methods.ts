@@ -7,6 +7,10 @@ import {
     calledDeclaration,
     namedMember,
 } from "./symbols.js";
+import {
+    CONTAINER_METHOD_FACTS,
+    type ContainerMethodFacts,
+} from "./library-call-facts.js";
 import { PRIMITIVE_KINDS, unionMembers, valueKindOf } from "./type-facts.js";
 import { unwrapExpression } from "./syntax.js";
 import {
@@ -22,6 +26,17 @@ import {
  * without importing the lowering.
  */
 
+/** The methods of the library containers `owners` whose facts `accepts`, by their own name. */
+function containerMethods(
+    owners: readonly string[],
+    accepts: (facts: ContainerMethodFacts) => boolean,
+): string[] {
+    return [...CONTAINER_METHOD_FACTS].flatMap(([name, facts]) => {
+        const [owner, method] = name.split(".prototype.");
+        return owners.includes(owner!) && accepts(facts) ? [method!] : [];
+    });
+}
+
 /** Array methods that can change its length and invalidate element aliases. */
 const resizingArrayMethods: ReadonlySet<string> = new Set([
     "push",
@@ -32,13 +47,9 @@ const resizingArrayMethods: ReadonlySet<string> = new Set([
 ]);
 
 /** Array methods that mutate the receiver even when its length is unchanged. */
-export const mutatingArrayMethods: ReadonlySet<string> = new Set([
-    ...resizingArrayMethods,
-    "copyWithin",
-    "fill",
-    "reverse",
-    "sort",
-]);
+export const mutatingArrayMethods: ReadonlySet<string> = new Set(
+    containerMethods(["Array"], ({ receiver }) => receiver !== "reads"),
+);
 
 /** Array methods that change the receiver in place, keep its length and return it. */
 const lengthPreservingArrayMethods: ReadonlySet<string> = new Set(
@@ -48,12 +59,12 @@ const lengthPreservingArrayMethods: ReadonlySet<string> = new Set(
 );
 
 /** Map, Set, WeakMap and WeakSet methods that change the collection. */
-const collectionWritingMethods: ReadonlySet<string> = new Set([
-    "add",
-    "clear",
-    "delete",
-    "set",
-]);
+const collectionWritingMethods: ReadonlySet<string> = new Set(
+    containerMethods(
+        ["Map", "Set", "WeakMap", "WeakSet"],
+        ({ receiver }) => receiver !== "reads",
+    ),
+);
 
 /**
  * The library's keyed collections and their read-only views, whose writers
@@ -66,15 +77,6 @@ export const KEYED_COLLECTIONS: ReadonlySet<string> = new Set([
     "ReadonlySet",
     "WeakMap",
     "WeakSet",
-]);
-
-/** Keyed collection methods whose first argument is a key, found by identity. */
-export const keyedCollectionKeyMethods: ReadonlySet<string> = new Set([
-    "add",
-    "delete",
-    "get",
-    "has",
-    "set",
 ]);
 
 /** Typed array methods that change the array in place. */
@@ -185,22 +187,9 @@ export const readOnlyDataMethods: ReadonlySet<string> = new Set([
 
 /** Library methods that call the function they are handed before returning. */
 const synchronousCallbackMethods: ReadonlySet<string> = new Set([
-    "every",
-    "filter",
-    "find",
-    "findIndex",
-    "findLast",
-    "findLastIndex",
-    "flatMap",
-    "forEach",
-    "map",
-    "reduce",
-    "reduceRight",
+    ...containerMethods(["Array"], ({ calls }) => calls === true),
     "replace",
     "replaceAll",
-    "some",
-    "sort",
-    "toSorted",
 ]);
 
 /**

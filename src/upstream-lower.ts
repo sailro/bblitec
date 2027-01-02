@@ -15,8 +15,8 @@ import type {
     PinnedDepthPyramidShaders,
     PinnedPrefilterCubeShaders,
     PinnedSsrShaders,
-    PinnedThinInstanceCullShaders,
 } from "./pinned-ssr.js";
+import type { PinnedThinInstanceCullShaders } from "./pinned-instance-cull.js";
 import type { ComposedVolumetricFogProgram } from "./pinned-volumetric-fog.js";
 import { lowerLocalCubemap } from "./lowering/local-cubemap-lowerer.js";
 import { lowerShaderExternalTextures } from "./lowering/shader-external-texture.js";
@@ -62,6 +62,15 @@ import {
     audioLibraryRoots,
     staticSoundLibraryHeader,
 } from "./lowering/static-sound-library.js";
+import { fogFrameHeader } from "./lowering/fog-frame-lowerer.js";
+import { fogVolumeHeader } from "./lowering/fog-volume-lowerer.js";
+import { SceneUboLowerer } from "./lowering/scene-ubo-lowerer.js";
+import {
+    prefilterCubeParamsHeader,
+    ssrUniformsHeader,
+} from "./lowering/ssr-uniforms-lowerer.js";
+import { ssrValidationHeader } from "./lowering/ssr-validation-lowerer.js";
+import { thinInstanceCullHeader } from "./lowering/thin-instance-cull-lowerer.js";
 import { transparentOrderHeader } from "./lowering/transparent-order-lowerer.js";
 import { assertExternalRenderableContracts } from "./lowering/external-renderable-contract.js";
 import {
@@ -78,6 +87,7 @@ import {
     textPipelineStem,
 } from "./pinned-text-pipeline-cpp.js";
 import { GeospatialCameraLowerer } from "./lowering/geospatial-camera-lowerer.js";
+import { lowerGeospatialControls } from "./lowering/geospatial-controls-lowerer.js";
 import {
     LoweredSource,
     LoweringContext,
@@ -100,7 +110,11 @@ import {
 } from "./lowering/thin-instance-lowerer.js";
 import { lowerGpuTaskTiming } from "./lowering/gpu-task-timing-lowerer.js";
 import { lowerScreenshotReadback } from "./lowering/screenshot-readback-lowerer.js";
-import { lowerComputeTexture } from "./lowering/compute-texture-lowerer.js";
+import {
+    lowerComputeTexture,
+    textureOwnershipHeader,
+} from "./lowering/compute-texture-lowerer.js";
+import { computeTextureSamplingHeader } from "./lowering/compute-texture-descriptor.js";
 import { lowerComputeTextureMipmaps } from "./lowering/compute-texture-mipmaps-lowerer.js";
 import { lowerStorageBuffer } from "./lowering/storage-buffer-lowerer.js";
 import { lowerStorageReadback } from "./lowering/storage-readback-lowerer.js";
@@ -111,6 +125,7 @@ import { lowerManagedResources } from "./lowering/managed-resource-lowerer.js";
 import { lowerComputeUniformArena } from "./lowering/compute-uniform-arena-lowerer.js";
 import { lowerComputeUniformWriter } from "./lowering/compute-uniform-writer-lowerer.js";
 import { lowerComputeBindingDecl } from "./lowering/compute-binding-decl-lowerer.js";
+import { RENDER_TARGET_STATE_FEATURE } from "./compiler/properties.js";
 import type { CompiledComputeProgram, Feature } from "./compiler/types.js";
 import { lowerComputeShader } from "./lowering/compute-shader-lowerer.js";
 import { lowerComputeBindings } from "./lowering/compute-bindings-lowerer.js";
@@ -155,6 +170,7 @@ import {
 } from "./lowering/shadow-lowerer.js";
 import { csmStaticCacheHeader } from "./lowering/csm-static-cache.js";
 import { pinnedSurfaceHeader } from "./lowering/pinned-surface.js";
+import { lowerLightCookies } from "./lowering/light-cookie-lowerer.js";
 import { pinnedWorldTransformHeader } from "./lowering/pinned-world-transform.js";
 import {
     pinnedTaskTransmissionHeader,
@@ -168,9 +184,8 @@ import { pinnedRgbdHeader } from "./lowering/pinned-rgbd.js";
 import { pinnedMatrixHeader } from "./lowering/pinned-matrix.js";
 import { pinnedMat4InvertHeader } from "./lowering/pinned-mat4-invert.js";
 import { pinnedInverseImageProcessingHeader } from "./lowering/pinned-inverse-image-processing.js";
-import { pinnedNormalizeVec3Header } from "./lowering/pinned-normalize-vec3.js";
+import { pinnedVec3Header } from "./lowering/pinned-vec3.js";
 import { morphTargetsHeader } from "./lowering/morph-targets-lowerer.js";
-import { pinnedQuaternionHeader } from "./lowering/pinned-euler-proxy.js";
 import { pinnedMat4CreateHeader } from "./lowering/pinned-mat4-create.js";
 import { pinnedLookDirectionHeader } from "./lowering/pinned-look-direction.js";
 import { RendererLowerer } from "./lowering/renderer-lowerer.js";
@@ -240,7 +255,11 @@ import type {
     EffectManifest,
     SpriteCustomShaderManifest,
 } from "./compiler/types.js";
-import { nodeShadowInputs, shadowCapabilities } from "./shadow-capabilities.js";
+import {
+    composedRenderInputs,
+    renderCapabilities,
+    renderCapabilitiesHeader,
+} from "./render-capabilities.js";
 import {
     refusalReachedFrom,
     refuseGeneration,
@@ -268,16 +287,16 @@ import {
     lightUniformsBlock,
     pinnedPbrVariantsHeader,
     type PbrMaterialStateRow,
-    type RuntimeGltfPbrProfile,
     pinnedSharedVariantDecls,
     lightKindsHeader,
     pinnedStandardVariantsHeader,
     sceneUniformsStruct,
     widestMeshUniformsFragment,
 } from "./pinned-pbr-variant-cpp.js";
+import type { RuntimeGltfPbrProfile } from "./runtime-gltf-pbr-profiles.js";
 import { lowerExportGltf } from "./lowering/export-gltf.js";
 import { lowerGltfRuntimeLoader } from "./lowering/gltf-runtime-loader.js";
-import { composedMaterialCapabilities } from "./composed-material-capabilities.js";
+import { pinnedMorphWeightsHeader } from "./lowering/pinned-morph-weights.js";
 import type { PinnedVariantManifestEntry } from "./pinned-pbr-variant-output.js";
 import {
     pinnedNodeVariantsHeader,
@@ -419,7 +438,7 @@ import type {
     GeometryOutputTaskManifest,
     PostProcessTaskManifest,
 } from "./compiler/types.js";
-import { blitVertexWgsl } from "./shader-builtins-utility.js";
+import { blitVertexWgsl, depthCopyWgsl } from "./shader-builtins-utility.js";
 import {
     pinnedImageProcessingModules,
     pinnedMipBlitModule,
@@ -620,21 +639,17 @@ export interface UpstreamEmitOptions {
     volumetricFogPrograms?: readonly ComposedVolumetricFogProgram[];
     lightCookieBlitWgsl?: string;
     /**
-     * Whether a layer or system draws with the stock program. A scene whose
-     * every one opts into a custom shader never loads it, so it is not
-     * composed here either.
-     */
-    /**
-     * Whether a layer or system SCENE CODE built draws with the stock
-     * program. The node-particle bridges answer for their own layers, which
-     * this emitter derives from the pin's pass table.
-     */
-    /**
      * Whether scene code built a standalone SpriteRenderer. Optional only for
      * older programmatic emitter callers; the compiler/CLI always supplies it.
      */
     pureSpriteVertex?: boolean;
+    /**
+     * Whether a sprite layer scene code built draws with the stock program,
+     * which is composed only then. The node-particle bridges answer for their
+     * own layers, which this emitter derives from the pin's pass table.
+     */
     plainSpriteLayer: boolean;
+    /** `plainSpriteLayer` for the billboard systems. */
     plainBillboardSystem: boolean;
 
     animationPointer: boolean;
@@ -645,32 +660,13 @@ export interface UpstreamEmitOptions {
      * refraction fragment -- `sceneTransmission` in asset-feature-join.ts.
      */
     transmission: boolean;
-    /** The `KHR_materials_variants` a scene selected, or "" when unreached. */
-    selectedMaterialVariant: string;
     standardLightLists: boolean;
-    imageBasedLighting: boolean;
     gpuInstancing: boolean;
-    /**
-     * The mesh carries a per-instance RGBA stream (`setThinInstanceColors`)
-     * and a material reads it, which widens the instance vertex layout by
-     * the lane the pin's own thin-instance module appends.
-     */
-    gpuInstanceColors: boolean;
     punctualLights: boolean;
-    /**
-     * The arms the scene's composed PBR variants carry -- the union of
-     * `PinnedRenderableVariant.arms` over every composed variant, glTF and
-     * scene-code alike (`unionArms`). The capability defines and the
-     * texture-slot rows are derived from these, so an arm the pin composes
-     * is an arm the build carries, and nothing else is.
-     */
-    clearcoat: boolean;
-    sheen: boolean;
     /**
      * The pin's own composed PBR variants. Emitted into the deployed shader
      * directory so the offline path compiles them for SDL_GPU and Dawn reads
-     * them at startup, which is what the transcribed per-scene fragment is
-     * being replaced with.
+     * them at startup.
      */
     pinnedVariants?: readonly PinnedVariantManifestEntry[];
     /**
@@ -744,13 +740,6 @@ export interface UpstreamEmitOptions {
     /** The bits for meshes created past the static table, when one value
      *  covers every scene-code builder; undefined refuses them. */
     runtimeMeshFeatures?: number;
-    iridescence: boolean;
-    /** A composed variant replaces metallic-roughness with spec-gloss. */
-    specularGlossiness: boolean;
-    /** A composed variant refracts with the pin's chromatic dispersion. */
-    dispersion: boolean;
-    /** A composed variant binds the dedicated uv2 occlusion pair. */
-    occlusionUv2: boolean;
 }
 
 /**
@@ -886,29 +875,6 @@ const spriteCoreAdditionalProvenance = [
         symbolName: "setAlphaToCoverage",
     },
 ] as const;
-
-/** The optional single-slot material maps, each keyed on its composed binding. */
-export function metallicReflectanceCapabilityDefines(
-    pbrBindingNames: ReadonlySet<string>,
-): string {
-    return (
-        `#define BBLITE_MATERIAL_TRANSMISSION_MAP ${
-            pbrBindingNames.has("refractionMapTexture") ? 1 : 0
-        }\n` +
-        `#define BBLITE_MATERIAL_THICKNESS_MAP ${
-            pbrBindingNames.has("thicknessTexture_") ? 1 : 0
-        }\n` +
-        `#define BBLITE_MATERIAL_METALLIC_REFLECTANCE_MAP ${
-            pbrBindingNames.has("metallicReflectanceMap") ? 1 : 0
-        }\n` +
-        `#define BBLITE_MATERIAL_REFLECTANCE_MAP ${
-            pbrBindingNames.has("reflectanceMap") ? 1 : 0
-        }\n` +
-        `#define BBLITE_MATERIAL_ANISOTROPY_MAP ${pbrBindingNames.has("anisotropyTexture_") ? 1 : 0}\n` +
-        `#define BBLITE_MATERIAL_TRANSLUCENCY_COLOR_MAP ${pbrBindingNames.has("translucencyColorTexture_") ? 1 : 0}\n` +
-        `#define BBLITE_MATERIAL_TRANSLUCENCY_INTENSITY_MAP ${pbrBindingNames.has("translucencyIntensityTexture_") ? 1 : 0}`
-    );
-}
 
 /** The declaration one emitted module carries into `composition.json`. */
 function shaderDeclaration(
@@ -1051,7 +1017,6 @@ class GeneratedSourceWriter {
     private readonly units = new Map<string, string[]>();
     private readonly variantHeaders: string[] = [];
     private readonly variantDefinitions: string[] = [];
-    /** Native sources this run wrote, checked against the reached table. */
     /** The generated-source table's answer for the feature set `emit` runs. */
     private reachedSources: ReadonlySet<string> = new Set();
 
@@ -1085,32 +1050,30 @@ class GeneratedSourceWriter {
             options.nodeParticleRegistrations ?? [],
         );
         const transmission = options.transmission;
-        // `buildRenderTarget` allocates `_colorTexture` where it sets
-        // `_colorView`, so an identity read records both.
-        const colorViewState =
-            features.includes("frame-graph:color-view-state") ||
-            features.includes("frame-graph:color-texture-identity");
+        const renderTargetState = features.includes(
+            RENDER_TARGET_STATE_FEATURE,
+        );
         // Every binding-derived material capability -- a composed Standard
         // variant binding the pin's 2D reflection pair (`rT`) or bump pair
         // (`bT`), a PBR variant binding a lightmap or metallic-reflectance
         // map -- is exactly the condition under which the record's texture
         // needs a mesh slot, so each is read off the composed set rather
         // than being a separate reach signal.
-        const composedMaterials = composedMaterialCapabilities(
-            options.pinnedVariants ?? [],
-            options.pinnedStandardVariants ?? [],
-        );
+        const renderInputs = composedRenderInputs(features, options);
+        const {
+            composed: composedMaterials,
+            nodeGeometryViews: nodeGeometryViewList,
+            rectAreaLightings,
+            shadows: shadowInputs,
+        } = renderInputs;
         const pbrBindingNames = composedMaterials.pbrBindingNames;
-        const rectAreaLightings = reachedRectAreaLightings(features);
-        // The shadow family's five defines, derived once: they are not
-        // independent, and every `#if` nesting decision in both PALs rests
-        // on the containment between them.
         const nodeVariantList = options.nodeVariants ?? [];
-        // Computed ONCE: the same list decides the capability define, the
-        // render plan's node arm, the emitted table and the deployed
-        // modules, and four derivations of it are four places to
-        // desynchronise.
-        const nodeGeometryViewList = nodeGeometryVariants(nodeVariantList);
+        // A PBR group's build closes over an environment or a fog that may be
+        // another when a material rebuilds.
+        const rebuildsPbrGroups =
+            (options.pinnedVariants ?? []).length > 0 &&
+            (features.includes("scene:late-environment") ||
+                features.includes("renderer:late-fog"));
         // A graph can contain MorphTargetsBlock even when no currently
         // attached mesh carries targets. The pin still binds its lazily
         // created zero-target pair, so the PAL buffer lifetime must compile
@@ -1118,12 +1081,6 @@ class GeneratedSourceWriter {
         const gpuMorphStorage =
             options.morphStorage ||
             nodeVariantsUseMorphStorage(nodeVariantList);
-        const shadowInputs = {
-            features,
-            standardVariants: (options.pinnedStandardVariants ?? []).length,
-            pbrVariants: (options.pinnedVariants ?? []).length,
-            ...nodeShadowInputs(nodeVariantList),
-        };
         // Every combination of reached units generation refuses, in one
         // table; each row names the unit to drop and the site reaching it.
         refuseUnsupportedCombinations(
@@ -1134,19 +1091,9 @@ class GeneratedSourceWriter {
             },
             options.featureSites,
         );
-        const shadows = shadowCapabilities(shadowInputs);
         const nodeEsmCasters = shadowInputs.nodeEsmCasters > 0;
         const nodePcfCasters = (shadowInputs.nodePcfCasters ?? 0) > 0;
-        this.emitRenderCapabilities(
-            transmission,
-            features,
-            options,
-            gpuMorphStorage,
-            composedMaterials,
-            pbrBindingNames,
-            shadows,
-            nodeGeometryViewList,
-        );
+        this.emitRenderCapabilities(features, options, renderInputs);
         // The pin's own depth convention, read from its declaration rather
         // than typed here. Emitted for every scene: a sprite-only scene
         // registers no SceneContext and so has no render plan, but its
@@ -1176,6 +1123,14 @@ class GeneratedSourceWriter {
             pinnedMatrixHeader(context),
         );
         this.tree.write(
+            "upstream/include/bblite/upstream/pinned_morph_weights.hpp",
+            pinnedMorphWeightsHeader(context),
+        );
+        this.tree.write(
+            "upstream/include/bblite/upstream/pinned_scene_pack.hpp",
+            new SceneUboLowerer(context).packingHeader(),
+        );
+        this.tree.write(
             "upstream/include/bblite/upstream/pinned_texture.hpp",
             pinnedTextureHeader(context),
         );
@@ -1201,10 +1156,6 @@ class GeneratedSourceWriter {
             "upstream/include/bblite/upstream/pinned_inverse_image_processing.hpp",
             pinnedInverseImageProcessingHeader(context),
         );
-        // The pin's tuple normalization, where a scene calls it or the
-        // detailed pick's own two bodies import it. Gated rather than
-        // always emitted because nothing else reaches it, and the header
-        // is what its consumers on both sides of the split include.
         // The pin's deltas packing, where the morph storage the two render
         // backends upload compiles at all (`BBLITE_GPU_MORPH_STORAGE`).
         if (gpuMorphStorage) {
@@ -1213,25 +1164,55 @@ class GeneratedSourceWriter {
                 morphTargetsHeader(context),
             );
         }
-        if (features.includes("math:normalize-vec3")) {
-            this.tree.write(
-                "upstream/include/bblite/upstream/pinned_normalize_vec3.hpp",
-                pinnedNormalizeVec3Header(context),
-            );
-        }
-        if (features.includes("math:quaternion")) {
-            this.tree.write(
-                "upstream/include/bblite/upstream/pinned_quaternion.hpp",
-                pinnedQuaternionHeader(context),
-            );
-        }
+        // The pin's Vec3 arithmetic, where a scene calls it or a generated
+        // unit whose own pinned bodies call it is reached.
         if (
-            features.includes("math:mat4-invert") ||
-            features.includes("renderer:ssr")
+            features.includes("math:vec3") ||
+            this.reaches("upstream/src/mesh_tube.cpp") ||
+            this.reaches("upstream/src/gizmo.cpp")
         ) {
+            this.tree.write(
+                "upstream/include/bblite/upstream/pinned_vec3.hpp",
+                pinnedVec3Header(context),
+            );
+        }
+        if (features.includes("renderer:ssr")) {
             this.tree.write(
                 "upstream/include/bblite/upstream/pinned_mat4_invert.hpp",
                 pinnedMat4InvertHeader(context),
+            );
+        }
+        if (features.includes("renderer:ssr")) {
+            this.tree.write(
+                "upstream/include/bblite/upstream/ssr_uniforms.hpp",
+                ssrUniformsHeader(context),
+            );
+            this.tree.write(
+                "upstream/include/bblite/upstream/ssr_validation.hpp",
+                ssrValidationHeader(context),
+            );
+        }
+        if (
+            features.includes("renderer:ssr") ||
+            features.includes("texture:prefilter-cube")
+        ) {
+            this.tree.write(
+                "upstream/include/bblite/upstream/prefilter_cube_params.hpp",
+                prefilterCubeParamsHeader(context),
+            );
+        }
+        this.tree.write(
+            "upstream/include/bblite/upstream/thin_instance_cull.hpp",
+            thinInstanceCullHeader(context),
+        );
+        if (features.includes("renderer:volumetric-fog")) {
+            this.tree.write(
+                "upstream/include/bblite/upstream/fog_volume.hpp",
+                fogVolumeHeader(context),
+            );
+            this.tree.write(
+                "upstream/include/bblite/upstream/fog_frame.hpp",
+                fogFrameHeader(context),
             );
         }
         if (features.includes("picking:ray")) {
@@ -1268,9 +1249,9 @@ class GeneratedSourceWriter {
                     transmission,
                     transmissionMap: composedMaterials.transmissionMap,
                     thicknessMap: composedMaterials.thicknessMap,
-                    clearcoat: options.clearcoat,
-                    sheen: options.sheen,
-                    iridescence: options.iridescence,
+                    clearcoat: composedMaterials.clearcoat,
+                    sheen: composedMaterials.sheen,
+                    iridescence: composedMaterials.iridescence,
                     lightmap: composedMaterials.lightmap,
                     bentNormal: composedMaterials.bentNormal,
                     metallicReflectanceMap:
@@ -1281,8 +1262,8 @@ class GeneratedSourceWriter {
                         composedMaterials.translucencyColorMap,
                     translucencyIntensityMap:
                         composedMaterials.translucencyIntensityMap,
-                    specularGlossiness: options.specularGlossiness,
-                    occlusionUv2: options.occlusionUv2,
+                    specularGlossiness: composedMaterials.specularGlossiness,
+                    occlusionUv2: composedMaterials.occlusionUv2,
                     standardBump: composedMaterials.standardBump,
                     standardReflection: composedMaterials.standardReflection,
                     parallaxOcclusion: composedMaterials.parallaxOcclusion,
@@ -1334,6 +1315,7 @@ class GeneratedSourceWriter {
 namespace bbl {
 ${lowerThinInstanceApi(context, features)}
 }
+#include <bblite/detail/thin_instance_api_impl.inl>
 `,
         }));
         emitReached("upstream/src/thin_instance_sync.cpp", () => ({
@@ -1350,6 +1332,25 @@ ${lowerThinInstanceSync(context)}
 }
 `,
         }));
+        const reachesComputeTexture = this.reaches(
+            "upstream/src/compute_texture.cpp",
+        );
+        if (
+            reachesComputeTexture ||
+            this.reaches("upstream/src/compute_texture_mipmaps.cpp")
+        )
+            this.tree.write(
+                "upstream/include/bblite/upstream/compute_texture_sampling.hpp",
+                computeTextureSamplingHeader(context),
+            );
+        if (
+            reachesComputeTexture ||
+            this.reaches("upstream/src/procedural_sky_loader.cpp")
+        )
+            this.tree.write(
+                "upstream/include/bblite/upstream/texture_ownership.hpp",
+                textureOwnershipHeader(context),
+            );
         emitReached("upstream/src/compute_texture.cpp", () =>
             lowerComputeTexture(context),
         );
@@ -1498,7 +1499,12 @@ ${lowerThinInstanceSync(context)}
                 pbrSceneHooks:
                     features.includes("loader:gltf") ||
                     features.includes("material:shader") ||
-                    features.includes("mesh:thin-instances"),
+                    features.includes("mesh:thin-instances") ||
+                    features.includes("scene:late-environment") ||
+                    features.includes("renderer:late-fog"),
+                pbrRebuilds:
+                    rebuildsPbrGroups &&
+                    features.includes("material:runtime-rebuild"),
                 gltfSceneHooks: features.includes("loader:gltf"),
                 thinBindings: options.gpuInstancing,
                 meshGpuDisposal: features.includes("mesh:dispose-gpu"),
@@ -1506,12 +1512,15 @@ ${lowerThinInstanceSync(context)}
                 ssaoTasks: features.includes("renderer:ssao"),
                 effectTasks: features.includes("effect:task"),
                 liveTaskAdd: features.includes("frame-graph:live-task-add"),
-                colorViewState,
+                renderTargetState,
+                ssrTasks: features.includes("renderer:ssr"),
                 taskRemoval: features.includes("frame-graph:task-removal"),
                 taskDisposal: features.includes("frame-graph:task-disposal"),
                 taskMethodSlots: features.includes(
                     "frame-graph:task-method-slots",
                 ),
+                frameGraphDisposal: features.includes("frame-graph:disposal"),
+                renderTasks: features.includes("renderer:geometry-output"),
                 deformedPosition: features.includes("mesh:deformed-position"),
                 csmStaticCache: features.includes("shadow:csm-static-cache"),
                 sceneTransmission: features.includes("renderer:transmission"),
@@ -1531,17 +1540,14 @@ ${lowerThinInstanceSync(context)}
             "upstream/include/bblite/upstream/parallax_occlusion.hpp",
         );
         emitReached("upstream/src/material_rebuild.cpp", () =>
-            lowerMaterialRebuild(context),
+            lowerMaterialRebuild(context, rebuildsPbrGroups),
         );
         this.emitTextData(features, context, options, generated);
         emitReached("upstream/src/frame_graph_resources.cpp", () =>
             new RenderTargetLowerer(context, {
                 surface: features.includes("frame-graph:surface-target"),
                 disposal: features.includes("frame-graph:target-disposal"),
-                colorView: colorViewState,
-                colorTexture: features.includes(
-                    "frame-graph:color-texture-identity",
-                ),
+                builtState: renderTargetState,
             }).lower(),
         );
         emitReached("upstream/src/frame_graph_context.cpp", () =>
@@ -1609,8 +1615,17 @@ ${lowerThinInstanceSync(context)}
             () => lowerClusteredLights(context),
             "upstream/include/bblite/upstream/clustered_light.hpp",
         );
+        emitReached(
+            "upstream/src/light_cookie.cpp",
+            () =>
+                lowerLightCookies(
+                    context,
+                    features.includes("renderer:floating-origin"),
+                ),
+            "upstream/include/bblite/upstream/light_cookie.hpp",
+        );
         this.emitAnimationGroups(features, context, generated);
-        this.emitAnimationProperty(features, context, options, generated);
+        this.emitAnimationProperty(features, context, generated);
         emitReached("upstream/src/vat.cpp", () =>
             new VatLowerer(context).lower({
                 instances: features.includes("mesh:vat-instances"),
@@ -1626,7 +1641,6 @@ ${lowerThinInstanceSync(context)}
         this.emitLoaderGltf(features, context, generated, options);
         emitReached("upstream/src/babylon_loader.cpp", () =>
             new BabylonLowerer(context).lowerLoaderAdapter(
-                options.standardLightLists,
                 features.includes("camera:free"),
             ),
         );
@@ -2246,7 +2260,9 @@ ${lowerThinInstanceSync(context)}
         );
         this.emitMeshFactories(features, factories, generated);
         emitReached("upstream/src/mesh_lines.cpp", () =>
-            new LineLowerer(context).lowerLineSystem(),
+            new LineLowerer(context).lowerLineSystem({
+                update: features.includes("mesh:update-attributes"),
+            }),
         );
         // The rigid-body family. Everything emitted is `havok.ts`'s own
         // semantics; the solver behind it is the PAL's, which is the seam
@@ -2456,10 +2472,14 @@ ${lowerThinInstanceSync(context)}
         if (relativeHeader && lowered.header) {
             this.tree.write(relativeHeader, lowered.header);
         }
-        generated.push({
-            modulePath: lowered.modulePath,
-            symbolName: lowered.symbolName,
-        });
+        generated.push(
+            ...(lowered.cited ?? [
+                {
+                    modulePath: lowered.modulePath,
+                    symbolName: lowered.symbolName,
+                },
+            ]),
+        );
     }
 
     /** Whether the generated-source table reaches one unit. */
@@ -2488,14 +2508,9 @@ ${lowerThinInstanceSync(context)}
     }
 
     private emitRenderCapabilities(
-        transmission: boolean,
-        features: string[],
+        features: readonly string[],
         options: UpstreamEmitOptions,
-        gpuMorphStorage: boolean,
-        composedMaterials: ReturnType<typeof composedMaterialCapabilities>,
-        pbrBindingNames: ReadonlySet<string>,
-        shadows: ReturnType<typeof shadowCapabilities>,
-        nodeGeometryViewList: ReturnType<typeof nodeGeometryVariants>,
+        inputs: ReturnType<typeof composedRenderInputs>,
     ): void {
         // Every PAL names light kinds (selection, capture), so the table's
         // spelling is emitted for every scene, lit or not.
@@ -2505,183 +2520,9 @@ ${lowerThinInstanceSync(context)}
         );
         this.tree.write(
             "upstream/include/bblite/upstream/render_capabilities.hpp",
-            `#pragma once
-
-#define BBLITE_RENDERER_TRANSMISSION ${transmission ? 1 : 0}
-
-// Large-world rendering. This port bakes a mesh's TRS into its vertices,
-// which at far-from-origin coordinates quantizes them before anything can
-// recover the remainder -- so a floating-origin scene keeps LOCAL vertices,
-// as the pin always does, and reaches the vertex stage through an
-// eye-relative world matrix instead. The offset is the active camera's
-// world translation, subtracted in double before the single float store.
-#define BBLITE_FLOATING_ORIGIN ${
-                features.includes("renderer:floating-origin") ? 1 : 0
-            }
-
-#define BBLITE_GPU_DEFORMATION ${options.gpuDeformation ? 1 : 0}
-// The pin's projection is deployed only when a pick can reach a live pose.
-#define BBLITE_DEFORM_PICKING ${options.pickingShaders?.deform?.length ? 1 : 0}
-#define BBLITE_GPU_MORPH_STORAGE ${gpuMorphStorage ? 1 : 0}
-// Storage lifetime is compiled only when a deployed projection reads morphs.
-#define BBLITE_DEFORM_PICKING_MORPH ${options.pickingShaders?.deform?.some((variant) => variant.morph) ? 1 : 0}
-// A baked mesh picks through its VAT pose where a GPU pick reaches one.
-#define BBLITE_VAT_PICKING ${options.pickingShaders?.vat?.length ? 1 : 0}
-// A pick reaching a \`discard\` rule draws through the rule's composed modules.
-#define BBLITE_PICK_DISCARD ${options.pickingShaders?.discard?.length ? 1 : 0}
-#define BBLITE_GPU_INSTANCING ${options.gpuInstancing ? 1 : 0}
-#define BBLITE_GPU_INSTANCE_COLORS ${options.gpuInstanceColors ? 1 : 0}
-// Baked vertex animation. Reached at bakeVat, which is the pin's own
-// dynamic-import trigger for the whole chunk: a scene that never bakes
-// compiles neither the bake nor the per-mesh VAT texture behind it.
-// The instanced half is separate because only a scene that ALSO thin-
-// instances the baked mesh allocates the per-instance params texture.
-#define BBLITE_VAT ${features.includes("mesh:vat") ? 1 : 0}
-#define BBLITE_VAT_INSTANCES ${features.includes("mesh:vat-instances") ? 1 : 0}
-#define BBLITE_MATERIAL_CLEARCOAT ${options.clearcoat ? 1 : 0}
-#define BBLITE_MATERIAL_SHEEN ${options.sheen ? 1 : 0}
-#define BBLITE_MATERIAL_IRIDESCENCE ${options.iridescence ? 1 : 0}
-// The lightmap slot serves composed PBR lmTexture and Standard lT bindings.
-#define BBLITE_MATERIAL_LIGHTMAP ${composedMaterials.lightmap ? 1 : 0}
-#define BBLITE_MATERIAL_BENT_NORMAL ${composedMaterials.bentNormal ? 1 : 0}
-${metallicReflectanceCapabilityDefines(pbrBindingNames)}
-#define BBLITE_MATERIAL_SPEC_GLOSS ${options.specularGlossiness ? 1 : 0}
-#define BBLITE_MATERIAL_OCCLUSION_UV2 ${options.occlusionUv2 ? 1 : 0}
-#define BBLITE_MATERIAL_STANDARD_BUMP ${composedMaterials.standardBump ? 1 : 0}
-
-#define BBLITE_MATERIAL_STANDARD_REFLECTION ${composedMaterials.standardReflection ? 1 : 0}
-// The parallax occlusion height slot, and the Standard extension's own block.
-#define BBLITE_MATERIAL_PARALLAX_OCCLUSION ${composedMaterials.parallaxOcclusion ? 1 : 0}
-#define BBLITE_MATERIAL_STANDARD_PARALLAX ${composedMaterials.standardParallaxParams ? 1 : 0}
-// The shadow family: the generator's own resources and the composed
-// receiver arms. Reached by the scene's own generator factory, which is
-// where upstream keeps its shadow scheduling code out of an ordinary
-// bundle too -- but every define is a CONJUNCTION of that reach with a
-// composed family, because the receiver fragment is composed per family
-// and a scene composing no variant of a family compiles none of its
-// shadow code even having reached a generator. The reach alone gates only
-// the generator records, through BBLITE_HAS_SHADOWS (feature-macros.ts).
-// The ESM generator's own half: four textures and a separable blur. A
-// CONJUNCTION for the same reason the define below is -- every site that
-// reads it is Standard-family code (the caster's own material view, the
-// receiver's group-2 rows), so a scene reaching the filter with no Standard
-// variant compiles none of it.
-#define BBLITE_SHADOWS_ESM ${shadows.esm ? 1 : 0}
-#define BBLITE_STANDARD_SHADOWS ${shadows.standard ? 1 : 0}
-// The PBR family's own half of the receiver, gated the same way: both
-// families wrap one pinned shadow core, so a scene reaching the filter
-// compiles the receiver code for whichever families composed a variant.
-#define BBLITE_PBR_SHADOWS ${shadows.pbr ? 1 : 0}
-// The node family's half. Not a receiver bind path like the two above: a
-// node receiver's three bindings per light continue the GRAPH's own group 1
-// and its factor is mixed by the meshU.receivesShadow lane, so what this
-// gates is the generator half below and the caster's second module.
-#define BBLITE_NODE_SHADOWS ${shadows.node ? 1 : 0}
-// The GENERATOR half, which is family-free: the maps, the samplers, the
-// receiver UBOs, the caster pass, the standard-Z depth state and their
-// release path exist whenever a scene reaches a generator AND some family
-// composes a receiver to sample it. Written as the UNION of the family
-// defines rather than as a third expression over the same inputs, so the
-// containment every #if nesting decision depends on is syntactic rather
-// than three derivations happening to agree -- and a family added above
-// joins by appearing here.
-#define BBLITE_SHADOW_RECEIVERS \
-    (BBLITE_STANDARD_SHADOWS || BBLITE_PBR_SHADOWS || BBLITE_NODE_SHADOWS)
-// The pin's background renderables, drawn from pinned_backgrounds.hpp's
-// arm table: the ground, the DDS, .env and solid skyboxes and the image
-// skybox a scene reached.
-#define BBLITE_PINNED_BACKGROUNDS ${(options.pinnedBackgrounds?.length ?? 0) > 0 ? 1 : 0}
-// The pin's TAA task: a composed post-process composite whose jitter,
-// history and scene-UBO blocks frame_graph_post_process.hpp carries.
-#define BBLITE_HAS_TAA ${
-                options.postProcessComposites.some(
-                    (composite) => composite.taa !== undefined,
-                )
-                    ? 1
-                    : 0
-            }
-
-// A Gaussian cloud whose packaged container carried spherical harmonics.
-// The pin's own fork is on the PARSE result (attachParsedSplat tests
-// parsed.sh && parsed.shDegree > 0) and pulls in a second pipeline module
-// entirely: the SH one binds N more rgba32uint payload textures the VERTEX
-// stage textureLoads, and its UBO carries the eye position the view
-// direction is built from. Degree zero is a cloud with none, which is
-// every other splat scene -- and then not one byte of this compiles.
-#define BBLITE_SPLAT_SH ${options.splatSh?.degree ?? 0}
-// The payloads that degree's layout appends at binding 6, from the pin's
-// own SH_TEXTURE_COUNT table rather than a ceiling division retyped here.
-#define BBLITE_SPLAT_SH_TEXTURES ${options.splatSh?.textureCount ?? 0}
-
-// Presence gates; runtime counts come from the external variant tables.
-#define BBLITE_PBR_VARIANTS ${(options.pinnedVariants?.length ?? 0) > 0 ? 1 : 0}
-#define BBLITE_LOCAL_CUBEMAP ${features.includes("material:local-cubemap") ? 1 : 0}
-// A scene can draw under area lighting: the per-scene area lane of every
-// variant key, and the two LTC texture-sampler pairs its composed PBR and
-// Standard variants bind from the decoded tables.
-#define BBLITE_RECT_AREA_LIGHTS ${reachedRectAreaLightings(features) ? 1 : 0}
-// A scene can draw under the textured area lighting: the emission array,
-// sampler and slot block, bound from the scene's emission snapshot.
-#define BBLITE_RECT_AREA_EMISSION ${reachedRectAreaLightings(features)?.includes("textured") ? 1 : 0}
-
-// The Standard family's composed variants, the same way. Zero until the
-// scene composes them, which also skips standard_variants.hpp.
-#define BBLITE_STANDARD_VARIANTS ${
-                (options.pinnedStandardVariants?.length ?? 0) > 0 ? 1 : 0
-            }
-#define BBLITE_STANDARD_PLUGIN_TEXTURES ${
-                options.standardPluginBindings?.some((list) => list.length > 0)
-                    ? 1
-                    : 0
-            }
-// The Standard skeleton hook standard_variants.hpp carries, and the colour
-// alpha feature word renderer_plan.hpp carries: each is emitted exactly when
-// its define is 1.
-#define BBLITE_STANDARD_SKELETON ${
-                features.includes("material:standard-skeleton") &&
-                (options.pinnedStandardVariants?.length ?? 0) > 0
-                    ? 1
-                    : 0
-            }
-#define BBLITE_STANDARD_VERTEX_ALPHA ${
-                features.includes("renderer:scene") &&
-                features.includes("mesh:vertex-alpha")
-                    ? 1
-                    : 0
-            }
-
-// The node graphs the pin's own emitter compiled for this scene. Zero
-// until one is parsed, which also skips node_variants.hpp.
-#define BBLITE_NODE_VARIANTS ${(options.nodeVariants?.length ?? 0) > 0 ? 1 : 0}
-
-// The geometry-output views those graphs composed, one per (graph, task).
-// A third module of the same graph, emitted from its own
-// GeometryTextureOutputBlock terminal, so its vertex inputs, texture pairs
-// and uniform block are the geometry emit's own. Zero until a node graph
-// meets a geometry-renderer task, which also skips the whole
-// node_geometry_variants table inside node_variants.hpp -- so both PALs
-// gate their MRT arm on this rather than on the graph count.
-#define BBLITE_NODE_GEOMETRY_VARIANTS ${nodeGeometryViewList.length > 0 ? 1 : 0}
-
-// Whether any draw goes through Babylon Lite's own group scheme: group 0
-// the per-pass scene and lights blocks, group 1 the per-draw ones. The
-// three composed families share that frame state, so the code building it
-// is reached by their disjunction rather than by any one of them.
-#define BBLITE_PINNED_MATERIALS (BBLITE_PBR_VARIANTS > 0 || BBLITE_STANDARD_VARIANTS > 0 || BBLITE_NODE_VARIANTS > 0)
-
-// The two material families alone: the thin-instance arm and the geometry
-// contract. A node graph binds the frame state above and resolves its
-// textures through the same scene-owned pairs, but reaches none of this, so
-// the two are separate questions and a reader can tell which one an #if is
-// asking.
-#define BBLITE_PINNED_MATERIAL_VARIANTS (BBLITE_PBR_VARIANTS > 0 || BBLITE_STANDARD_VARIANTS > 0)
-
-// Which families draw into a geometry-output task. All three compose an MRT
-// arm, but each does so only where its own variants exist, so the geometry
-// pass's shared frame state -- the task's view-projection and the gpUniforms
-// block built from it -- is reached by their disjunction.
-#define BBLITE_GEOMETRY_TASK_FAMILIES (BBLITE_PBR_VARIANTS > 0 || BBLITE_STANDARD_VARIANTS > 0 || BBLITE_NODE_GEOMETRY_VARIANTS > 0)
-`,
+            renderCapabilitiesHeader(
+                renderCapabilities(features, options, inputs),
+            ),
         );
     }
 
@@ -2763,6 +2604,16 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
             () => new GeospatialCameraLowerer(context).lower(),
             generated,
             "upstream/include/bblite/upstream/camera_geospatial.hpp",
+        );
+        this.emitReached(
+            "upstream/src/geospatial_controls.cpp",
+            () =>
+                lowerGeospatialControls(context, {
+                    controls: features.includes("camera:geospatial-controls"),
+                    fly: features.includes("camera:geospatial-fly"),
+                }),
+            generated,
+            "upstream/include/bblite/upstream/geospatial_controls.hpp",
         );
         this.emitReached(
             "upstream/src/camera_controls.cpp",
@@ -2850,9 +2701,7 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
             () =>
                 new AnimationLowerer(context).lowerGroupOperations({
                     additive: features.includes("animation:gltf-additive"),
-                    groupTime: features.includes("animation:gltf-group-time"),
                     groupSpeed: features.includes("animation:gltf-group-speed"),
-                    groupMask: features.includes("animation:gltf-group-mask"),
                 }),
             generated,
         );
@@ -2861,7 +2710,6 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
     private emitAnimationProperty(
         features: string[],
         context: LoweringContext,
-        options: UpstreamEmitOptions,
         generated: { modulePath: string; symbolName: string }[],
     ): void {
         this.emitReached(
@@ -2869,13 +2717,7 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
             () =>
                 new AnimationLowerer(context).lowerPropertyAnimation({
                     gltfLoaderAvailable: features.includes("loader:gltf"),
-                    cameraVersions:
-                        features.includes("camera:world-matrix-version") ||
-                        options.postProcessComposites.some(
-                            (composite) =>
-                                composite.intrinsic ===
-                                "createTaaPostProcessTask",
-                        ),
+                    cameras: this.reaches("upstream/src/camera_controls.cpp"),
                     blending: features.includes("animation:property-blending"),
                     weightFades: features.includes("animation:weight-fades"),
                     managedGroups: features.includes(
@@ -2934,9 +2776,10 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
                     nodeVisibility: options.gltfNodeVisibility,
                     interactivity: options.gltfInteractivity ?? false,
                     animationPointer: options.animationPointer,
+                    punctualLights: options.punctualLights,
                     animationPointerMaterials:
                         options.animationPointerMaterials,
-                    selectedMaterialVariant: options.selectedMaterialVariant,
+                    materialVariants: features.includes("loader:gltf-variants"),
                     gltfCameras: features.includes("loader:gltf-cameras"),
                     cpuTangents: features.includes("loader:gltf-cpu-tangents"),
                     cpuGeometry: features.includes("mesh:geometry-access"),
@@ -2947,134 +2790,22 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
                 }),
                 generated,
             );
-            generated.push({
-                modulePath: "src/loader-gltf/gltf-sampler-desc.ts",
-                symbolName: "gltfTexSamplerDesc",
-            });
-            generated.push(
-                {
-                    modulePath: "src/animation/evaluate.ts",
-                    symbolName: "normalizeQuat4",
-                },
-                {
-                    modulePath: "src/animation/evaluate.ts",
-                    symbolName: "quatSlerp",
-                },
-                {
-                    modulePath: "src/animation/evaluate.ts",
-                    symbolName: "evaluateSampler",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-ext-quantization.ts",
-                    symbolName: "readComponent",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-color-normalize.ts",
-                    symbolName: "normalizeColorToVec4",
-                },
-                {
-                    modulePath: "src/loader-gltf/ibl-env-assembly.ts",
-                    symbolName: "polynomialToPreScaledHarmonics",
-                },
-                {
-                    modulePath:
-                        "src/loader-gltf/gltf-ext-lights-image-based.ts",
-                    symbolName: "applyAsset",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-ext-dielectric.ts",
-                    symbolName: "applyMaterial",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-ext-iridescence.ts",
-                    symbolName: "applyMaterial",
-                },
-                {
-                    modulePath: "src/math/multiply-mat4-into-buffer.ts",
-                    symbolName: "multiplyMat4IntoBuffer",
-                },
-                {
-                    modulePath: "src/math/compose-mat4-into-buffer.ts",
-                    symbolName: "composeMat4IntoBuffer",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-parser.ts",
-                    symbolName: "GLTF_ROOT",
-                },
-                {
-                    modulePath:
-                        "src/loader-gltf/gltf-ext-lights-image-based.ts",
-                    symbolName: "irradianceCoefficientsToPolynomial",
-                },
-                {
-                    modulePath:
-                        "src/loader-gltf/gltf-ext-lights-image-based.ts",
-                    symbolName: "envYawFromQuaternion",
-                },
-                {
-                    modulePath: "src/loader-gltf/ibl-env-assembly.ts",
-                    symbolName: "generateBrdfLut",
-                },
-                {
-                    modulePath:
-                        "src/loader-gltf/gltf-feature-lights-punctual.ts",
-                    symbolName: "applyAsset",
-                },
-                {
-                    modulePath: "src/light/spot-light.ts",
-                    symbolName: "createSpotLight",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-parser.ts",
-                    symbolName: "computeNodeWorldMatrix",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-material.ts",
-                    symbolName: "assembleMaterial",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-pbr-builder.ts",
-                    symbolName:
-                        "uploadBaseColorFactorTexture,uploadOrmFactorTexture",
-                },
-                {
-                    modulePath: "src/math/color.ts",
-                    symbolName: "linearToSrgbByte",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-ext-uv-transform.ts",
-                    symbolName: "wrapTexture",
-                },
-                {
-                    modulePath:
-                        "src/material/pbr/fragments/uv-transform-fragment.ts",
-                    symbolName: "writeOne",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-ext-clearcoat.ts",
-                    symbolName: "applyMaterial",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-ext-sheen.ts",
-                    symbolName: "applyMaterial",
-                },
-                {
-                    modulePath: "src/loader-gltf/gltf-ext-emissive-strength.ts",
-                    symbolName: "applyMaterial",
-                },
-            );
         }
         if (this.reaches("upstream/src/gltf_runtime_loader.cpp")) {
             this.writeSource(
                 "upstream/src/gltf_runtime_loader.cpp",
-                lowerGltfRuntimeLoader(context),
+                lowerGltfRuntimeLoader(context, {
+                    cameras: features.includes("loader:gltf-cameras"),
+                }),
                 generated,
             );
         }
         if (this.reaches("upstream/src/export_gltf.cpp")) {
             this.writeSource(
                 "upstream/src/export_gltf.cpp",
-                lowerExportGltf(context),
+                lowerExportGltf(context, {
+                    cameras: features.includes("renderer:scene"),
+                }),
                 generated,
             );
         }
@@ -3280,7 +3011,7 @@ ${wgsl}`,
             );
             if (particlePrograms.sprite2dMultiply && sceneCustoms.length > 0) {
                 refuseGeneration(
-                    "sprite:custom-shader",
+                    "sprite:2d",
                     "A scene-code Sprite2D custom shader and an exact " +
                         "node-particle Multiply bridge both compose the " +
                         "custom sprite program index.",
@@ -3576,11 +3307,6 @@ ${wgsl}`,
     ): void {
         if (features.includes("renderer:scene")) {
             const renderer = new RendererLowerer(context);
-            // Only the GPU cull runs an instance stage: without it no staged
-            // variant is tabled or compiled.
-            const thinInstanceGpuCulling = features.includes(
-                "mesh:thin-instance-gpu-culling",
-            );
             this.writeSource(
                 "upstream/src/renderer_plan.cpp",
                 renderer.lowerRenderPlan({
@@ -3597,9 +3323,7 @@ ${wgsl}`,
                     ),
                     fog: features.includes("renderer:fog"),
                     picking: features.includes("picking:gpu"),
-                    environmentRotation: options.imageBasedLighting,
                     gpuInstancing: options.gpuInstancing,
-                    punctualLights: options.punctualLights,
                     nodeVisibility: options.nodeVisibility,
                     mirroredMeshes: features.includes("mesh:mirrored"),
                     worldMatrixProviders: features.includes(
@@ -3614,6 +3338,7 @@ ${wgsl}`,
                     // a node draw a task has no module for is a refusal
                     // both backends would have to make at the encode.
                     nodeGeometryViews: nodeGeometryViewList.length > 0,
+                    nodeMaterials: (options.nodeVariants ?? []).length > 0,
                     orthographicCamera: features.includes(
                         "camera:orthographic",
                     ),
@@ -3624,7 +3349,6 @@ ${wgsl}`,
                     shaderDeclarationLists: features.includes(
                         "material:shader-declaration-lists",
                     ),
-                    thinInstanceGpuCulling,
                 }),
                 generated,
                 "upstream/include/bblite/upstream/renderer_plan.hpp",
@@ -3639,7 +3363,6 @@ ${wgsl}`,
                 gpuDeformation: options.gpuDeformation,
                 morphStorage: options.morphStorage,
                 gpuInstancing: options.gpuInstancing,
-                thinInstanceGpuCulling,
             });
             // Every module `lowerShaders` returns is one this repository
             // authors or specializes -- the PBR vertex stage, the grid, the
@@ -3654,6 +3377,15 @@ ${wgsl}`,
             // and the transmission grab and trailing image processing, in
             // both of the pin's arms, wherever transmission compiles.
             deployMipBlit();
+            // Only a render target of these resources has a sampled depth.
+            if (this.reaches("upstream/src/frame_graph_resources.cpp"))
+                composedShaders.push(
+                    wholeModuleShader(
+                        "depth-copy",
+                        depthCopyWgsl(),
+                        "The PAL's copy of a sampled depth attachment.",
+                    ),
+                );
             if (transmission) {
                 for (const module of pinnedTransmissionModules())
                     deployUtility(module);
@@ -4870,18 +4602,9 @@ export const DEFAULT_UPSTREAM_EMIT_OPTIONS: UpstreamEmitOptions = {
     animationPointer: false,
     animationPointerMaterials: false,
     transmission: false,
-    selectedMaterialVariant: "",
     standardLightLists: false,
-    imageBasedLighting: false,
     gpuInstancing: false,
-    gpuInstanceColors: false,
     punctualLights: false,
-    clearcoat: false,
-    sheen: false,
-    iridescence: false,
-    specularGlossiness: false,
-    dispersion: false,
-    occlusionUv2: false,
 };
 
 export function emitUpstreamGenerated(
@@ -4990,19 +4713,9 @@ function postProcessShadersHeader(
 #include <cstddef>
 #include <cstdint>
 
-namespace bbl::upstream {
+#include <bblite/units/post_process_shader_types.hpp>
 
-struct PostProcessShaderInfo {
-    /** The block's size, rounded by the pin's own align16. */
-    std::uint32_t uniform_byte_length = 0;
-    /** The binding the pin's own getUniformBinding gives it. */
-    std::uint32_t uniform_binding = 0;
-    /**
-     * The deployed module this pass loads, shared with every other pass whose
-     * composed text came out identical.
-     */
-    std::uint32_t module_index = 0;
-};
+namespace bbl::upstream {
 
 ${cpp.table("PostProcessShaderInfo", "post_process_shader_infos", shaders.length, rows)}
 

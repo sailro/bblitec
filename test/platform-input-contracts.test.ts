@@ -45,7 +45,7 @@ test("every native driver routes DOM input, replay, UI consumption and window ev
     const sceneLoop = readFileSync("native/src/pal_gpu_scene_loop.hpp", "utf8");
     const prepareEventsHelper = cppFunction(
         sceneLoop,
-        "template <class Offscreen, class ActiveCamera,",
+        "template <class Offscreen, class OnUiEvent>",
     );
     writeFileSync(
         join(output, "drivers.hpp"),

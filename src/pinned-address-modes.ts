@@ -162,7 +162,7 @@ export const pixelsTexture2DOptionFields: readonly string[] =
 export function pixelsTextureOptionsCpp(
     named: Readonly<Record<string, string>>,
     fail: (message: string) => never,
-    factory: PixelsTextureFactory = "createTexture2DFromPixels",
+    factory: PixelsTextureFactory,
 ): string {
     if (Object.keys(named).length === 0) return "";
     const { aggregate, members } = pixelsTextureSamplerOptions[factory];
@@ -445,6 +445,23 @@ export const loadTexture2DDefaults: LoadTexture2DDefaults = {
     },
 };
 
+/** The native sampler state aggregate, each member already spelled in C++. */
+export function textureSamplerStateCpp(state: {
+    minFilter: string;
+    magFilter: string;
+    mipmapMode: string;
+    addressModeU: string;
+    addressModeV: string;
+    anisotropy: string;
+    maxLod: string;
+}): string {
+    return (
+        `bbl::TextureSamplerState{${state.minFilter}, ${state.magFilter}, ` +
+        `${state.mipmapMode}, ${state.addressModeU}, ${state.addressModeV}, ` +
+        `${state.anisotropy}, ${state.maxLod}}`
+    );
+}
+
 /**
  * The `Texture2DOptions` a `loadTexture2D` call resolved, as the native
  * sampler aggregate.
@@ -464,23 +481,6 @@ export const loadTexture2DDefaults: LoadTexture2DDefaults = {
  * `mipMaps` texture generated, and a texture without mips has one level,
  * which a zero clamp selects.
  */
-/** The native sampler state aggregate, each member already spelled in C++. */
-export function textureSamplerStateCpp(state: {
-    minFilter: string;
-    magFilter: string;
-    mipmapMode: string;
-    addressModeU: string;
-    addressModeV: string;
-    anisotropy: string;
-    maxLod: string;
-}): string {
-    return (
-        `bbl::TextureSamplerState{${state.minFilter}, ${state.magFilter}, ` +
-        `${state.mipmapMode}, ${state.addressModeU}, ${state.addressModeV}, ` +
-        `${state.anisotropy}, ${state.maxLod}}`
-    );
-}
-
 export function loadTexture2DSamplerCpp(sampler: {
     minFilter: string;
     magFilter: string;

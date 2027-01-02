@@ -3,16 +3,20 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { floatLiteral } from "../src/cpp-literals.js";
+import { bakeNodeParticleSystems } from "../src/cli-generate.js";
 import { compileIrSource } from "../src/ir/compile.js";
 import { AnimationLowerer } from "../src/lowering/animation-lowerer.js";
 import { BillboardLowerer } from "../src/lowering/billboard-lowerer.js";
 import { lowerSceneBeforeRenderDispatch } from "../src/lowering/camera-control-attachment.js";
+import { lowerArcRotateUnit } from "./arc-rotate-unit.js";
 import { CameraLowerer } from "../src/lowering/camera-lowerer.js";
 import { lowerComputeDispatch } from "../src/lowering/compute-dispatch-lowerer.js";
 import { lowerComputeFrameGraph } from "../src/lowering/compute-frame-graph-lowerer.js";
 import { lowerComputeTaskExecution } from "../src/lowering/compute-task-execution-lowerer.js";
 import { lowerComputeTask } from "../src/lowering/compute-task-lowerer.js";
+import { computeTextureSamplingHeader } from "../src/lowering/compute-texture-descriptor.js";
 import { lowerComputeTextureMipmaps } from "../src/lowering/compute-texture-mipmaps-lowerer.js";
+import { lowerComputeUniformWriter } from "../src/lowering/compute-uniform-writer-lowerer.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { lowerDeviceRecovery } from "../src/lowering/device-recovery-lowerer.js";
 import { lowerEngineDisposal } from "../src/lowering/engine-dispose-lowerer.js";
@@ -22,10 +26,12 @@ import {
     NodeParticleLowerer,
     type NodeParticleSystemEmit,
 } from "../src/lowering/node-particle-lowerer.js";
+import type { LiveGraph } from "../src/lowering/node-particle-live-lowerer.js";
 import { pinnedLookDirectionHeader } from "../src/lowering/pinned-look-direction.js";
 import { pinnedMatrixHeader } from "../src/lowering/pinned-matrix.js";
-import { pinnedNormalizeVec3Header } from "../src/lowering/pinned-normalize-vec3.js";
+import { pinnedVec3Header } from "../src/lowering/pinned-vec3.js";
 import { pinnedSurfaceHeader } from "../src/lowering/pinned-surface.js";
+import { pinnedWorldTransformHeader } from "../src/lowering/pinned-world-transform.js";
 import { SceneLowerer } from "../src/lowering/scene-lowerer.js";
 import { sceneNodeTransformsSource } from "../src/lowering/scene-node-transforms.js";
 import { SplatLowerer } from "../src/lowering/splat-lowerer.js";
@@ -57,7 +63,12 @@ test(
         runNativeFixture(tools!, "animation-manager-seek-check", {
             upstream: {
                 features: ["core", "renderer:scene", "animation:property"],
-                sources: ["scene_core.cpp", "animation_property.cpp"],
+                sources: [
+                    "scene_core.cpp",
+                    "animation_property.cpp",
+                    "camera_controls.cpp",
+                    "camera_math.cpp",
+                ],
             },
         });
     },
@@ -92,10 +103,12 @@ function cameraFiles(arcRotate: boolean): Record<string, string> {
         "controls.cpp": controls.source,
     };
     if (arcRotate) {
-        const camera = lowerer.lowerArcRotateFactory();
+        const camera = lowerArcRotateUnit(lowerer);
         files["bblite/upstream/camera_math.hpp"] = camera.header;
         files["bblite/upstream/pinned_matrix.hpp"] =
             pinnedMatrixHeader(context);
+        files["bblite/upstream/pinned_world_transform.hpp"] =
+            pinnedWorldTransformHeader(context);
         files["arc.cpp"] = camera.source;
     }
     return files;
@@ -189,6 +202,8 @@ test(
         assert.match(
             runNativeFixture(tools!, "js-callback/scene-node-transform-check", {
                 files: {
+                    "bblite/upstream/pinned_world_transform.hpp":
+                        pinnedWorldTransformHeader(new LoweringContext()),
                     "scene-node-transforms.hpp": `namespace bbl { ${sceneNodeTransformsSource(true)} }`,
                 },
             }),
@@ -274,6 +289,10 @@ test(
         assert.equal(
             runNativeFixture(tools!, "compute-texture-mipmaps-check", {
                 flags: [...OFFSCREEN_FLAGS, "/DBBLITE_GPU_TASK_TIMING=1"],
+                files: {
+                    "bblite/upstream/compute_texture_sampling.hpp":
+                        computeTextureSamplingHeader(context),
+                },
                 prelude: [
                     lowerComputeTextureMipmaps(context).source,
                     lowerComputeFrameGraph(context).source,
@@ -286,6 +305,32 @@ test(
                         ),
                         mip_disposed: pinnedError(
                             'Compute storage texture mipmap task "${a0}" contains a disposed resource.',
+                        ),
+                    }),
+                ].join("\n"),
+            }),
+            "",
+        );
+    },
+);
+
+test(
+    "a compute uniform writer stores its fields and refuses an f16 one as the pin does without its f16 module",
+    { skip: !tools },
+    () => {
+        const { source } = lowerComputeUniformWriter(new LoweringContext());
+        assert.doesNotMatch(source, /f16/i);
+        assert.equal(
+            runNativeFixture(tools!, "compute-uniform-writer-check", {
+                flags: OFFSCREEN_FLAGS,
+                prelude: [
+                    source,
+                    pinnedErrorsCpp({
+                        f16_field: pinnedError(
+                            "ComputeUniformWriter: f16 fields require createComputeUniformF16Writer.",
+                        ),
+                        f16_write: pinnedError(
+                            "ComputeUniformWriter: f16 writes require createComputeUniformF16Writer.",
                         ),
                     }),
                 ].join("\n"),
@@ -324,6 +369,28 @@ test(
             }),
             "",
         );
+    },
+);
+
+test(
+    "a depth-pyramid task reads its source each frame it executes",
+    { skip: !tools },
+    () => {
+        const shared = readFileSync("native/src/pal_gpu_shared.cpp", "utf8");
+        runNativeFixture(tools!, "depth-pyramid-source-check", {
+            flags: ["/Inative/src"],
+            prelude: [
+                "#include <algorithm>",
+                '#include "pal_gpu_target_lifetimes.hpp"',
+                "namespace bbl::pal {",
+                ...[
+                    "bool geometry_depth_read(",
+                    "bool geometry_depth_is_sampled(",
+                    "bool geometry_depth_is_borrowed(",
+                ].map((signature) => cppFunction(shared, signature)),
+                "}",
+            ].join("\n"),
+        });
     },
 );
 
@@ -393,8 +460,7 @@ test(
             files: {
                 "bblite/upstream/pinned_look_direction.hpp":
                     pinnedLookDirectionHeader(context),
-                "bblite/upstream/pinned_normalize_vec3.hpp":
-                    pinnedNormalizeVec3Header(context),
+                "bblite/upstream/pinned_vec3.hpp": pinnedVec3Header(context),
             },
             sources: ["test/fixtures/pinned-math-link-peer.cpp"],
         })
@@ -643,6 +709,8 @@ test(
             "bblite/upstream/pinned_errors.hpp": pinnedErrorsCpp({
                 empty_splat: pinnedError("splat buffer is empty"),
             }),
+            "bblite/upstream/pinned_world_transform.hpp":
+                pinnedWorldTransformHeader(new LoweringContext()),
         };
         for (const [name, lowered] of [
             ["splat_geometry", lowerer.lowerGeometry()],
@@ -670,14 +738,25 @@ test(
     },
 );
 
-/** The node particle program of a corpus scene, baked by the pin. */
-async function corpusParticles(scene: string) {
+/** The node particle program of a corpus scene, `edit` applied to its text. */
+function corpusParticleProgram(
+    scene: string,
+    edit = (source: string) => source,
+) {
     const fileName = resolve(
         `corpus/babylon-lite/lab/lite/src/lite/${scene}.ts`,
     );
-    const program = compileIrSource(readFileSync(fileName, "utf8"), {
+    return {
         fileName,
-    }).nodeParticles!;
+        program: compileIrSource(edit(readFileSync(fileName, "utf8")), {
+            fileName,
+        }).nodeParticles!,
+    };
+}
+
+/** The node particle program of a corpus scene, baked by the pin. */
+async function corpusParticles(scene: string) {
+    const { program } = corpusParticleProgram(scene);
     return { program, bake: await bakeNodeParticles(program) };
 }
 
@@ -695,7 +774,6 @@ for (const [index, autoStart] of [false, true].entries())
             assert.equal(bake.live.length, 1);
             const live = bake.live[0]!;
             assert.equal(live.provider, true);
-            assert.equal(live.request, undefined);
             assert.equal(live.facts.hooks._prepareFrame, true);
             assert.equal(live.facts.hooks._seedLocalPosition, true);
             assert.equal(live.facts.capacity, 640);
@@ -806,19 +884,34 @@ test(
             textureAsset: "fixture.png",
             continuation: { graph, facts: { ...facts, set }, snapshot },
         }));
+        entries.push({
+            bake: { ...bake.systems[0]!, set: 2, blendMode: 4 },
+            exactBlend: true,
+            textureAsset: "fixture.png",
+            live: { graph, facts: { ...facts, set: 2 } },
+        });
         const context = new LoweringContext();
+        const mapping = {
+            exact: true,
+            pixelsPerUnit: 220,
+            originPx: [0, 0],
+            invertY: true,
+        } as const;
         const particle = new NodeParticleLowerer(context).lower(entries, [
             {
+                ...mapping,
                 systems: [
                     { set: 0, system: 0 },
                     { set: 1, system: 0 },
                 ],
-                exact: true,
                 autoStart: false,
-                pixelsPerUnit: 220,
-                originPx: [0, 0],
-                invertY: true,
                 retainFrozen: true,
+            },
+            {
+                ...mapping,
+                systems: [{ set: 2, system: 0 }],
+                autoStart: true,
+                bridges: true,
             },
         ]);
         const sprite = new SpriteLowerer(context).lowerCore();
@@ -916,3 +1009,219 @@ test(
             );
     },
 );
+
+// Scene 301 pushes its MultiplyAdd system into the Multiply set. Without the
+// Multiply system's warm-up, one binding walks a system the renderer
+// animates beside one the scene froze.
+for (const state of ["baked", "continued"] as const)
+    test(
+        `one pure-2D binding animates a live system beside a ${state} one as the pin does`,
+        { skip: !tools },
+        async () => {
+            const FRAMES = 40;
+            const [frozenX, frozenY] = [900, 360];
+            const { program, fileName } = corpusParticleProgram(
+                "scene301",
+                (source) => {
+                    const warmUp =
+                        /^function seedOneParticle\([^]*?\): void \{\n([^]*?)\n\}\n/m.exec(
+                            source,
+                        )![1]!;
+                    const [x, y] =
+                        state === "continued"
+                            ? ["multiplyAddX", "centerY"]
+                            : [frozenX, frozenY];
+                    return [
+                        [
+                            "seedOneParticle(multiply, multiplyX, centerY);",
+                            `const system = multiplyAdd, x = ${x}, y = ${y};`,
+                        ],
+                        [
+                            "seedOneParticle(multiplyAdd, multiplyAddX, centerY);",
+                            warmUp,
+                        ],
+                        ["autoStart: false,", ""],
+                    ].reduce((text, [from, to]) => {
+                        assert.equal(text.split(from!).length, 2, from);
+                        return text.replace(from!, () => to!);
+                    }, source);
+                },
+            );
+            const { systems, sprite2d } = await bakeNodeParticleSystems(
+                program,
+                new Map(),
+                { fileName },
+            );
+            const context = new LoweringContext();
+            const particle = new NodeParticleLowerer(context).lower(
+                systems,
+                // The fixture moves each bridge's origin every frame.
+                sprite2d.map((binding) => ({ ...binding, bridges: true })),
+            );
+            const sprite = new SpriteLowerer(context).lowerCore();
+            const output = runNativeFixture(
+                tools!,
+                "node-particle-mixed-bridge-check",
+                {
+                    variant: state,
+                    flags: [`/DCONTINUED=${state === "continued" ? 1 : 0}`],
+                    files: {
+                        "bblite/upstream/node_particles.hpp": particle.header,
+                        "bblite/upstream/sprite_layer.hpp": sprite.header,
+                        "node_particles.cpp": particle.source,
+                        "sprite_layer.cpp": sprite.source,
+                    },
+                    args: [`${FRAMES}`, `${frozenX}`, `${frozenY}`],
+                },
+            );
+            const expected = await pinnedMixedBridges(
+                systems.find((entry) => entry.live)!.live!.graph,
+                FRAMES,
+                frozenX,
+                frozenY,
+            );
+            // The live system emits; the settled one keeps its particle.
+            assert.match(expected.at(-1)!, /^[1-9][^|]*[|] 1 /);
+            assert.deepEqual(
+                output
+                    .trim()
+                    .split(/\r?\n/)
+                    .map((frame) =>
+                        frame
+                            .split(" | ")
+                            .map((layer) =>
+                                layer.split(" ").map(Number).join(" "),
+                            )
+                            .join(" | "),
+                    ),
+                expected,
+            );
+        },
+    );
+
+/**
+ * The layers of the edited Scene 301 after each frame of the pin's own
+ * registrar: `graph` built twice, its second system warmed up as the scene
+ * does and composed into the first set.
+ */
+async function pinnedMixedBridges(
+    graph: LiveGraph,
+    frames: number,
+    frozenX: number,
+    frozenY: number,
+): Promise<string[]> {
+    interface MixedSystem extends System {
+        updateSpeed: number;
+        emitRate: number;
+    }
+    interface Layer {
+        count: number;
+        _instanceData: Float32Array;
+    }
+    const { buildNodeParticleSet } = await importPinnedModule<{
+        buildNodeParticleSet(
+            this: void,
+            engine: object,
+            scene: object,
+            graph: object,
+        ): Promise<{ systems: MixedSystem[] }>;
+    }>("particle/node/npe-build.js");
+    const { startParticleSystem, animateParticleSystem } =
+        await importPinnedModule<{
+            startParticleSystem(this: void, system: MixedSystem): void;
+            animateParticleSystem(
+                this: void,
+                system: MixedSystem,
+                ratio: number,
+            ): void;
+        }>("particle/particle-system.js");
+    const { registerNodeParticleSet2DWithBlendModes } =
+        await importPinnedModule<{
+            registerNodeParticleSet2DWithBlendModes(
+                this: void,
+                renderer: object,
+                set: { systems: MixedSystem[] },
+                options: object,
+            ): { bridges: { layers: Layer[]; originPx: number[] }[] };
+        }>("particle/particle-sprite-2d-blend-modes.js");
+    const build = async (blendMode: number) => {
+        const set = await buildNodeParticleSet(
+            {},
+            {},
+            {
+                ...graph,
+                blocks: new Map(graph.blocks.map((block) => [block.id, block])),
+            },
+        );
+        const system = set.systems[0]!;
+        system.blendMode = blendMode;
+        system.texture = { width: 128, height: 128 };
+        return { set, system };
+    };
+    const random = Math.random;
+    try {
+        const { set } = await build(3);
+        const { system: frozen } = await build(4);
+        let seed = 1;
+        Math.random = () => {
+            const value = Math.sin(seed++) * 10000;
+            return value - Math.floor(value);
+        };
+        frozen.emitRate = 60;
+        frozen.updateSpeed = 1 / 60;
+        startParticleSystem(frozen);
+        animateParticleSystem(frozen, 1);
+        assert.equal(frozen.buffer.alive, 1);
+        frozen.updateSpeed = 0;
+        const columns = {
+            posX: frozenX,
+            posY: frozenY,
+            size: 256,
+            scaleX: 1,
+            scaleY: 1,
+            angle: 0,
+            colorR: 0.3,
+            colorG: 0.8,
+            colorB: 0.45,
+            colorA: 1,
+        };
+        for (const [name, value] of Object.entries(columns))
+            frozen.buffer[name as keyof typeof columns][0] = value;
+        set.systems.push(frozen);
+        let state = 1;
+        Math.random = () => {
+            state = (state + 0x6d2b79f5) | 0;
+            let t = Math.imul(state ^ (state >>> 15), 1 | state);
+            t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+        const hooks: ((deltaMs: number) => void)[] = [];
+        const { bridges } = registerNodeParticleSet2DWithBlendModes(
+            {
+                // Every layer reads as attached: no device builds a pipeline.
+                layers: { includes: () => true },
+                _beforeUpdate: hooks,
+                _disposeCallbacks: [],
+            },
+            set,
+            { invertY: false, layer: { opacity: 0.75, order: 10 } },
+        );
+        return Array.from({ length: frames }, (_, frame) => {
+            bridges.forEach((bridge, index) => {
+                bridge.originPx[index] = frame;
+            });
+            for (const hook of hooks) hook(1000 / 60);
+            return bridges
+                .flatMap((bridge) => bridge.layers)
+                .map((layer) =>
+                    [
+                        layer.count,
+                        ...layer._instanceData.slice(0, layer.count * 13),
+                    ].join(" "),
+                )
+                .join(" | ");
+        });
+    } finally {
+        Math.random = random;
+    }
+}

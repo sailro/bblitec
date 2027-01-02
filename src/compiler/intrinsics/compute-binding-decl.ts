@@ -36,6 +36,8 @@ export const COMPUTE_BINDING_DECL = {
                       : "string",
         };
     },
+    /** The options' native members, as `ComputeBindingOptions` declares them. */
+    fields: Object.values(computeBindingOptionFields).map(({ cpp }) => cpp),
     required: ["group", "binding"] as const,
     requiredRefusal: (key: string) =>
         `Compute binding options require a present numeric ${key}.`,

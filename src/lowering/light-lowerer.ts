@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import { LoweredSource, LoweringContext } from "./context.js";
 import { type PinnedBinding } from "./pinned-numeric-lowerer.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
@@ -12,7 +13,7 @@ import { lightKindFacts, type LightKind } from "../compiler/types.js";
  * helper scope ahead of the factory, extra parameters and record fields, a
  * prologue run before the record exists, and entry points after it.
  */
-export interface LightFactoryExtension {
+interface LightFactoryExtension {
     includes: string;
     before: string;
     parameters: readonly string[];
@@ -93,10 +94,7 @@ export class LightLowerer {
                 name,
             );
             const owner = initializer.parent.parent.parent;
-            if (
-                !ts.isVariableStatement(owner) ||
-                owner.declarationList.declarations.length !== 1
-            )
+            if (!ts.isVariableStatement(owner) || !soleDeclaration(owner))
                 this.context.contractError(
                     initializer,
                     "Expected one spot state declaration.",
@@ -114,25 +112,27 @@ export class LightLowerer {
                     { cpp: "angle", type: "scalar" },
                 ],
                 ["_angle", { cpp: "light.angle", type: "scalar" }],
-                ["_cosHalfAngle", { cpp: "cos_half_angle", type: "scalar" }],
+                [
+                    "_cosHalfAngle",
+                    { cpp: "light.cos_half_angle", type: "scalar" },
+                ],
             ]),
-            // Native light uniforms read live state every frame.
-            calls: new Map([["lvs.b", () => "(void)0"]]),
+            calls: new Map([["lvs.b", () => "bump()"]]),
         });
         return {
             initialize: `
 void initialize_spot_light_cone(LightRecord& light, double angle) {
 ${initialBody}
     light.angle = _angle;
-    light.cos_half_angle = static_cast<float>(_cosHalfAngle);
+    light.cos_half_angle = _cosHalfAngle;
 }
 `,
             refresh: `
 void refresh_spot_light_cone(LightRecord& light, double angle) {
-    double cos_half_angle = light.cos_half_angle;
+    const auto bump = [&light] { ${lightVersionBumpBody(this.context, "light.parameter_version").trim()} };
 ${setterBody}
-    light.cos_half_angle = static_cast<float>(cos_half_angle);
 }
+constexpr LightAccessors spot_light_accessors{.angle = refresh_spot_light_cone};
 `,
         };
     }
@@ -157,7 +157,7 @@ ${setterBody}
             "direction",
         );
         const signature = `void write_world_light_direction(std::array<float, 3>& data,
-    std::size_t offset, const std::array<float, 16>& world, const Vec3& direction)`;
+    std::size_t offset, const std::array<float, 16>& world, const Vec3d& direction)`;
         return {
             modulePath,
             symbolName,
@@ -202,7 +202,7 @@ ${body}
                 ...["x", "y", "z"].map((axis): [string, PinnedBinding] => [
                     `direction.${axis}`,
                     {
-                        cpp: `static_cast<double>(${direction}.${axis})`,
+                        cpp: `${direction}.${axis}`,
                         type: "scalar",
                     },
                 ]),
@@ -332,9 +332,9 @@ ${hooked
         );
         const position = positional
             ? "position"
-            : `Vec3{${this.context
+            : `Vec3d{${this.context
                   .numericTuple(base.arguments[0]!, file)
-                  .map((value) => this.context.floatLiteral(value))
+                  .map((value) => this.context.doubleLiteral(value))
                   .join(", ")}}`;
         const object = this.context.callObjectArgument(
             declaration,
@@ -349,9 +349,9 @@ ${hooked
             );
         const parameters = [
             "Engine& engine",
-            ...(positional ? ["Vec3 position"] : []),
-            ...(hasDirection ? ["Vec3 direction"] : []),
-            ...(kind === "spot" ? ["double angle", "float exponent"] : []),
+            ...(positional ? ["Vec3d position"] : []),
+            ...(hasDirection ? ["Vec3d direction"] : []),
+            ...(kind === "spot" ? ["double angle", "double exponent"] : []),
             ...(extension?.parameters ?? []),
             "double intensity",
         ];
@@ -359,7 +359,7 @@ ${hooked
         const setters = vectors
             .map(
                 (vector) => `
-void set_${native}_light_${vector}(Engine& engine, LightHandle light, Vec3 value) {
+void set_${native}_light_${vector}(Engine& engine, LightHandle light, Vec3d value) {
     auto& record = ${recordAt("engine.lights", "light")};
     record.${vector} = value;
     ${lightVersionBumpBody(this.context, "record.parameter_version")}${
@@ -376,10 +376,10 @@ void set_${native}_light_${vector}(Engine& engine, LightHandle light, Vec3 value
         // that instead.
         const kindFields =
             defaults.groundColor !== undefined
-                ? `light.ground_color = ${this.context.cppColor3(defaults.groundColor)};`
+                ? `light.ground_color = ${this.context.cppColor3d(defaults.groundColor)};`
                 : extension
                   ? extension.fields
-                  : "light.range = std::numeric_limits<float>::max();";
+                  : "light.range = std::numeric_limits<double>::max();";
         // The spot's cone is its own slice of the shared shape; every other
         // kind's additions arrive through the extension, after it.
         const spot = kind === "spot";
@@ -420,10 +420,10 @@ ${extension?.prologue ?? ""}    LightRecord light;
     light.position = ${position};
     ${hasDirection ? "light.direction = direction;" : ""}
     light.intensity = intensity;
-    light.diffuse_color = ${this.context.cppColor3(defaults.diffuseColor)};
-    light.specular_color = ${this.context.cppColor3(defaults.specularColor)};
+    light.diffuse_color = ${this.context.cppColor3d(defaults.diffuseColor)};
+    light.specular_color = ${this.context.cppColor3d(defaults.specularColor)};
     ${kindFields}
-    ${spot ? "light.exponent = exponent; initialize_spot_light_cone(light, angle);" : ""}
+    ${spot ? "light.exponent = exponent; initialize_spot_light_cone(light, angle); light.accessors = &spot_light_accessors;" : ""}
     engine.lights.push_back(light);
     return LightHandle{static_cast<std::uint32_t>(engine.lights.size() - 1)};
 }
@@ -539,53 +539,14 @@ export function lowerLightHierarchy(context: LoweringContext): LoweredSource {
 // ${context.provenance("src/scene/world-matrix-state.ts", "createWorldMatrixState")}
 #include <bblite/runtime.hpp>
 #include <bblite/upstream/pinned_world_transform.hpp>
+#include <bblite/units/light_hierarchy.hpp>
 #include <bblite/upstream/renderer_plan.hpp>
 #include <algorithm>
 #include <array>
 #include <functional>
 #include <variant>
 namespace bbl {
-
-namespace {
-// The invalidation registry of the node a light is parented to.
-std::vector<LightHandle>* light_parent_registry(Engine& engine, const SceneNodeHandle& node) {
-    if (const MeshHandle* mesh = std::get_if<MeshHandle>(&node)) {
-        return mesh->value == invalid_handle ? nullptr
-                                             : &${recordAt("engine.meshes", "*mesh")}.parented_lights;
-    }
-    if (const TransformNodeHandle* transform = std::get_if<TransformNodeHandle>(&node)) {
-        return transform->value == invalid_handle
-                   ? nullptr
-                   : &${recordAt("engine.transform_nodes", "*transform")}.parented_lights;
-    }
-    if (const AssetHandle* asset = std::get_if<AssetHandle>(&node)) {
-        return asset->value == invalid_handle ? nullptr
-                                              : &${recordAt("engine.assets", "*asset")}.parented_lights;
-    }
-    return nullptr;
-}
-
-// The node's world, read live the way light_world_matrix reads every parent.
-std::function<std::array<float, 16>()> light_parent_world(Engine& engine,
-                                                         const SceneNodeHandle& node) {
-    if (const MeshHandle* mesh = std::get_if<MeshHandle>(&node)) {
-        return [&engine, parent = *mesh] {
-            return upstream::mesh_world_matrix(engine, ${recordAt("engine.meshes", "parent")});
-        };
-    }
-    if (const TransformNodeHandle* transform = std::get_if<TransformNodeHandle>(&node)) {
-        return [&engine, parent = *transform] {
-            return upstream::transform_node_world(engine, parent);
-        };
-    }
-    if (const AssetHandle* asset = std::get_if<AssetHandle>(&node)) {
-        return [&engine, parent = *asset] {
-            return asset_root_world_matrix(engine, parent);
-        };
-    }
-    throw std::runtime_error("Parenting a light to another light is not supported.");
-}
-} // namespace
+using namespace light_hierarchy_detail;
 
 // \`light.parent = node\`: a mesh, a transform node, an imported root, or
 // none (an invalid handle). The node registers the light, so the node's own

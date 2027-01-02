@@ -17,15 +17,10 @@ import {
     readPackedGltfAttribute,
 } from "./gltf-mesh-fixture.js";
 import { LoweringContext } from "../src/lowering/context.js";
-import { GltfLowerer } from "../src/lowering/gltf/loader.js";
-import {
-    gltfIblBrdfLutCpp,
-    gltfIblLoadingCpp,
-} from "../src/lowering/gltf/ibl.js";
+import { gltfIblLoadingCpp } from "../src/lowering/gltf/ibl.js";
 import { lowerGltfAssetSceneSetup } from "../src/lowering/gltf/asset-scene-setup.js";
 import { gltfHasImageBasedLight } from "../src/pinned-material-arms.js";
 import {
-    cppFunction,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
@@ -416,25 +411,21 @@ test("native IBL attachment preserves unwritten scene state, source uniform bits
     const directory = resolve("artifacts/test-gltf-ibl-plan");
     mkdirSync(directory, { recursive: true });
     writeFileSync(resolve(directory, "cases.json"), JSON.stringify(cases));
-    const loader = new GltfLowerer(new LoweringContext()).lowerLoaderAdapter()
-        .source;
     const file = resolve(directory, "check.cpp"),
         executable = resolve(directory, "check.exe");
     writeFileSync(
         file,
         `#include <bblite/runtime.hpp>
-#include <bblite/ts_runtime.hpp>
+#include <bblite/units/gltf_loader.hpp>
 #include <bit>
 #include <cassert>
 #include <fstream>
 namespace bbl {
-${["std::size_t unsigned_value(", "ts::JsonValue required(const ts::JsonValue& object,"].map((signature) => cppFunction(loader, signature)).join("\n")}
+using namespace gltf_detail;
 namespace pal { std::vector<std::uint8_t> read_binary_file(const std::string& path) {
     assert(path == "gltf-ibl-brdf-lut.rgba16f"); return {17, 18};
 } }
 std::string asset_path(const std::string& path) { return path; }
-${gltfIblBrdfLutCpp()}
-${cppFunction(loader, "template <typename Prepared, typename Compute> auto take_prepared(Prepared* prepared,")}
 // A synchronous load prepares nothing, so the table is read where it is used.
 struct UnpreparedLut { explicit operator bool() const { return false; } std::vector<std::uint8_t> take() { return {}; } };
 struct Harmonics { std::string type = "VEC4"; std::size_t component_type = 5126, count = 9; std::array<float, 36> values{}; };
@@ -458,9 +449,9 @@ ${gltfIblLoadingCpp()}
     compose_gltf_scene_setup(asset, {ibl_scene_setup});
     assert(asset.scene_setup);
     Scene first; first.environment.rotation_y = 1.25f; first.environment.exposure = 4.0f;
-    first.environment.has_ground = true; first.environment.has_skybox = true;
-    first.environment.has_image_skybox = true; first.environment.image_skybox_size = 77.0f;
-    first.environment.ground_texture.bytes = {1, 2, 3}; first.environment.skybox_texture.bytes = {4, 5};
+    const auto ground = std::make_shared<SceneBackground>();
+    ground->has_ground = true; ground->ground_texture.bytes = {1, 2, 3};
+    first.state->backgrounds.push_back(ground);
     assert(first.environment.specular_faces.empty());
     asset.scene_setup(first);
     const auto identity = first.state->environment_identity;
@@ -474,10 +465,8 @@ ${gltfIblLoadingCpp()}
     assert(environment.rotation_y == (variant == 1 ? 0.75f : 1.25f));
     assert(environment.exposure == (variant == 3 ? 0.7f : 0.8f));
     assert(environment.contrast == 1.2f && environment.tone_mapping_enabled == (variant != 2));
-    assert(environment.has_ground && environment.has_skybox && environment.has_image_skybox && environment.image_skybox_size == 77.0f);
+    assert(first.state->backgrounds.size() == 1 && first.state->backgrounds.front() == ground);
     const auto bytes = [](const SharedTextureBytes& value) { return std::vector<std::uint8_t>(value.begin(), value.end()); };
-    assert((bytes(environment.ground_texture.bytes) == std::vector<std::uint8_t>{1, 2, 3}));
-    assert((bytes(environment.skybox_texture.bytes) == std::vector<std::uint8_t>{4, 5}));
     assert(environment.has_irradiance && environment.specular_width == 4 && environment.specular_mip_count == 2);
     assert(environment.lod_generation_scale == 0.5f && environment.brdf_lut_width == 256 && environment.brdf_lut_rgba16f);
     assert((bytes(environment.brdf_lut.bytes) == std::vector<std::uint8_t>{17, 18}));

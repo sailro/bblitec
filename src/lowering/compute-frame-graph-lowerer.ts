@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import type { LoweredSource, LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import { stringLiteral } from "../cpp-literals.js";
@@ -56,11 +57,8 @@ export function lowerComputeFrameGraph(
                 return undefined;
             },
             statement(node, lowerer, indent) {
-                if (
-                    ts.isVariableStatement(node) &&
-                    node.declarationList.declarations.length === 1
-                ) {
-                    const declaration = node.declarationList.declarations[0]!;
+                const declaration = soleDeclaration(node);
+                if (declaration) {
                     if (
                         ts.isIdentifier(declaration.name) &&
                         declaration.name.text === "fg" &&

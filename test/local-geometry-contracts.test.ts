@@ -62,7 +62,11 @@ test("geometry stays local: shader draws share one world record and a mesh uploa
             .join("\n")}
     }
     namespace bbl {
-        ${["mark_mesh_dirty", "set_mesh_rotation_quaternion"]
+        ${[
+            "mark_mesh_dirty",
+            "node_trs_written",
+            "set_mesh_rotation_quaternion",
+        ]
             .map((name) => cppFunction(scene, `void ${name}(`))
             .join("\n")}
     }
@@ -102,7 +106,7 @@ test("geometry stays local: shader draws share one world record and a mesh uploa
         /(?:const ShaderDrawMatrices \w+\(|\b(\w+)\.emplace\()[^;]*;\s*(?:const ShaderPassMatrices )?(\w+) =\s*shader_packet_published_matrices\([^;]*;/g;
     const consumers: string[] = [];
     for (const [source, sites] of [
-        [sceneBackendSource("sdl"), 3],
+        [sceneBackendSource("sdl"), 2],
         [sceneBackendSource("dawn"), 1],
         [readFileSync("native/src/pal_render_capture.hpp", "utf8"), 1],
     ] as const) {

@@ -1,4 +1,9 @@
 import ts from "typescript";
+import {
+    packageGltfSkeletons,
+    readGltfSkeletons,
+    type GltfSkeletonPlan,
+} from "./gltf-skeleton-plan.js";
 import { asIndex, areGltfIndices, GLTF_MESH_PLAN } from "./gltf-document.js";
 import { asObject, asRecords, type JsonObject } from "./json-fields.js";
 import { LoweringContext, sharedPinnedContext } from "./lowering/context.js";
@@ -172,6 +177,8 @@ export interface GltfMeshPlan extends GltfLightPlan, GltfCameraPlan {
      * `nodeHierarchy`).
      */
     hierarchy?: GltfNodeHierarchy;
+    /** `AssetContainer.skeletons`, when the scene enabled bone control. */
+    skeletons?: GltfSkeletonPlan[];
 }
 /** Actual material/geometry construction available before final animation packaging. */
 export type GltfConstructedMaterialPlan = Pick<
@@ -189,6 +196,8 @@ export interface GltfLoadFeatures {
     boneControl?: boolean;
     cpuGeometry?: boolean;
     cpuTangents?: boolean;
+    /** The `KHR_materials_variants` name scene code selected on the asset. */
+    selectedVariant?: string;
     /**
      * Scene code writes SceneNode transforms, so the asset carries the
      * pin's node hierarchy for the loader to build.
@@ -313,6 +322,8 @@ interface SourceLoader {
     __flowPathConverter: PathConverterModule;
     __resolveIblImage: SourceIblImageResolver;
     __iblShaders: { rgbdShader: string; brdfShader: string };
+    __skeletonFeature: MeshFeature;
+    __enableBoneControl?(): void;
     __cameraFeature?: MeshFeature;
     __enableGltfCameras?(): void;
     __enableGltfCpuTangents?(): void;
@@ -327,6 +338,7 @@ interface SourceLoader {
     ): Promise<{
         entities: object[];
         cameras?: object[];
+        skeletons?: object[];
         flowGraphs?: object[];
         flowGraphRuntimes?: unknown;
         _sceneSetup?: (scene: object) => void;
@@ -397,8 +409,8 @@ async function recordingLoader(
     const hooks =
         sourceModule("src/loader-gltf/gltf-feature-hooks.ts") +
         `#loader-${++loaderIdentity}`;
-    let cameraImports = "";
-    const cameraExports: string[] = [];
+    let optInImports = "";
+    const optInExports: string[] = [];
     if (options.cameras) {
         const cameraMatrices = sourceModule("src/scene/world-matrix-state.ts");
         const sceneNode = sourceModule(
@@ -431,8 +443,8 @@ async function recordingLoader(
                 ],
             ]),
         );
-        cameraImports = `import __cameraFeature, {enableGltfCameras as __enableGltfCameras} from ${JSON.stringify(cameras)};\nimport * as __cameraMatrices from ${JSON.stringify(cameraMatrices)};`;
-        cameraExports.push(
+        optInImports = `import __cameraFeature, {enableGltfCameras as __enableGltfCameras} from ${JSON.stringify(cameras)};\nimport * as __cameraMatrices from ${JSON.stringify(cameraMatrices)};`;
+        optInExports.push(
             "__cameraFeature",
             "__enableGltfCameras",
             "__cameraMatrices",
@@ -443,15 +455,33 @@ async function recordingLoader(
             "src/loader-gltf/gltf-feature-cpu-tangents.ts",
             new Map([["./gltf-feature-hooks.js", hooks]]),
         );
-        cameraImports += `\nimport {enableGltfCpuTangents as __enableGltfCpuTangents} from ${JSON.stringify(cpuTangents)};`;
-        cameraExports.push("__enableGltfCpuTangents");
+        optInImports += `\nimport {enableGltfCpuTangents as __enableGltfCpuTangents} from ${JSON.stringify(cpuTangents)};`;
+        optInExports.push("__enableGltfCpuTangents");
     }
     const pointerBridge = gltfPointerBridgeUrl() + `#loader-${loaderIdentity}`;
     const animation = gltfAnimationBindingsSourceUrl(context, pointerBridge);
+    const boneHooks =
+        sourceModule("src/skeleton/bone-control-hooks.ts") +
+        `#loader-${loaderIdentity}`;
+    if (options.boneControl) {
+        const boneControl = sourceModule(
+            "src/skeleton/enable-bone-control.ts",
+            new Map([
+                ["./bone-control-hooks.js", boneHooks],
+                [
+                    "./bone-control.js",
+                    sourceModule("src/skeleton/bone-control.ts"),
+                ],
+            ]),
+        );
+        optInImports += `\nimport {enableBoneControl as __enableBoneControl} from ${JSON.stringify(boneControl)};`;
+        optInExports.push("__enableBoneControl");
+    }
     const skeleton = sourceModule(
         gltfFeatureModules.skeleton,
         new Map([
             ["./gltf-animation.js", animation],
+            ["../skeleton/bone-control-hooks.js", boneHooks],
             [
                 "../skeleton/create-skeleton.js",
                 sourceModule("src/skeleton/create-skeleton.ts"),
@@ -748,7 +778,7 @@ async function recordingLoader(
     );
     // Core material records are opaque to extraction. Their actual assembler
     // and the replaced PBR constructor both execute in the generated loader.
-    const setupImports = `import __instanceFeature from ${JSON.stringify(instances)};\nimport __visibilityFeature from ${JSON.stringify(visibility)};\nimport __lightFeature from ${JSON.stringify(lights)};\n${cameraImports}\nimport {getGltfPunctualLight as __getPunctualLight} from ${JSON.stringify(lightState)};\nimport {addToScene as __addToScene} from ${JSON.stringify(scene)};`;
+    const setupImports = `import __skeletonFeature from ${JSON.stringify(skeleton)};\nimport __instanceFeature from ${JSON.stringify(instances)};\nimport __visibilityFeature from ${JSON.stringify(visibility)};\nimport __lightFeature from ${JSON.stringify(lights)};\n${optInImports}\nimport {getGltfPunctualLight as __getPunctualLight} from ${JSON.stringify(lightState)};\nimport {addToScene as __addToScene} from ${JSON.stringify(scene)};`;
     const iblImports = `import __iblFeature from ${JSON.stringify(ibl.feature)};\nimport {resolveImage as __resolveIblImage} from ${JSON.stringify(ibl.assembly)};\nconst __iblShaders = ${JSON.stringify({ rgbdShader: ibl.rgbdShader, brdfShader: ibl.brdfShader })};\nimport __flowGraphFeature from ${JSON.stringify(flowGraphs)};\nimport * as __flowPathConverter from ${JSON.stringify(sourceModule("src/flow-graph/gltf/path-converter.ts"))};\nimport * as __animationBindingsSource from ${JSON.stringify(animation)};\nimport * as __animationPointerBridge from ${JSON.stringify(pointerBridge)};\nimport * as __animationControllerSource from ${JSON.stringify(gltfControllerBindingsSourceUrl(context))};\nimport __animationFeature from ${JSON.stringify(animations)};`;
     const loader = (await import(
         pinnedModuleTextUrl(
@@ -772,6 +802,7 @@ async function recordingLoader(
                 "__prepareAnimationPointers",
                 "__applyPreparedAssets",
                 "__addToScene",
+                "__skeletonFeature",
                 "__instanceFeature",
                 "__visibilityFeature",
                 "__lightFeature",
@@ -784,7 +815,7 @@ async function recordingLoader(
                 "__animationPointerBridge",
                 "__animationControllerSource",
                 "__animationFeature",
-                ...cameraExports,
+                ...optInExports,
                 "__getPunctualLight",
             ],
             new Map([
@@ -803,6 +834,11 @@ async function recordingLoader(
             throw new Error("Missing glTF CPU tangent activation module.");
         loader.__enableGltfCpuTangents();
     }
+    if (options.boneControl) {
+        if (!loader.__enableBoneControl)
+            throw new Error("Missing glTF bone control activation module.");
+        loader.__enableBoneControl();
+    }
     return loader;
 }
 
@@ -816,15 +852,15 @@ export async function recordMeshPlan(
     // fetchGltfAsset gives each load a fresh document. Feature WeakMaps must
     // not leak bindings between recordings of the same caller-owned object.
     document = structuredClone(document);
-    const enabledCameras = `${options.cameras === true}:${options.cpuTangents === true}`;
-    if (!context && !pinnedLoaders.has(enabledCameras))
+    const enabled = `${options.cameras === true}:${options.cpuTangents === true}:${options.boneControl === true}`;
+    if (!context && !pinnedLoaders.has(enabled))
         pinnedLoaders.set(
-            enabledCameras,
+            enabled,
             recordingLoader(sharedPinnedContext(), options),
         );
     const loader = await (context
         ? recordingLoader(context, options)
-        : pinnedLoaders.get(enabledCameras)!);
+        : pinnedLoaders.get(enabled)!);
     const { identityTexWrap } = await importPinnedModule<{
         identityTexWrap: unknown;
     }>("loader-gltf/gltf-pbr-builder.js");
@@ -1021,6 +1057,7 @@ export async function recordMeshPlan(
         // are represented. The source phase owns hook scheduling and fragment merge.
         const prepared = features.filter(
             (feature) =>
+                feature === loader.__skeletonFeature ||
                 feature === loader.__instanceFeature ||
                 feature === loader.__visibilityFeature ||
                 feature === loader.__lightFeature ||
@@ -1039,6 +1076,7 @@ export async function recordMeshPlan(
                 (key) =>
                     key !== "entities" &&
                     key !== "cameras" &&
+                    key !== "skeletons" &&
                     key !== "_sceneSetup" &&
                     key !== "flowGraphs",
             ) ||
@@ -1327,16 +1365,12 @@ export async function recordMeshPlan(
                 ? packSourceAnimationBindings(
                       recording.terminal,
                       meshes,
-                      nodeMap,
+                      nodes.length,
                       packer,
                   )
                 : null;
         }
-        if (
-            !animationBindings &&
-            options.boneControl &&
-            plannedMeshes.some((mesh) => mesh.skin !== undefined)
-        ) {
+        if (!animationBindings && container.skeletons) {
             animationBindings = packSourceAnimationBindings(
                 loader.__animationBindingsSource.__animationBindings(
                     document,
@@ -1347,7 +1381,7 @@ export async function recordMeshPlan(
                     nodeMap,
                 ),
                 meshes,
-                nodeMap,
+                nodes.length,
                 packer,
             );
         }
@@ -1381,6 +1415,14 @@ export async function recordMeshPlan(
         return {
             plan: {
                 ...(hierarchy ? { hierarchy } : {}),
+                ...(container.skeletons
+                    ? {
+                          skeletons: packageGltfSkeletons(
+                              container.skeletons,
+                              nodes.length,
+                          ),
+                      }
+                    : {}),
                 features: featureIds,
                 eightInfluenceSkinning: meshes.some(
                     ({ skeleton }) =>
@@ -1576,6 +1618,11 @@ export function packagedGltfMeshPlan(document: JsonObject): GltfMeshPlan {
                       nodes.length,
                       accessorCount,
                   ),
+              }),
+        ...(plan.skeletons === undefined
+            ? {}
+            : {
+                  skeletons: readGltfSkeletons(plan.skeletons, nodes.length),
               }),
         features: plan.features,
         eightInfluenceSkinning: plan.eightInfluenceSkinning,

@@ -9,80 +9,70 @@
  * Two consumers need that rule and they must not disagree: the runtime
  * derives it per draw to key the composed variant table, and generation
  * derives its inverse to decide which (mesh, arm) pairs to compose at all. A
- * mismatch is a hard draw refusal rather than a compile error, so the C++
- * half is not a second spelling — `pinnedLightModeCpp` enumerates THIS
- * function over its whole domain and emits the answers.
+ * mismatch is a hard draw refusal rather than a compile error, so both read
+ * the pin's own initializer, evaluated: `pinnedLightModeCpp` enumerates it
+ * over its whole domain and emits the answers.
  */
-import ts from "typescript";
+import { createJavaScriptFunction } from "./typescript-transpile.js";
 import { sharedPinnedContext } from "./lowering/context.js";
 
 type PinnedLightMode = 0 | 1 | 2;
 
 const pbrRenderableModule = "src/material/pbr/pbr-renderable.ts";
 
-/**
- * The rule as `rebuildSingle` spells it. `pinnedPbrLightMode` below is
- * its restatement, and this text is what anchors that restatement to the
- * pin: the initializer is compared structurally on first use, so a pin
- * that changes the arm selection fails generation instead of leaving
- * both consumers agreeing with each other and not with upstream.
- */
-const pinnedLightModeRule =
-    "lightCount === 0 ? 0 : lightCount === 1 && !receiveShadows ? 1 : 2";
+/** The light counts the table keeps apart; every higher one is the last. */
+const lightBuckets = [0, 1, 2] as const;
 
-let anchored = false;
+type PinnedLightModeRule = (
+    lightCount: number,
+    receivesShadows: boolean,
+) => PinnedLightMode;
 
-function anchorPinnedLightMode(): void {
-    if (anchored) return;
+let rule: PinnedLightModeRule | undefined;
+
+/** `rebuildSingle`'s own `lightMode` initializer, evaluated. */
+function pinnedLightModeRule(): PinnedLightModeRule {
+    if (rule) return rule;
     const context = sharedPinnedContext();
     const file = context.sourceFile(pbrRenderableModule);
-    const declarations = (
-        root: ts.Node,
-        name: string,
-    ): (ts.VariableDeclaration & { initializer: ts.Expression })[] =>
-        context.findNodes(
-            root,
-            (
-                node,
-            ): node is ts.VariableDeclaration & {
-                initializer: ts.Expression;
-            } =>
-                ts.isVariableDeclaration(node) &&
-                ts.isIdentifier(node.name) &&
-                node.name.text === name &&
-                node.initializer !== undefined,
-        );
-    const rebuilds = declarations(file, "rebuildSingle");
-    const rebuild = rebuilds[0];
-    if (rebuilds.length !== 1 || !rebuild) {
-        return context.contractError(
-            file,
-            "Expected pbr-renderable.ts to declare rebuildSingle once.",
-        );
-    }
-    const lightModes = declarations(rebuild, "lightMode");
-    const lightMode = lightModes[0];
-    if (lightModes.length !== 1 || !lightMode) {
-        return context.contractError(
-            rebuild,
-            "Expected rebuildSingle to derive lightMode once.",
-        );
-    }
-    context.assertExpressionShape(
-        lightMode.initializer,
-        pinnedLightModeRule,
-        "rebuildSingle's light mode",
+    const { initializer: rebuild } = context.declaredVariable(
+        file,
+        "rebuildSingle",
     );
-    anchored = true;
+    const { initializer: lightMode } = context.declaredVariable(
+        rebuild,
+        "lightMode",
+    );
+    const evaluate = createJavaScriptFunction(
+        "lightCount",
+        "receiveShadows",
+        `return (${lightMode.getText()});`,
+    );
+    const pinned: PinnedLightModeRule = (lightCount, receivesShadows) => {
+        const mode: unknown = evaluate(lightCount, receivesShadows);
+        return mode === 0 || mode === 1 || mode === 2
+            ? mode
+            : context.contractError(
+                  lightMode,
+                  "Expected rebuildSingle's light mode to be 0, 1 or 2.",
+              );
+    };
+    const last = lightBuckets.at(-1)!;
+    for (const receives of [false, true])
+        for (let count = last; count <= last + 8; ++count)
+            if (pinned(count, receives) !== pinned(last, receives))
+                context.contractError(
+                    lightMode,
+                    `Expected rebuildSingle's light mode to be one for ${last} lights and more.`,
+                );
+    return (rule = pinned);
 }
 
 function pinnedPbrLightMode(
     lightCount: number,
     receivesShadows: boolean,
 ): PinnedLightMode {
-    anchorPinnedLightMode();
-    if (lightCount === 0) return 0;
-    return lightCount === 1 && !receivesShadows ? 1 : 2;
+    return pinnedLightModeRule()(lightCount, receivesShadows);
 }
 
 /**
@@ -104,7 +94,9 @@ export function pinnedReceiverReachesArm(
     lightMode: PinnedLightMode,
     canHaveNoAffectingLight: boolean,
 ): boolean {
-    const counts = canHaveNoAffectingLight ? [0, 1, 2] : [1, 2];
+    const counts = canHaveNoAffectingLight
+        ? lightBuckets
+        : lightBuckets.slice(1);
     return counts.some(
         (count) => pinnedPbrLightMode(count, true) === lightMode,
     );
@@ -117,7 +109,7 @@ export function pinnedReceiverReachesArm(
  */
 export function pinnedLightModeCpp(): string {
     const row = (receives: boolean): string =>
-        [0, 1, 2]
+        lightBuckets
             .map((count) => `${pinnedPbrLightMode(count, receives)}u`)
             .join(", ");
     return `/**

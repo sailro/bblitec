@@ -127,7 +127,11 @@ test(
             "compressed-copy-plans",
             `
 #include <bblite/upstream/compressed_texture.hpp>
+#include <bblite/compressed_package.hpp>
 #include <cassert>
+namespace bbl::upstream {
+${cppFunction(base.lower().source, "const CompressedFormatInfo* compressed_format_for_gl(")}
+}
 ${bodies.join("\n")}
 int main() {
     const std::vector<std::uint8_t> bytes{${[...bytes].join(",")}};

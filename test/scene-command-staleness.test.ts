@@ -20,9 +20,9 @@ import { resolveScene } from "../src/scene-registry.js";
 // ad-hoc scene so the module digest is the digest the writers record.
 
 test("names every way a browser capture stops being evidence", () => {
-    const sourcePath = ".cache/staleness-probe-scene.ts";
-    const captureDirectory = resolve(".cache", "staleness-capture");
-    mkdirSync(".cache", { recursive: true });
+    const sourcePath = "artifacts/staleness-probe-scene.ts";
+    const captureDirectory = resolve("artifacts", "staleness-capture");
+    mkdirSync("artifacts", { recursive: true });
     mkdirSync(captureDirectory, { recursive: true });
     writeFileSync(sourcePath, "export const probe = 1;\n");
     const scene = resolveScene(sourcePath);

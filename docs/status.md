@@ -26,7 +26,7 @@ include Bullet/Havok solver differences ([contract](fidelity.md#physics-contract
 | 15 | <img src="images/scenes/scene15.png" alt="Scene 15 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Two Spot Lights |
 | 16 | <img src="images/scenes/scene16.png" alt="Scene 16 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Thin Instances |
 | 17 | <img src="images/scenes/scene17.png" alt="Scene 17 rendering" width="160"> | pixel‑perfect | pixel‑perfect | PBR and Standard Thin Instances |
-| 18 | <img src="images/scenes/scene18.png" alt="Scene 18 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | PCF Spotlight Shadows |
+| 18 | <img src="images/scenes/scene18.png" alt="Scene 18 rendering" width="160"> | pixel‑perfect | pixel‑perfect | PCF Spotlight Shadows |
 | 19 | <img src="images/scenes/scene19.png" alt="Scene 19 rendering" width="160"> | pixel‑perfect | pixel‑perfect | PBR Clearcoat |
 | 20 | <img src="images/scenes/scene20.png" alt="Scene 20 rendering" width="160"> | pixel‑perfect | pixel‑perfect | PBR Emissive Sphere Grid |
 | 21 | <img src="images/scenes/scene21.png" alt="Scene 21 rendering" width="160"> | pixel‑perfect | pixel‑perfect | PBR Sheen Cloth |
@@ -38,7 +38,7 @@ include Bullet/Havok solver differences ([contract](fidelity.md#physics-contract
 | 27 | <img src="images/scenes/scene27.png" alt="Scene 27 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Material Variants |
 | 28 | <img src="images/scenes/scene28.png" alt="Scene 28 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Clearcoat glTF |
 | 29 | <img src="images/scenes/scene29.png" alt="Scene 29 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Sheen Cloth glTF |
-| 30 | <img src="images/scenes/scene30.png" alt="Scene 30 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Volume Testing |
+| 30 | <img src="images/scenes/scene30.png" alt="Scene 30 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Volume Testing |
 | 31 | <img src="images/scenes/scene31.png" alt="Scene 31 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Emissive Strength |
 | 32 | <img src="images/scenes/scene32.png" alt="Scene 32 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Unlit glTF |
 | 33 | <img src="images/scenes/scene33.png" alt="Scene 33 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Punctual Lights |
@@ -52,7 +52,7 @@ include Bullet/Havok solver differences ([contract](fidelity.md#physics-contract
 | 41 | <img src="images/scenes/scene41.png" alt="Scene 41 rendering" width="160"> | 0.215/0.284 | 0.215/0.284 | Physics Shape Debug Viewer; Mesh, hull and compound bodies with retained debug overlays; free fall |
 | 42 | <img src="images/scenes/scene42.png" alt="Scene 42 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Physics Clone Pre-Step |
 | 43 | <img src="images/scenes/scene43.png" alt="Scene 43 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Parametric Proximity Path |
-| 44 | <img src="images/scenes/scene44.png" alt="Scene 44 rendering" width="160"> | 0.004/0.016 | 0.004/0.016 | Physics Sleeping Towers |
+| 44 | <img src="images/scenes/scene44.png" alt="Scene 44 rendering" width="160"> | 0.033/0.188 | 0.033/0.188 | Physics Sleeping Towers |
 | 45 | <img src="images/scenes/scene45.png" alt="Scene 45 rendering" width="160"> | 0.039/0.074 | 0.039/0.074 | Physics Collision Filtering; landing hops under -1 gravity |
 | 46 | <img src="images/scenes/scene46.png" alt="Scene 46 rendering" width="160"> | 0.001/0.077 | 0.001/0.077 | Physics Constraints; Seven constraint types including radial limits; upstream frame 10. Later trajectories differ between solvers |
 | 47 | <img src="images/scenes/scene47.png" alt="Scene 47 rendering" width="160"> | 0.000/0.001 | 0.000/0.001 | Physics Heightfield; Heightfield and six falling shape types; upstream frame 1. Later contact trajectories differ between solvers |
@@ -74,7 +74,7 @@ include Bullet/Havok solver differences ([contract](fidelity.md#physics-contract
 | 63 | <img src="images/scenes/scene63.png" alt="Scene 63 rendering" width="160"> | pixel‑perfect | pixel‑perfect | NME Directional Light |
 | 64 | <img src="images/scenes/scene64.png" alt="Scene 64 rendering" width="160"> | pixel‑perfect | pixel‑perfect | NME Morph Targets |
 | 65 | <img src="images/scenes/scene65.png" alt="Scene 65 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Node Material Shadow Receiver |
-| 66 | <img src="images/scenes/scene66.png" alt="Scene 66 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | NME Full Playground |
+| 66 | <img src="images/scenes/scene66.png" alt="Scene 66 rendering" width="160"> | pixel‑perfect | pixel‑perfect | NME Full Playground |
 | 67 | <img src="images/scenes/scene67.png" alt="Scene 67 rendering" width="160"> | pixel‑perfect | pixel‑perfect | NME PBR Core |
 | 68 | <img src="images/scenes/scene68.png" alt="Scene 68 rendering" width="160"> | pixel‑perfect | pixel‑perfect | NME PBR Clearcoat |
 | 69 | <img src="images/scenes/scene69.png" alt="Scene 69 rendering" width="160"> | pixel‑perfect | pixel‑perfect | NME PBR Sheen |
@@ -173,14 +173,14 @@ include Bullet/Havok solver differences ([contract](fidelity.md#physics-contract
 | 177 | <img src="images/scenes/scene177.png" alt="Scene 177 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Iridescence Sphere |
 | 178 | <img src="images/scenes/scene178.png" alt="Scene 178 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Iridescence Abalone |
 | 179 | <img src="images/scenes/scene179.png" alt="Scene 179 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Clustered Sponza Lights |
-| 180 | <img src="images/scenes/scene180.png" alt="Scene 180 rendering" width="160"> | 0.003/0.065 | 0.003/0.065 | Standalone Text Renderer |
-| 181 | <img src="images/scenes/scene181.png" alt="Scene 181 rendering" width="160"> | 0.002/0.028 | 0.002/0.028 | Live Text Editor |
+| 180 | <img src="images/scenes/scene180.png" alt="Scene 180 rendering" width="160"> | 0.002/0.036 | 0.002/0.036 | Standalone Text Renderer |
+| 181 | <img src="images/scenes/scene181.png" alt="Scene 181 rendering" width="160"> | 0.000/0.002 | 0.000/0.002 | Live Text Editor |
 | 186 | <img src="images/scenes/scene186.png" alt="Scene 186 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Local Cubemap Blending |
 | 187 | <img src="images/scenes/scene187.png" alt="Scene 187 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Subpixel Morphological Anti-Aliasing |
 | 200 | <img src="images/scenes/scene200.png" alt="Scene 200 rendering" width="160"> | pixel‑perfect | pixel‑perfect | High-Precision Matrix Off |
 | 201 | <img src="images/scenes/scene201.png" alt="Scene 201 rendering" width="160"> | pixel‑perfect | pixel‑perfect | High-Precision Matrix On |
 | 202 | <img src="images/scenes/scene202.png" alt="Scene 202 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Floating Origin Point Light |
-| 203 | <img src="images/scenes/scene203.png" alt="Scene 203 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Floating Origin Spot Light |
+| 203 | <img src="images/scenes/scene203.png" alt="Scene 203 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Floating Origin Spot Light |
 | 204 | <img src="images/scenes/scene204.png" alt="Scene 204 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Floating Origin Thin Instances |
 | 205 | <img src="images/scenes/scene205.png" alt="Scene 205 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Floating Origin Facing Billboards |
 | 206 | <img src="images/scenes/scene206.png" alt="Scene 206 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Floating Origin Cutout Billboards |
@@ -201,7 +201,7 @@ include Bullet/Havok solver differences ([contract](fidelity.md#physics-contract
 | 222 | <img src="images/scenes/scene222.png" alt="Scene 222 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Composite Gizmos |
 | 223 | <img src="images/scenes/scene223.png" alt="Scene 223 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Camera And Light Gizmos |
 | 224 | <img src="images/scenes/scene224.png" alt="Scene 224 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Bounding Box Gizmo |
-| 225 | <img src="images/scenes/scene225.png" alt="Scene 225 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Geospatial Camera; renders its pose, controls attach without input arms. |
+| 225 | <img src="images/scenes/scene225.png" alt="Scene 225 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Geospatial Camera |
 | 226 | <img src="images/scenes/scene226.png" alt="Scene 226 rendering" width="160"> | 0.001/0.003 | 0.001/0.003 | Gaussian Splatting glTF |
 | 227 | <img src="images/scenes/scene227.png" alt="Scene 227 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Shared Scene Surfaces |
 | 228 | <img src="images/scenes/scene228.png" alt="Scene 228 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Independent Scene Surfaces |
@@ -259,7 +259,7 @@ include Bullet/Havok solver differences ([contract](fidelity.md#physics-contract
 | 301 | <img src="images/scenes/scene301.png" alt="Scene 301 rendering" width="160"> | pixel‑perfect | pixel‑perfect | NPE Sprite2D Blend Modes |
 | 302 | <img src="images/scenes/scene302.png" alt="Scene 302 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | NPE Moving Emitter |
 | 303 | <img src="images/scenes/scene303.png" alt="Scene 303 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Sprite2D Renderer-Native Y-Sort |
-| 304 | <img src="images/scenes/scene304.png" alt="Scene 304 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Calculator KHR_interactivity |
+| 304 | <img src="images/scenes/scene304.png" alt="Scene 304 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Calculator KHR_interactivity |
 | 305 | <img src="images/scenes/scene305.png" alt="Scene 305 rendering" width="160"> | pixel‑perfect | pixel‑perfect | NPE Teleport Graph Plumbing |
 | 306 | <img src="images/scenes/scene306.png" alt="Scene 306 rendering" width="160"> | pixel‑perfect | pixel‑perfect | External Video Texture |
 | 316 | <img src="images/scenes/scene316.png" alt="Scene 316 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Rect Area Lights PBR |
@@ -295,12 +295,12 @@ include Bullet/Havok solver differences ([contract](fidelity.md#physics-contract
 | 346 | <img src="images/scenes/scene346.png" alt="Scene 346 rendering" width="160"> | 0.000/0.000 | pixel‑perfect | Node Material Geometry Outputs (Right-Handed) |
 | 347 | <img src="images/scenes/scene347.png" alt="Scene 347 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Sponza (Right-Handed) |
 | 348 | <img src="images/scenes/scene348.png" alt="Scene 348 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Screen-Space Ambient Occlusion; half-resolution XeGTAO, temporal reset, PBR diffuse IBL |
-| 349 | <img src="images/scenes/scene349.png" alt="Scene 349 rendering" width="160"> | 0.053/0.257 | 0.053/0.257 | Parallax Occlusion Mapping; Standard and PBR, live texture, POM and depth rebuilds. UI residual; canvas-only: pixel-perfect on both backends. |
+| 349 | <img src="images/scenes/scene349.png" alt="Scene 349 rendering" width="160"> | 0.054/0.266 | 0.054/0.266 | Parallax Occlusion Mapping; Standard and PBR, live texture, POM and depth rebuilds. UI residual; canvas-only: pixel-perfect on both backends. |
 | 350 | <img src="images/scenes/scene350.png" alt="Scene 350 rendering" width="160"> | 0.002/0.002 | 0.002/0.002 | Sponza Volumetric Lights; clustered lights, fog volumes, log depth mapping, temporal reprojection, PCF receiver-plane bias. UI footer residual; canvas-only MAD: 0.001/0.001 on both backends. |
-| 351 | <img src="images/scenes/scene351.png" alt="Scene 351 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Volumetric Fog Atmosphere; height falloff, self-shadowing, far field, temporal reprojection, PCF shadows |
-| 352 | <img src="images/scenes/scene352.png" alt="Scene 352 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Fog Volumes; additive/replace/override/subtract volumes, custom density source, 3D density mask, self-shadowing |
+| 351 | <img src="images/scenes/scene351.png" alt="Scene 351 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Volumetric Fog Atmosphere; height falloff, self-shadowing, far field, temporal reprojection, PCF shadows |
+| 352 | <img src="images/scenes/scene352.png" alt="Scene 352 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Fog Volumes; additive/replace/override/subtract volumes, custom density source, 3D density mask, self-shadowing |
 | 353 | <img src="images/scenes/scene353.png" alt="Scene 353 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Bent Normals (Right-Handed) |
-| 354 | <img src="images/scenes/scene354.png" alt="Scene 354 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Mesh Opacity; Standard/PBR fades, OPAQUE/MASK policies, full shadows at zero, alpha-to-coverage |
+| 354 | <img src="images/scenes/scene354.png" alt="Scene 354 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Mesh Opacity; Standard/PBR fades, OPAQUE/MASK policies, full shadows at zero, alpha-to-coverage |
 | 359 | <img src="images/scenes/scene359.png" alt="Scene 359 rendering" width="160"> | pixel‑perfect | pixel‑perfect | NPE Values and Math |
 | 360 | <img src="images/scenes/scene360.png" alt="Scene 360 rendering" width="160"> | pixel‑perfect | pixel‑perfect | glTF Export Shared Buffers |
 | 361 | <img src="images/scenes/scene361.png" alt="Scene 361 rendering" width="160"> | pixel‑perfect | pixel‑perfect | glTF Export Morph Targets |
@@ -322,32 +322,32 @@ Unchanged pinned applications.
 
 | Application | Preview | SDL_GPU | Dawn | Coverage |
 | --- | :---: | ---: | ---: | --- |
-| Ambient Occlusion (`ambient-occlusion`) | <img src="images/scenes/ambient-occlusion.png" alt="Ambient occlusion over a room of boxes, a sphere and two animated beams" width="160"> | 0.110/0.145 | 0.116/0.154 | XeGTAO at half resolution with temporal reconstruction, object velocity with previous depth (`enableGeometryVelocity`), motion-mask pruning and PBR diffuse IBL occlusion; every quality, normal-input and temporal mode composed for the live controls; a skinned and morphed glTF built in code; GPU task timings; retained controls. UI residual and live GPU timings; canvas-only MAD: 0.000/0.000 on both backends. |
+| Ambient Occlusion (`ambient-occlusion`) | <img src="images/scenes/ambient-occlusion.png" alt="Ambient occlusion over a room of boxes, a sphere and two animated beams" width="160"> | 0.083/0.111 | 0.096/0.129 | XeGTAO at half resolution with temporal reconstruction, object velocity with previous depth (`enableGeometryVelocity`), motion-mask pruning and PBR diffuse IBL occlusion; every quality, normal-input and temporal mode composed for the live controls; a skinned and morphed glTF built in code; GPU task timings; retained controls. UI residual and live GPU timings; canvas-only MAD: 0.000/0.000 on both backends. |
 | Antigravity Racer | <img src="images/scenes/antigravity-racer.png" alt="Antigravity Racer rendering" width="160"> | 0.432/0.438 | 0.432/0.438 | Antigravity racing game; dynamic hierarchy instances; shader storage; CSM; HDR/IBL; gamepads; GPU picking; retained menu. Menu text, gradient borders and rounded-edge residuals; canvas-only MAD: 0.000/0.000 on both backends. |
 | Bath Day | <img src="images/scenes/bath-day.png" alt="Bath Day rendering" width="160"> | 0.003/0.004 | 0.003/0.004 | Skinned Draco/WebP glTF; transmission; retained chrome. |
 | Break Meshes | <img src="images/scenes/break-meshes.png" alt="Break Meshes rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Voronoi fracture; PBR; physics. |
 | Calculator | <img src="images/scenes/calculator.png" alt="Calculator rendering" width="160"> | 0.003/0.012 | 0.003/0.012 | KHR_interactivity flow graph; GPU picking under the selectability filter; retained chrome. UI residual; canvas-only: pixel-perfect on both backends. |
 | Doom | <img src="images/scenes/doom.png" alt="Doom rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | WAD game; sprites; audio; retained UI. |
 | Freeciv | <img src="images/scenes/freeciv.png" alt="Freeciv rendering" width="160"> | 0.043/0.040 | 0.043/0.040 | Strategy map; sprites; picking; retained cursor/tooltips. |
-| LibreQuake | <img src="images/scenes/quake.png" alt="LibreQuake rendering" width="160"> | 0.015/0.014 | 0.015/0.014 | BSP/WAD2/MDL game; audio; Canvas2D HUD. |
+| LibreQuake | <img src="images/scenes/quake.png" alt="LibreQuake rendering" width="160"> | 0.014/0.013 | 0.014/0.013 | BSP/WAD2/MDL game; audio; Canvas2D HUD. |
 | Littlest Tokyo | <img src="images/scenes/littlest-tokyo.png" alt="Littlest Tokyo rendering" width="160"> | 0.003/0.003 | 0.003/0.003 | Animated glTF; PBR/IBL; retained chrome. |
-| MeshLoD Statue (`mesh-lod`) | <img src="images/scenes/mesh-lod.png" alt="MeshLoD statue streaming rendering" width="160"> | 0.101/0.165 | 0.102/0.166 | Clustered level of detail streamed at run time (`.mlod` range requests through the demo's simulated network, meshopt pages, GPU selection, PBR over the source glTF's materials, IBL); retained HUD with live diagnostics. Measured once the statue's pages stream in. UI text/control residual and live GPU timing; canvas-only: pixel-perfect on both backends. |
+| MeshLoD Statue (`mesh-lod`) | <img src="images/scenes/mesh-lod.png" alt="MeshLoD statue streaming rendering" width="160"> | 0.041/0.070 | 0.041/0.071 | Clustered level of detail streamed at run time (`.mlod` range requests through the demo's simulated network, meshopt pages, GPU selection, PBR over the source glTF's materials, IBL); retained HUD with live diagnostics. Measured once the statue's pages stream in. UI text/control residual and live GPU timing; canvas-only: pixel-perfect on both backends. |
 | Mosquito in Amber | <img src="images/scenes/mosquito-amber.png" alt="Mosquito in Amber rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Transmissive glTF (scene 176) as a demo; studio HDR IBL; retained chrome. |
-| Navcat Navigation (`navcat`) | <img src="images/scenes/navcat.png" alt="Navcat navigation route over its navmesh" width="160"> | 0.037/0.089 | 0.037/0.089 | Navcat navigation compiled from the pin's sources and the vendored navcat/mathcat TypeScript: versioned navmesh JSON, filtered routes, debug navmesh and search geometry as run-time line systems and data meshes; retained control panel. UI residual; canvas-only: SDL_GPU 0.000/0.000, Dawn pixel-perfect. |
+| Navcat Navigation (`navcat`) | <img src="images/scenes/navcat.png" alt="Navcat navigation route over its navmesh" width="160"> | 0.037/0.091 | 0.037/0.091 | Navcat navigation compiled from the pin's sources and the vendored navcat/mathcat TypeScript: versioned navmesh JSON, filtered routes, debug navmesh and search geometry as run-time line systems and data meshes; retained control panel. UI residual; canvas-only: SDL_GPU 0.000/0.000, Dawn pixel-perfect. |
 | NPE on Sprite2D | <img src="images/scenes/npe-sprite2d.png" alt="NPE on Sprite2D rendering" width="160"> | pixel‑perfect | pixel‑perfect | Live pure-2D node particles; sprite atlas; pointer-following emitter. |
 | Ocean | <img src="images/scenes/ocean.png" alt="Ocean rendering" width="160"> | 0.053/0.054 | 0.056/0.057 | Spectral ocean; compute FFT and mipmaps; procedural sky; buoyancy; retained controls; canvas-only MAD: 0.005/0.005 on both backends. |
-| Offscreen (Worker) | <img src="images/scenes/offscreen.png" alt="Offscreen main and worker views" width="160"> | 0.174/0.238 | 0.174/0.238 | Dedicated Worker realms; transferred canvases; retained blocking control. UI and localized lens residuals; canvas-only: pixel-perfect on both backends. |
+| Offscreen (Worker) | <img src="images/scenes/offscreen.png" alt="Offscreen main and worker views" width="160"> | 0.174/0.237 | 0.174/0.237 | Dedicated Worker realms; transferred canvases; retained blocking control. UI and localized lens residuals; canvas-only: pixel-perfect on both backends. |
 | Platformer | <img src="images/scenes/platformer.png" alt="Platformer rendering" width="160"> | $\color{#9a6700}{\textsf{0.631}} / \color{#9a6700}{\textsf{0.631}}$ | $\color{#9a6700}{\textsf{0.631}} / \color{#9a6700}{\textsf{0.631}}$ | Sprite game; CRT pass; audio; retained UI. Gradient-clipped title residual; canvas-only: pixel-perfect on both backends. |
-| Racer | <img src="images/scenes/racer.png" alt="Racer rendering" width="160"> | 0.070/0.070 | 0.070/0.070 | Driving game; CSM; physics; audio; retained HUD. UI residual; canvas-only MAD: 0.004/0.004 on both backends. |
-| Sandblox | <img src="images/scenes/sandblox.png" alt="Sandblox rendering" width="160"> | 0.005/0.005 | 0.005/0.005 | 3D building sandbox; dynamic coloured thin instances; material plugins; property animation; audio; JSON save/load; retained editing UI. UI residual; canvas-only MAD: 0.000/0.000 on both backends. |
-| Screen-Space Effects | <img src="images/scenes/screen-space-effects.png" alt="Screen-Space Effects rendering" width="160"> | 0.031/0.037 | 0.031/0.037 | Ambient occlusion; contact shadows; one-bounce GI; temporal history; retained controls. UI residual; canvas-only: pixel-perfect on both backends. |
+| Racer | <img src="images/scenes/racer.png" alt="Racer rendering" width="160"> | 0.062/0.062 | 0.062/0.062 | Driving game; CSM; physics; audio; retained HUD. UI residual; canvas-only MAD: 0.004/0.004 on both backends. |
+| Sandblox | <img src="images/scenes/sandblox.png" alt="Sandblox rendering" width="160"> | 0.006/0.006 | 0.006/0.006 | 3D building sandbox; dynamic coloured thin instances; material plugins; property animation; audio; JSON save/load; retained editing UI. UI residual; canvas-only: pixel-perfect on both backends. |
+| Screen-Space Effects | <img src="images/scenes/screen-space-effects.png" alt="Screen-Space Effects rendering" width="160"> | 0.031/0.038 | 0.031/0.038 | Ambient occlusion; contact shadows; one-bounce GI; temporal history; retained controls. UI residual; canvas-only: pixel-perfect on both backends. |
 | Screen-Space Reflections (`screen-space-reflections`) | <img src="images/scenes/screen-space-reflections.png" alt="Screen-Space Reflections rendering" width="160"> | 0.099/0.107 | 0.086/0.094 | Hi-Z screen-space reflections with roughness-cone mipmap blur, reduced-resolution tracing, PBR environment-specular composite, FXAA, GPU task timings, and runtime scene switching (Showcase, Hill Valley, Chess); retained controls. UI residual and live GPU timings; canvas-only MAD: 0.000/0.000 on both backends. |
 | Tetris | <img src="images/scenes/tetris.png" alt="Tetris rendering" width="160"> | 0.013/0.010 | 0.013/0.010 | Thin-instance game; audio; retained UI. UI residual; canvas-only: pixel-perfect on both backends. |
 | The Playroom (`playroom`) | <img src="images/scenes/playroom.png" alt="Playroom gameplay with throw counter and score" width="160"> | $\color{#9a6700}{\textsf{0.797}} / \color{#9a6700}{\textsf{0.519}}$ | $\color{#9a6700}{\textsf{0.797}} / \color{#9a6700}{\textsf{0.519}}$ | Physics game; ragdoll; thin instances; skeleton shadows; audio; retained HUD. Not qualified: the Bullet ragdoll settles in another pose than Havok's by the reference frame, so the canvas differs; physics performance remains below target; canvas-only MAD: 3.404/3.157 on both backends. |
 | Torus States | <img src="images/scenes/torus-states.png" alt="Torus States rendering" width="160"> | pixel‑perfect | pixel‑perfect | Frame graph; offscreen effects; bloom. |
-| Trogir Streaming | <img src="images/scenes/trogir-streaming.png" alt="Trogir Gaussian splat streaming rendering" width="160"> | 0.200/0.196 | 0.184/0.180 | Gaussian splats streamed at run time (LOD manifest, SOG WebP sources, GPU gather, radix sort, indirect draw); voxel collision; retained HUD. Measured once the stream settles (phase idle). UI residual, with the live frame-rate and first-frame values; canvas-only MAD: SDL_GPU 0.001/0.001, Dawn 0.000/0.000. |
+| Trogir Streaming | <img src="images/scenes/trogir-streaming.png" alt="Trogir Gaussian splat streaming rendering" width="160"> | 0.161/0.156 | 0.157/0.152 | Gaussian splats streamed at run time (LOD manifest, SOG WebP sources, GPU gather, radix sort, indirect draw); voxel collision; retained HUD. Measured once the stream settles (phase idle). UI residual, with the live frame-rate and first-frame values; canvas-only MAD: SDL_GPU 0.001/0.001, Dawn 0.000/0.000. |
 | Volumetric Fog (`volumetric-fog`) | <img src="images/scenes/volumetric-fog.png" alt="Volumetric Fog rendering" width="160"> | 0.088/0.074 | 0.088/0.074 | Volumetric fog demo across Cloister, Volumes, Forest, and Church scenes: ray-distance temporal reprojection, shadow-ray controls, color/emission/environment medium fields, self-shadowing, light cookies, smooth HDR sky plugin, SSGI/bloom, and retained sidebar controls. UI residual; canvas-only MAD: 0.001/0.001 on both backends. |
-| Voxel Sandbox | <img src="images/scenes/minecraft.png" alt="Voxel Sandbox rendering" width="160"> | 0.386/0.387 | 0.386/0.387 | Procedural voxel world; generated texture atlas; custom shader materials; audio; save/load; retained HUD and crosshair. UI residual; canvas-only MAD: 0.000/0.000 on both backends. |
+| Voxel Sandbox | <img src="images/scenes/minecraft.png" alt="Voxel Sandbox rendering" width="160"> | 0.387/0.387 | 0.387/0.387 | Procedural voxel world; generated texture atlas; custom shader materials; audio; save/load; retained HUD and crosshair. UI residual; canvas-only MAD: 0.000/0.000 on both backends. |
 
 ## Project-owned differential gates
 
@@ -376,6 +376,10 @@ Repository fixtures against pinned Babylon Lite.
 | vat-bone-texture | <img src="images/scenes/regression-vat-bone-texture.png" alt="VAT bone texture rendering" width="160"> | pixel‑perfect | pixel‑perfect | VAT Bone Texture |
 | case-split-options | <img src="images/scenes/regression-case-split-options.png" alt="Case split options rendering" width="160"> | pixel‑perfect | pixel‑perfect | Case Split Options |
 | member-selected-material | <img src="images/scenes/regression-member-selected-material.png" alt="Member selected material rendering" width="160"> | pixel‑perfect | pixel‑perfect | Member Selected Material |
+| uniform-discard | <img src="images/scenes/regression-uniform-discard.png" alt="Uniform discard rendering" width="160"> | pixel‑perfect | pixel‑perfect | Uniform Discard |
+| material-view | <img src="images/scenes/regression-material-view.png" alt="Material view rendering" width="160"> | pixel‑perfect | pixel‑perfect | Material View |
+| scene-replacement | <img src="images/scenes/regression-scene-replacement.png" alt="Scene replacement rendering" width="160"> | pixel‑perfect | pixel‑perfect | Scene Replacement |
+| scene-shared-target | <img src="images/scenes/regression-scene-shared-target.png" alt="Scene shared target rendering" width="160"> | pixel‑perfect | pixel‑perfect | Scene Shared Target |
 | csm-static-cache | <img src="images/scenes/regression-csm-static-cache.png" alt="CSM static cache rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | CSM Static Cache |
 | csm-coverage | <img src="images/scenes/regression-csm-coverage.png" alt="CSM coverage refit rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | CSM Coverage Refit |
 | render-task-transmission | <img src="images/scenes/regression-render-task-transmission.png" alt="Render task transmission rendering" width="160"> | pixel‑perfect | pixel‑perfect | Render Task Transmission |
@@ -384,7 +388,7 @@ Repository fixtures against pinned Babylon Lite.
 | geometry-velocity | <img src="images/scenes/regression-geometry-velocity.png" alt="Geometry velocity rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Geometry Velocity |
 | geometry-velocity-standard | <img src="images/scenes/regression-geometry-velocity-standard.png" alt="Standard geometry velocity rendering" width="160"> | pixel‑perfect | pixel‑perfect | Standard Geometry Velocity |
 | geometry-velocity-preload | <img src="images/scenes/regression-geometry-velocity-preload.png" alt="Geometry velocity preload rendering" width="160"> | pixel‑perfect | pixel‑perfect | Geometry Velocity Preload |
-| mesh-opacity-transmission | <img src="images/scenes/regression-mesh-opacity-transmission.png" alt="Mesh opacity with transmission rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Mesh Opacity with Transmission |
+| mesh-opacity-transmission | <img src="images/scenes/regression-mesh-opacity-transmission.png" alt="Mesh opacity with transmission rendering" width="160"> | pixel‑perfect | pixel‑perfect | Mesh Opacity with Transmission |
 | glTF-track-clamp | <img src="images/scenes/regression-track-clamp.png" alt="glTF track clamp rendering" width="160"> | pixel‑perfect | pixel‑perfect | glTF Track Clamp |
 | shader-frame-graph | <img src="images/scenes/audit-shader-frame-graph.png" alt="Shader frame graph rendering" width="160"> | pixel‑perfect | pixel‑perfect | Shader Frame Graph |
 | runtime-sweep | <img src="images/scenes/regression-runtime-sweep.png" alt="Runtime sweep rendering" width="160"> | pixel‑perfect | pixel‑perfect | Runtime Sweep |
@@ -403,10 +407,25 @@ Repository fixtures against pinned Babylon Lite.
 | overlay-post-process | <img src="images/scenes/regression-overlay-post-process.png" alt="Overlay over post-process rendering" width="160"> | pixel‑perfect | pixel‑perfect | Overlay Over Post-Process |
 | overlay-post-process-single-sample | <img src="images/scenes/regression-overlay-post-process-single-sample.png" alt="Overlay over post-process at one sample rendering" width="160"> | pixel‑perfect | pixel‑perfect | Overlay Over Post-Process, One Sample |
 | overlay-gpu-timing | <img src="images/scenes/regression-overlay-gpu-timing.png" alt="Overlay under GPU task timing rendering" width="160"> | pixel‑perfect | pixel‑perfect | Overlay Under GPU Task Timing |
+| two-ssr | <img src="images/scenes/regression-two-ssr.png" alt="Two reflecting scenes rendering" width="160"> | 0.045/0.065 | pixel‑perfect | Two Reflecting Scenes |
+| cookies | <img src="images/scenes/regression-cookies.png" alt="Two scenes with cookies rendering" width="160"> | pixel‑perfect | pixel‑perfect | Two Scenes With Cookies |
+| two-shadows | <img src="images/scenes/regression-two-shadows.png" alt="Two scenes with shadows rendering" width="160"> | pixel‑perfect | pixel‑perfect | Two Scenes With Shadows |
+| splat-scenes | <img src="images/scenes/regression-splat-scenes.png" alt="Gaussian clouds in layered scenes rendering" width="160"> | pixel‑perfect | pixel‑perfect | Gaussian Clouds in Layered Scenes |
+| offscreen-scene | <img src="images/scenes/regression-offscreen-scene.png" alt="Scene rendering only offscreen" width="160"> | pixel‑perfect | pixel‑perfect | Scene Rendering Only Offscreen |
+| container-removal | <img src="images/scenes/regression-container-removal.png" alt="Container removal rendering" width="160"> | pixel‑perfect | pixel‑perfect | Container Removal |
+| layered-environments | <img src="images/scenes/regression-layered-environments.png" alt="Environments in layered scenes rendering" width="160"> | pixel‑perfect | pixel‑perfect | Environments in Layered Scenes |
+| environment-after-registration | <img src="images/scenes/regression-environment-after-registration.png" alt="Environment loaded after its scene is registered rendering" width="160"> | pixel‑perfect | pixel‑perfect | Environment Loaded After Registration |
+| environment-after-start | <img src="images/scenes/regression-environment-after-start.png" alt="Environment loaded after the engine starts rendering" width="160"> | pixel‑perfect | pixel‑perfect | Environment Loaded After the Engine Starts |
+| environment-rebuilds | <img src="images/scenes/regression-environment-rebuilds.png" alt="Material rebuilds under a replaced environment rendering" width="160"> | pixel‑perfect | pixel‑perfect | Material Rebuilds Under a Replaced Environment |
+| background-loads | <img src="images/scenes/regression-background-loads.png" alt="Backgrounds of several loads rendering" width="160"> | pixel‑perfect | pixel‑perfect | Backgrounds of Several Loads |
+| late-fog | <img src="images/scenes/regression-late-fog.png" alt="Fog set after its scene is registered rendering" width="160"> | pixel‑perfect | pixel‑perfect | Fog Set After Registration |
+| tone-mapping-curves | <img src="images/scenes/regression-tone-mapping-curves.png" alt="Tone mapping curves of several scenes rendering" width="160"> | pixel‑perfect | pixel‑perfect | Tone Mapping Curves of Several Scenes |
+| layered-renderables | <img src="images/scenes/regression-layered-renderables.png" alt="Billboards, sprites and text in layered scenes rendering" width="160"> | pixel‑perfect | pixel‑perfect | Billboards, Sprites and Text in Layered Scenes |
+| mirrored-renderables | <img src="images/scenes/regression-mirrored-renderables.png" alt="Backgrounds, billboards and sprites in a mirroring task rendering" width="160"> | pixel‑perfect | pixel‑perfect | Backgrounds, Billboards and Sprites in a Mirroring Task |
 | node-local-attributes | <img src="images/scenes/regression-node-local-attributes.png" alt="Node local attributes rendering" width="160"> | pixel‑perfect | pixel‑perfect | Node Local Attributes |
 | morph-ground | <img src="images/scenes/regression-morph-ground.png" alt="Morph storage ground rendering" width="160"> | pixel‑perfect | pixel‑perfect | Morph Storage Ground |
 | timer-callback-cells | <img src="images/scenes/regression-timer-callback-cells.png" alt="Timer callback cells rendering" width="160"> | pixel‑perfect | pixel‑perfect | Timer Callback Cells |
-| host-page | <img src="images/scenes/regression-host-page.png" alt="Host page rendering" width="160"> | 0.003/0.325 | 0.003/0.325 | HTML host page: markup, sheets, inline loader, engine-less Canvas2D. UI text residual. |
+| host-page | <img src="images/scenes/regression-host-page.png" alt="Host page rendering" width="160"> | 0.002/0.231 | 0.002/0.231 | HTML host page: markup, sheets, inline loader, engine-less Canvas2D. UI text residual. |
 | page-canvas | <img src="images/scenes/regression-page-canvas.png" alt="Page canvas rendering" width="160"> | 0.004/0.010 | 0.004/0.010 | Text scene on a page-authored canvas over page chrome; canvas-only: pixel‑perfect on both backends. UI text residual. |
 | filter-values | <img src="images/scenes/regression-filter-values.png" alt="Filter values rendering" width="160"> | 0.002/0.044 | 0.002/0.044 | Inherited custom properties, scalar/pixel math and computed shadow color. |
 | markup-values | <img src="images/scenes/regression-markup-values.png" alt="Markup values rendering" width="160"> | 0.032/0.117 | 0.032/0.117 | Stored markup snapshots, conditional order and queried button interaction. |

@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import { numberPredicateCpp } from "../compiler/number-intrinsics.js";
 import { doubleLiteral } from "../cpp-literals.js";
 import type { LoweringContext } from "./context.js";
@@ -36,11 +37,7 @@ export function particleRenderColumnsDeclaration(): string {
 ${particleRenderColumns.map(([, native]) => `    std::span<const float> ${native};`).join("\n")}
 };
 
-template<class Cells>
-double particle_sprite_cell(const Cells& cells, std::size_t index) {
-    if (index >= cells.size()) throw std::runtime_error("Particle sprite-sheet cell index is undefined.");
-    return static_cast<double>(cells[index]);
-}`;
+`;
 }
 
 /** The full pinned billboard sync; only sprite-props storage is adapted. */
@@ -98,13 +95,8 @@ export function particleBillboardSync(context: LoweringContext): string {
                 // Only a direction-aligned particle shader captures; none is lowered.
                 return [];
             }
-            if (
-                !ts.isVariableStatement(statement) ||
-                statement.declarationList.declarations.length !== 1
-            )
-                return undefined;
-            const local = statement.declarationList.declarations[0]!;
-            if (!ts.isIdentifier(local.name) || !local.initializer)
+            const local = soleDeclaration(statement);
+            if (!local || !ts.isIdentifier(local.name) || !local.initializer)
                 return undefined;
             const value = context.unwrapExpression(local.initializer);
             if (
@@ -219,22 +211,12 @@ export function particleBillboardPresentation(
     const visibleCpp = lowerer.expression(
         context.propertyInitializer(systemOptions, "visible"),
     );
-    const sortDistanceAssignments = context.findNodes(
-        declaration,
-        (node): node is ts.BinaryExpression =>
-            ts.isBinaryExpression(node) &&
-            node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-            ts.isPropertyAccessExpression(node.left) &&
-            node.left.name.text === "_sortDistance",
-    );
-    if (sortDistanceAssignments.length !== 1) {
-        context.contractError(
-            declaration,
-            "Expected createParticleBillboard to assign billboard._sortDistance once.",
-        );
-    }
     const sortDistanceCpp = lowerer.expression(
-        sortDistanceAssignments[0]!.right,
+        context.soleMemberAssignment(
+            declaration,
+            "_sortDistance",
+            "Expected createParticleBillboard to assign billboard._sortDistance once.",
+        ).right,
     );
     const depthCompareIfs = context.findNodes(
         declaration,
@@ -312,7 +294,7 @@ export function particleSpriteSync(context: LoweringContext): string {
         ["layer", { cpp: "layer", type: "opaque" }],
         [
             "layer._handleHooks",
-            { cpp: "(layer.next_sprite_id != 1u)", type: "bool" },
+            { cpp: "(layer.handle_hooks != nullptr)", type: "bool" },
         ],
         ["bridge.pixelsPerUnit", scalar("pixels_per_unit")],
         ["bridge.originPx", { cpp: "origin", type: "f64-buffer" }],
@@ -368,13 +350,12 @@ export function particleSpriteSync(context: LoweringContext): string {
             ],
             [
                 "_setSprite2DCount",
-                ([layer, count]) =>
-                    `set_sprite_2d_count(${layer}, static_cast<std::uint32_t>(${count}))`,
+                ([layer, count]) => `set_sprite_2d_count(${layer}, ${count})`,
             ],
             [
                 "_markSprite2DDirty",
                 ([layer, begin, end]) =>
-                    `mark_sprite_2d_dirty(${layer}, static_cast<std::uint32_t>(${begin}), static_cast<std::uint32_t>(${end}))`,
+                    `mark_sprite_2d_dirty(${layer}, ${begin}, ${end})`,
             ],
         ]),
         statement(statement) {

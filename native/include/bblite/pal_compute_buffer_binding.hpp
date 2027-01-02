@@ -10,23 +10,21 @@ struct ComputeBufferReference {
     std::shared_ptr<Engine> engine;
     std::optional<StorageBufferHandle> storage;
     std::shared_ptr<UniformBuffer> uniform;
-    bool destroyed() const {
-        return storage ? engine->storage_buffers.at(storage->value).disposed : uniform->destroyed;
+    const Engine::StorageBufferRecord& record() const {
+        return storage_buffer_record(*engine, *storage);
     }
-    double byte_length() const {
-        return storage ? static_cast<double>(engine->storage_buffers.at(storage->value).byte_length)
-                       : uniform->byte_length;
-    }
+    bool destroyed() const { return storage ? record().disposed : uniform->destroyed; }
+    double byte_length() const { return storage ? storage->byte_length : uniform->byte_length; }
     std::shared_ptr<pal::StorageBufferAllocation> allocation() const {
         if (!storage)
             return uniform->allocation;
-        const auto& record = engine->storage_buffers.at(storage->value);
-        return record.gpu ? record.gpu->allocation : nullptr;
+        const auto& owner = record().gpu;
+        return owner ? owner->allocation : nullptr;
     }
-    bool writable() const { return storage && engine->storage_buffers.at(storage->value).writable; }
+    bool writable() const { return storage && record().writable; }
     bool registered() const {
         if (storage)
-            return engine->storage_buffers.at(storage->value).registered;
+            return record().registered;
         const auto registry = uniform->registry.lock();
         return registry && registry->buffers.contains(uniform);
     }

@@ -82,17 +82,6 @@ export class GeospatialCameraLowerer {
             ? `GeospatialScale{${components.join(", ")}}`
             : recordLiteralCpp(type, components);
 
-    /**
-     * The same spelling the DECLARATION path asks for.
-     *
-     * `const horiz = { x: ..., y: ..., z: ... }` inside applyOrientation is a
-     * record local, and the translator recognises one by this hook rather
-     * than by the expression hook above; both are supplied so a literal in
-     * either position lands on the same storage.
-     */
-    private readonly vec3Literal = (x: string, y: string, z: string): string =>
-        `Vec3d{${x}, ${y}, ${z}}`;
-
     private vector(cpp: string): PinnedBinding {
         return { cpp, type: "vec3" };
     }
@@ -209,18 +198,6 @@ export class GeospatialCameraLowerer {
                 calls: this.calls,
             },
         );
-        const normalizeRadians = lowerPinnedFunction(
-            this.context,
-            CAMERA,
-            "normalizeRadians",
-            [this.numberParameter("angle")],
-            {
-                cppName: CPP_NAMES.normalizeRadians,
-                returns: "double",
-                calls: this.calls,
-                memberBindings: new Map(this.constantBindings()),
-            },
-        );
         const clamp = lowerPinnedFunction(
             this.context,
             CAMERA,
@@ -238,8 +215,22 @@ export class GeospatialCameraLowerer {
                 calls: this.calls,
             },
         );
-        return [cross, lengthSq, normalize, normalizeRadians, clamp].join(
-            "\n\n",
+        return [cross, lengthSq, normalize, clamp].join("\n\n");
+    }
+
+    /** `normalizeRadians`: an angle in [-pi, pi]. */
+    private lowerNormalizeRadians(): string {
+        return lowerPinnedFunction(
+            this.context,
+            CAMERA,
+            "normalizeRadians",
+            [this.numberParameter("angle")],
+            {
+                cppName: CPP_NAMES.normalizeRadians,
+                returns: "double",
+                calls: this.calls,
+                memberBindings: new Map(this.constantBindings()),
+            },
         );
     }
 
@@ -292,7 +283,6 @@ export class GeospatialCameraLowerer {
         declaration: ts.Node,
         names: readonly string[],
         bindings: Map<string, PinnedBinding>,
-        indent = "    ",
     ): string {
         for (const name of names) {
             bindings.set(name, this.vector(name));
@@ -301,7 +291,6 @@ export class GeospatialCameraLowerer {
             bindings: new Map(),
             calls: new Map(),
             recordLiteral: this.recordLiteral,
-            vec3Literal: this.vec3Literal,
         });
         return names
             .map((name) => {
@@ -316,7 +305,7 @@ export class GeospatialCameraLowerer {
                         `Expected pinned '${name}' to be a record literal.`,
                     );
                 }
-                return `${indent}Vec3d ${name} = ${lowerer.expression(literal)};`;
+                return `    Vec3d ${name} = ${lowerer.expression(literal)};`;
             })
             .join("\n");
     }
@@ -469,7 +458,6 @@ export class GeospatialCameraLowerer {
             ]),
             calls: this.helperCalls(),
             recordLiteral: this.recordLiteral,
-            vec3Literal: this.vec3Literal,
         });
         const assignments = LIMIT_FIELDS.map(
             ([pinned, member]) =>
@@ -594,9 +582,10 @@ export class GeospatialCameraLowerer {
      * Its four scratch records are handed to helpers that write them, so
      * they bind ahead of the body the way `computeLookAtFromYawPitch`'s do.
      * `wm.markLocalDirty()` is the pin's "the world matrix must be rebuilt";
-     * the native world matrix is composed from the record every frame, and
+     * the native world matrix is composed from the record at each read, so
+     * the mark advances the version its cached readers compare, and stores
      * the one value the pin's local-matrix writer derives that the record
-     * does not already carry is `center3`, so the mark is where it lands.
+     * does not already carry, `center3`.
      */
     private lowerApplyOrientation(): string {
         const { file, declaration } = this.context.functionDeclaration(
@@ -641,13 +630,15 @@ export class GeospatialCameraLowerer {
         );
         const target = this.lookAtTarget();
         const calls = this.helperCalls();
-        calls.set("wm.markLocalDirty", () => `camera.target = ${target}`);
+        calls.set(
+            "wm.markLocalDirty",
+            () => `(camera.target = ${target}, dirty_camera_transform(camera))`,
+        );
 
         const body = lowerPinnedBody(file, apply.body.statements, {
             bindings,
             calls,
             recordLiteral: this.recordLiteral,
-            vec3Literal: this.vec3Literal,
         });
         return (
             `// ${this.context.provenance(
@@ -707,12 +698,7 @@ export class GeospatialCameraLowerer {
         }
         const camera = this.context.objectInitializer(declaration, "cam");
         const scalar = (name: string): string =>
-            this.context.doubleLiteral(
-                this.context.numericValue(
-                    this.context.propertyInitializer(camera, name),
-                    file,
-                ),
-            );
+            this.context.doubleProperty(camera, name);
         const lowerer = new PinnedNumericLowerer(file, {
             bindings: new Map<string, PinnedBinding>([
                 ...this.constantBindings(),
@@ -721,7 +707,6 @@ export class GeospatialCameraLowerer {
             ]),
             calls: this.helperCalls(),
             recordLiteral: this.recordLiteral,
-            vec3Literal: this.vec3Literal,
         });
         // `farPlane: options.planetRadius * 16` is a value the pinned
         // literal computes from the factory's own argument, so it is
@@ -842,23 +827,14 @@ ${lowered.join("\n")}
             header: `#pragma once
 
 #include <bblite/runtime.hpp>
+#include <bblite/units/camera_geospatial.hpp>
 
 namespace bbl::upstream {
 
-// The pinned orientation recompute (createGeospatialCamera's
-// applyOrientation), driven by the factory, the orientation setter and the
-// control surface alike -- the pin's own single entry point for every
-// change to yaw, pitch, radius or centre.
-void geospatial_apply_orientation(
-    CameraRecord& camera,
-    double yaw,
-    double pitch,
-    double radius,
-    const Vec3d& newCenter);
-
-// The tangent frame at a point on the globe, and the effective pitch
-// ceiling at a radius: both are pinned exports the control surface reads
-// as well as the recompute above.
+// An angle's normalization, the tangent frame at a point on the globe and
+// the effective pitch ceiling at a radius: pinned exports the control
+// surface reads as well as the recompute above.
+double ${CPP_NAMES.normalizeRadians}(double angle);
 void ${CPP_NAMES.computeLocalBasis}(
     const Vec3d& worldPos,
     Vec3d& refEast,
@@ -871,16 +847,6 @@ double ${CPP_NAMES.getEffectivePitchMax}(
 } // namespace bbl::upstream
 
 namespace bbl {
-
-CameraHandle create_geospatial_camera(Engine& engine, double planetRadius);
-void set_geospatial_orientation(
-    Engine& engine,
-    CameraHandle handle,
-    std::uint32_t present_mask,
-    double yaw,
-    double pitch,
-    double radius,
-    const Vec3d& center);
 
 } // namespace bbl
 `,
@@ -901,6 +867,8 @@ ${this.lowerVectorHelpers()}
 ${this.lowerLimitsFactory()}
 
 } // namespace
+
+${this.lowerNormalizeRadians()}
 
 ${this.lowerEffectivePitchMax()}
 

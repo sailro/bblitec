@@ -3,10 +3,11 @@ import ts from "typescript";
 import { cameraRecordRule } from "../compiler/properties.js";
 import {
     cameraScalarWrite,
+    cameraVectorComponentRead,
     cameraVectorComponentWrite,
 } from "../compiler/camera-setters.js";
 import { snakeCase } from "../cpp-literals.js";
-import { LoweringContext } from "./context.js";
+import type { LoweringContext } from "./context.js";
 import {
     absentBinding,
     PinnedNumericLowerer,
@@ -14,35 +15,40 @@ import {
     type PinnedCallSpelling,
     type PinnedNumericScope,
 } from "./pinned-numeric-lowerer.js";
-import { lowerPinnedBody } from "./pinned-body-lowerer.js";
-import { sameSource } from "../compiler/syntax.js";
+import {
+    lowerPinnedBody,
+    type PinnedBodyScope,
+} from "./pinned-body-lowerer.js";
+import { sameSource, soleDeclaration } from "../compiler/syntax.js";
 
 const ARC = "src/camera/arc-rotate.ts";
 const CONTROLS = "src/camera/arc-rotate-controls.ts";
 const OBSERVABLE = "src/math/observable-vec3.ts";
 const axes = ["x", "y", "z"] as const;
 const scalarFields = ["alpha", "beta", "radius"] as const;
+/** attachControl's closure numbers. */
+const ARC_ROTATE_GESTURE = [
+    "lastX",
+    "lastY",
+    "pinchStartDist",
+    "pinchStartRadius",
+] as const;
 
 /**
  * The statements of a pinned DOM handler that have no native counterpart,
- * which the camera controls elide. The platform layer hands the handlers
- * relative pointer motion, so the closure's last client position
- * (`lastX = e.clientX`) is not state here; SDL captures a pressed mouse
- * itself (`canvas.setPointerCapture`); and no browser default exists to
- * prevent (`e.preventDefault()`). Every other statement is lowered, so a
- * handler that gained behaviour fails generation rather than vanishing.
+ * which the camera controls elide: SDL captures a pressed mouse itself
+ * (`canvas.setPointerCapture`), and no browser default exists to prevent
+ * (`e.preventDefault()`). Every other statement is lowered, so a handler
+ * that gained behaviour fails generation rather than vanishing.
  */
 export function cameraPlatformStatement(
     context: LoweringContext,
     event: string,
-    lastPosition: readonly [string, string],
 ): NonNullable<PinnedNumericScope["statement"]> {
     const elided = [
         `canvas.setPointerCapture(${event}.pointerId)`,
         `canvas.releasePointerCapture(${event}.pointerId)`,
         `${event}.preventDefault()`,
-        `${lastPosition[0]} = ${event}.clientX`,
-        `${lastPosition[1]} = ${event}.clientY`,
     ];
     return (statement) =>
         ts.isExpressionStatement(statement) &&
@@ -53,56 +59,48 @@ export function cameraPlatformStatement(
             : undefined;
 }
 
-/**
- * The pin's per-event pointer delta (`e.clientX - lastX`) is the relative
- * motion the platform layer reports, so both differences bind to the
- * handler's delta parameters.
- */
-export function cameraPointerDeltaBindings(
+/** The members a pinned pointer handler reads of its PointerEvent `event`. */
+export function cameraPointerBindings(
     event: string,
-    lastPosition: readonly [string, string],
 ): [string, PinnedBinding][] {
     return [
-        [
-            `${event}.clientX - ${lastPosition[0]}`,
-            { cpp: "delta_x", type: "scalar" },
-        ],
-        [
-            `${event}.clientY - ${lastPosition[1]}`,
-            { cpp: "delta_y", type: "scalar" },
-        ],
+        [`${event}.button`, { cpp: "event.button", type: "scalar" }],
+        [`${event}.clientX`, { cpp: "event.client_x", type: "scalar" }],
+        [`${event}.clientY`, { cpp: "event.client_y", type: "scalar" }],
     ];
 }
 
 /** The native state and hooks one pinned control handler is lowered over. */
-interface ControlAdapter {
+interface ControlAdapter extends Partial<
+    Pick<
+        PinnedBodyScope,
+        | "callShapes"
+        | "statement"
+        | "expression"
+        | "recordLiteral"
+        | "returnValue"
+    >
+> {
     bindings?: ReadonlyMap<string, PinnedBinding>;
     calls?: ReadonlyMap<string, PinnedCallSpelling>;
-    statement?: PinnedNumericScope["statement"];
-    expression?: PinnedNumericScope["expression"];
 }
 
 /** Source setters are the only transform-version writers. Matrix reads cannot
  * recover writes that returned a value to its starting point before a draw. */
 export class CameraMutationLowerer {
-    constructor(
-        private readonly context: LoweringContext,
-        private readonly controls = "camera",
-    ) {}
+    constructor(private readonly context: LoweringContext) {}
 
     private lower(
         file: ts.SourceFile,
         statements: readonly ts.Statement[],
         bindings: Map<string, PinnedBinding>,
         calls: ReadonlyMap<string, PinnedCallSpelling> = new Map(),
-        adapter: Pick<ControlAdapter, "statement" | "expression"> = {},
+        adapter: Omit<ControlAdapter, "bindings" | "calls"> = {},
     ): string {
         return lowerPinnedBody(file, statements, {
+            ...adapter,
             bindings,
             calls,
-
-            ...(adapter.statement ? { statement: adapter.statement } : {}),
-            ...(adapter.expression ? { expression: adapter.expression } : {}),
         });
     }
 
@@ -379,8 +377,20 @@ void write_camera_vector_component(CameraRecord& camera, Vec3d CameraRecord::*ve
     double Vec3d::*component, double value) {
 ${componentBodies[0]}
 }
+void write_camera_target_component(CameraRecord& camera, double Vec3d::*component, double value) {
+    if (camera.target_object)
+        camera.target_object->write(component, value);
+    else
+        write_camera_vector_component(camera, &CameraRecord::target, component, value);
+}
 void set_camera_vector(CameraRecord& camera, Vec3d CameraRecord::*vector, Vec3d value) {
 ${bulkBody}
+}
+void set_camera_target(CameraRecord& camera, Vec3d value) {
+    if (camera.target_object)
+        camera.target_object->set(value);
+    else
+        set_camera_vector(camera, &CameraRecord::target, value);
 }`;
     }
 
@@ -476,10 +486,13 @@ ${bulkBody}
         }
         // The target vector is the camera's own: an alias of it
         // (`const target = camera.target`) writes through the same setters.
-        bindings.set("camera.target", { cpp: "camera.target", type: "opaque" });
+        bindings.set("camera.target", {
+            cpp: "camera_target(camera)",
+            type: "opaque",
+        });
         for (const axis of axes)
             bindings.set(`camera.target.${axis}`, {
-                cpp: `camera.target.${axis}`,
+                cpp: cameraVectorComponentRead("camera", "target", axis),
                 type: "scalar",
                 store: (value) =>
                     cameraVectorComponentWrite("camera", "target", axis, value),
@@ -508,7 +521,8 @@ ${bulkBody}
         }
         for (const [source, binding] of adapter.bindings ?? [])
             bindings.set(source, binding);
-        return this.lower(file, statements, bindings, adapter.calls, adapter);
+        const { bindings: _bindings, calls, ...scope } = adapter;
+        return this.lower(file, statements, bindings, calls, scope);
     }
 
     public clamp(): string {
@@ -520,20 +534,33 @@ ${bulkBody}
 
     /**
      * The native side of attachControl's closure: the drag flags are the
-     * caller's pointer state, and the optional `AttachControlOptions`
-     * predicates are the record's deferral hooks (the scene intrinsic
-     * compiles each as a zero-argument predicate and refuses the other
-     * options, so the pointer mappings are absent).
+     * attachment's, the numbers and touches its gesture `state`'s
+     * (`ARC_ROTATE_GESTURE`), and the optional `AttachControlOptions`
+     * predicates its deferral hooks (the scene intrinsic compiles each as a
+     * zero-argument predicate and refuses the other options, so the pointer
+     * mappings are absent).
      */
-    private pointerAdapter(): ControlAdapter {
+    private gestureAdapter(): ControlAdapter {
         const hook = (member: string): string =>
-            `(${this.controls}.${member} && ${this.controls}.${member}())`;
+            `(control.${member} && control.${member}())`;
         return {
             bindings: new Map<string, PinnedBinding>([
-                ["isDragging", { cpp: "is_dragging", type: "bool" }],
-                ["isPanning", { cpp: "is_panning", type: "bool" }],
+                ["isDragging", { cpp: "control.dragging", type: "bool" }],
+                ["isPanning", { cpp: "control.panning", type: "bool" }],
                 ["options?.pointerMappings", absentBinding()],
-                ...cameraPointerDeltaBindings("e", ["lastX", "lastY"]),
+                ...ARC_ROTATE_GESTURE.map((name): [string, PinnedBinding] => [
+                    name,
+                    { cpp: `state.${name}`, type: "scalar" },
+                ]),
+                [
+                    "activeTouches.size",
+                    {
+                        cpp: "static_cast<double>(state.activeTouches.size())",
+                        type: "scalar",
+                    },
+                ],
+                ["e", { cpp: "event", type: "opaque" }],
+                ...cameraPointerBindings("e"),
             ]),
             calls: new Map<string, PinnedCallSpelling>([
                 [
@@ -545,31 +572,44 @@ ${bulkBody}
                     () => hook("external_pick_pending"),
                 ],
             ]),
-            statement: cameraPlatformStatement(this.context, "e", [
-                "lastX",
-                "lastY",
-            ]),
+            statement: cameraPlatformStatement(this.context, "e"),
         };
     }
 
+    /** The gesture state attachControl's handlers share, from the pin's own initial values. */
+    public gestureState(): string {
+        const { file, declaration } = this.context.functionDeclaration(
+            CONTROLS,
+            "attachControl",
+        );
+        this.context.assertExpressionShape(
+            this.context.variableInitializer(declaration, "activeTouches"),
+            "new Map<number, { x: number; y: number }>()",
+            "Arc rotate touch owner",
+        );
+        return `struct ArcRotateGesture {
+${ARC_ROTATE_GESTURE.map(
+    (name) =>
+        `    double ${name} = ${this.context.doubleLiteral(this.context.numericValue(this.context.variableInitializer(declaration, name), file))};`,
+).join("\n")}
+    js::Map<double, Vec2d> activeTouches;
+};`;
+    }
+
     /**
-     * attachControl's onPointerDown. The DOM button and pointer type are the
-     * event's; the chosen `ArcRotatePointerAction` is a JavaScript string,
-     * held as the optional string view it is (`undefined` for a button
-     * that starts no gesture).
+     * attachControl's onPointerDown. The chosen `ArcRotatePointerAction` is a
+     * JavaScript string, held as the optional string view it is (`undefined`
+     * for a button that starts no gesture).
      */
     public pointerDown(): string {
-        const adapter = this.pointerAdapter();
+        const adapter = this.gestureAdapter();
         const bindings = new Map(adapter.bindings);
-        // The event reaches the deferral predicate only, as its argument.
-        bindings.set("e", { cpp: "event", type: "opaque" });
-        bindings.set("e.button", { cpp: "button", type: "scalar" });
         bindings.set('e.pointerType === "touch"', {
-            cpp: "touch",
+            cpp: 'event.pointer_type == "touch"',
             type: "bool",
         });
         bindings.set("options?.shouldHandlePointerDown", {
-            cpp: `static_cast<bool>(${this.controls}.should_handle_pointer_down)`,
+            cpp: "static_cast<bool>(control.should_handle_pointer_down)",
             type: "bool",
         });
         bindings.set("pointerAction", {
@@ -580,7 +620,7 @@ ${bulkBody}
         const calls = new Map(adapter.calls);
         calls.set(
             "options.shouldHandlePointerDown",
-            () => `${this.controls}.should_handle_pointer_down(event)`,
+            () => "control.should_handle_pointer_down(event)",
         );
         const platform = adapter.statement!;
         return this.controlBody("onPointerDown", {
@@ -589,19 +629,12 @@ ${bulkBody}
             statement: (statement, lowerer, indent) => {
                 const elided = platform(statement, lowerer, indent);
                 if (elided) return elided;
-                if (!ts.isVariableStatement(statement)) return undefined;
-                const [declaration] = statement.declarationList.declarations;
-                if (
-                    statement.declarationList.declarations.length !== 1 ||
-                    !declaration ||
-                    !ts.isIdentifier(declaration.name) ||
-                    declaration.name.text !== "pointerAction" ||
-                    !declaration.initializer
-                )
-                    return undefined;
-                return [
-                    `${indent}const std::optional<std::string_view> pointer_action = ${lowerer.expression(declaration.initializer)};`,
-                ];
+                const declared = singleDeclaration(statement);
+                return declared?.name === "pointerAction"
+                    ? [
+                          `${indent}const std::optional<std::string_view> pointer_action = ${lowerer.expression(declared.initializer)};`,
+                      ]
+                    : undefined;
             },
             expression: (node) =>
                 ts.isStringLiteral(node)
@@ -612,27 +645,146 @@ ${bulkBody}
         });
     }
 
-    /** attachControl's onPointerMove, over the platform's relative motion. */
     public pointerMove(): string {
-        const adapter = this.pointerAdapter();
-        const bindings = new Map(adapter.bindings);
-        bindings.set("activeTouches.size", {
-            cpp: "touch_count",
-            type: "scalar",
-        });
-        return this.controlBody("onPointerMove", { ...adapter, bindings });
+        return this.controlBody("onPointerMove", this.gestureAdapter());
     }
 
-    /** attachControl's onPointerUp. */
     public pointerUp(): string {
-        return this.controlBody("onPointerUp", this.pointerAdapter());
+        return this.controlBody("onPointerUp", this.gestureAdapter());
     }
 
     /** attachControl's onWheel, over the DOM `deltaY` the platform reports. */
     public wheel(): string {
-        const adapter = this.pointerAdapter();
+        const adapter = this.gestureAdapter();
         const bindings = new Map(adapter.bindings);
         bindings.set("e.deltaY", { cpp: "delta_y", type: "scalar" });
         return this.controlBody("onWheel", { ...adapter, bindings });
     }
+
+    /**
+     * attachControl's touch handlers and the two closure helpers they share.
+     * `state.activeTouches` holds each touch's `{ x, y }`, and an iterator
+     * over it pulls the touches in the order they landed.
+     */
+    private touchBody(name: string): string {
+        const adapter = this.gestureAdapter();
+        const values =
+            "js::map_iterator<Vec2d, js::MapPart::values>(state.activeTouches)";
+        const changed = "event.changed_touches.at(static_cast<std::size_t>(i))";
+        // The locals holding a touch or an iterator, by their initializer.
+        const locals = [
+            ["e.changedTouches[i]!", "const PlatformTouchPoint&", changed],
+            ["activeTouches.values()", "auto", values],
+            [
+                "iter.next().value!",
+                "const Vec2d",
+                "js::present(iter.next().value)",
+            ],
+            [
+                "activeTouches.values().next().value!",
+                "const Vec2d",
+                `js::present(${values}.next().value)`,
+            ],
+        ] as const;
+        const bindings = new Map(adapter.bindings);
+        bindings.set("e.changedTouches.length", {
+            cpp: "static_cast<double>(event.changed_touches.size())",
+            type: "scalar",
+        });
+        for (const [member, field] of [
+            ["identifier", "identifier"],
+            ["clientX", "client_x"],
+            ["clientY", "client_y"],
+        ])
+            bindings.set(`touch.${member}`, {
+                cpp: `touch.${field}`,
+                type: "scalar",
+            });
+        for (const point of ["p", "p0", "p1"])
+            for (const axis of ["x", "y"])
+                bindings.set(`${point}.${axis}`, {
+                    cpp: `${point}.${axis}`,
+                    type: "scalar",
+                });
+        const calls = new Map(adapter.calls);
+        calls.set("trackTouches", () => "track_touches(state, event)");
+        calls.set("pinchDistance", () => "pinch_distance(state)");
+        calls.set(
+            "activeTouches.set",
+            (args) => `state.activeTouches.set(${args.join(", ")})`,
+        );
+        calls.set(
+            "activeTouches.delete",
+            (args) =>
+                `static_cast<void>(state.activeTouches.erase(${args.join(", ")}))`,
+        );
+        const platform = adapter.statement!;
+        return this.controlBody(name, {
+            bindings,
+            calls,
+            callShapes: new Map([["trackTouches", "bool"]]),
+            recordLiteral: (type, components) =>
+                type === "vec2"
+                    ? `Vec2d{${components.join(", ")}}`
+                    : this.context.contractError(
+                          this.context.sourceFile(CONTROLS),
+                          `Unexpected ${type} record in ${name}.`,
+                      ),
+            returnValue: (node, lowerer) =>
+                node ? lowerer.expression(node) : "",
+            statement: (statement, lowerer, indent) => {
+                const elided = platform(statement, lowerer, indent);
+                if (elided) return elided;
+                const declared = singleDeclaration(statement);
+                const local =
+                    declared &&
+                    locals.find(([shape]) =>
+                        this.context.expressionMatchesShape(
+                            declared.initializer,
+                            shape,
+                        ),
+                    );
+                return local
+                    ? [`${indent}${local[1]} ${declared.name} = ${local[2]};`]
+                    : undefined;
+            },
+            expression: (node) =>
+                this.context.expressionMatchesShape(
+                    node,
+                    "e.changedTouches[i]!.identifier",
+                )
+                    ? `${changed}.identifier`
+                    : undefined,
+        });
+    }
+
+    /** The closure's `trackTouches` and `pinchDistance`, over the gesture state. */
+    public touchHelpers(): string {
+        return `bool track_touches(ArcRotateGesture& state, const PlatformTouchEvent& event) {
+${this.touchBody("trackTouches")}
+}
+
+double pinch_distance(const ArcRotateGesture& state) {
+${this.touchBody("pinchDistance")}
+}`;
+    }
+    public touchStart(): string {
+        return this.touchBody("onTouchStart");
+    }
+    public touchMove(): string {
+        return this.touchBody("onTouchMove");
+    }
+    public touchEnd(): string {
+        return this.touchBody("onTouchEnd");
+    }
+}
+
+/** The one named and initialized variable `statement` declares. */
+function singleDeclaration(
+    statement: ts.Statement,
+): { name: string; initializer: ts.Expression } | undefined {
+    const declaration = soleDeclaration(statement);
+    return declaration?.initializer && ts.isIdentifier(declaration.name)
+        ? { name: declaration.name.text, initializer: declaration.initializer }
+        : undefined;
 }

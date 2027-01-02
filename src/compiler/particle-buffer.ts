@@ -1,5 +1,5 @@
 import { writable } from "./writable.js";
-import type { LoweringServices } from "./lowering-services.js";
+import type { ReachServices } from "./reach-services.js";
 /**
  * Particle simulation and static initialization execute in the ordered bake.
  * Runtime inputs end that bake and continue initialization in native columns.
@@ -19,12 +19,11 @@ interface ParticleBufferContext
     extends
         PositiveIntegerContext,
         Pick<
-            LoweringServices,
+            ReachServices,
             | "sceneManifest"
             | "unwrap"
             | "libraryGlobal"
             | "isRuntimeResourceConstruction"
-            | "emit"
         > {}
 
 type BufferIdentity = { set: number; system: number };

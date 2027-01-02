@@ -737,7 +737,7 @@ export const webAudioRecords: readonly RecordSpec[] = [
                 spelled(
                     fn([audioNode], audioNode),
                     (owner, [destination]) =>
-                        `[&](const auto& destination) { ${AUDIO}::audio_connect(${owner}, destination); return destination; }(${destination})`,
+                        `${AUDIO}::audio_connected(${owner}, ${destination!})`,
                 ),
             ],
             [

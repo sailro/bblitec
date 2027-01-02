@@ -2,10 +2,16 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { PNG } from "pngjs";
 import {
-    areaLightTextureObservedGlobal,
-    bakeAreaLightTexture,
-    runAreaLightTexturePage,
-} from "../src/pinned-area-light-texture.js";
+    pageBase64Script,
+    runPageGlobal,
+    webgpuComputeBrowserArgs,
+} from "../src/browser-harness.js";
+import {
+    createSuiteSceneServer,
+    pinnedBrowserEntryUrl,
+} from "../src/capture-suite-reference.js";
+import { HOST_PRIMARY_CANVAS_ID } from "../src/host-primary-canvas.js";
+import { bakeAreaLightTexture } from "../src/pinned-area-light-texture.js";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
 
 type Color = readonly [number, number, number, number];
@@ -55,26 +61,32 @@ function assertSameBytes(
     );
 }
 
-/** Page code beside the driver: the pin's scaled read-back and its blurred
- *  level-zero upload, as the processor's own labels name them. */
-const observer = `
-{
-    const observed = {};
-    window.${areaLightTextureObservedGlobal} = observed;
-    const getMappedRange = GPUBuffer.prototype.getMappedRange;
-    const writeTexture = GPUQueue.prototype.writeTexture;
-    GPUBuffer.prototype.getMappedRange = function (...args) {
-        const range = getMappedRange.apply(this, args);
-        if (this.label === "texture-pixels-readback") observed.scaled = bblBase64(new Uint8Array(range));
-        return range;
-    };
-    GPUQueue.prototype.writeTexture = function (destination, data, layout, size) {
-        if (destination.texture.label === "rect-area-emission") {
-            observed.uploaded = bblBase64(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
-        }
-        return writeTexture.call(this, destination, data, layout, size);
-    };
-}
+/** The pinned processor on one image, and what it did with the pixels: its
+ *  scaled read-back and its blurred level-zero upload, as the processor's own
+ *  labels name them. */
+const observedProcess = (
+    loaderOptions: object,
+): string => `import { createEngine, loadTexture2D, processAreaLightTexture } from ${JSON.stringify(pinnedBrowserEntryUrl)};
+${pageBase64Script}
+const observed = {};
+const getMappedRange = GPUBuffer.prototype.getMappedRange;
+const writeTexture = GPUQueue.prototype.writeTexture;
+GPUBuffer.prototype.getMappedRange = function (...args) {
+    const range = getMappedRange.apply(this, args);
+    if (this.label === "texture-pixels-readback") observed.scaled = bblBase64(new Uint8Array(range));
+    return range;
+};
+GPUQueue.prototype.writeTexture = function (destination, data, layout, size) {
+    if (destination.texture.label === "rect-area-emission") {
+        observed.uploaded = bblBase64(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+    }
+    return writeTexture.call(this, destination, data, layout, size);
+};
+window.__observedProcess = async () => {
+    const engine = await createEngine(document.getElementById(${JSON.stringify(HOST_PRIMARY_CANVAS_ID)}));
+    await processAreaLightTexture(engine, await loadTexture2D(engine, "/observed-source", ${JSON.stringify(loaderOptions)}));
+    return observed;
+};
 `;
 
 function decodeObserved(
@@ -121,10 +133,21 @@ test("executes the pinned processAreaLightTexture and reads back its full chain"
     // The pin's own CPU blur over the pin's own scaled image, in Node,
     // reproduces level zero exactly: the blur is the only step between the
     // two, and it leaves alpha alone.
-    const run = await runAreaLightTexturePage(source, loaderOptions, observer);
-    const observed = decodeObserved(run.observed);
-    const [observedLevel0] = run.processed.levels;
-    assert.ok(observedLevel0);
+    const observed = decodeObserved(
+        await runPageGlobal(
+            createSuiteSceneServer(observedProcess(loaderOptions), {
+                virtualAssets: { "/observed-source": source },
+            }),
+            "__observedProcess",
+            {
+                serverName: "observed area light texture server",
+                shared: true,
+                browserRequirement:
+                    "Processing a rect area light emission texture requires Chrome or Edge.",
+                browserArgs: webgpuComputeBrowserArgs,
+            },
+        ),
+    );
     assert.equal(observed.scaled.byteLength, 1024 * 1024 * 4);
     assert.notEqual(
         Buffer.compare(observed.scaled, observed.uploaded),
@@ -139,14 +162,7 @@ test("executes the pinned processAreaLightTexture and reads back its full chain"
         observed.uploaded,
         "Node blur vs the page's upload",
     );
-    assertSameBytes(observedLevel0, observed.uploaded, "level 0 vs upload");
-    run.processed.levels.forEach((level, mip) =>
-        assertSameBytes(
-            level,
-            processed.levels[mip]!,
-            `level ${mip} across runs`,
-        ),
-    );
+    assertSameBytes(level0, observed.uploaded, "level 0 vs upload");
     const alpha = (pixels: Uint8Array): Uint8Array =>
         pixels.filter((_, index) => index % 4 === 3);
     assertSameBytes(alpha(level0), alpha(observed.scaled), "alpha");

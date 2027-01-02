@@ -46,14 +46,11 @@ import {
     ANY_KEY,
     accessKey,
     aliasKey,
-    keyIndex,
     arrayLiteralSlots,
     patternSlots,
     equalityOperator,
     parameterForArgument,
     ownParameters,
-    functionKind,
-    runsBeforeFirstSuspension,
     functionOfDeclaration,
     isMemberAccess,
     mutatingCallTarget,
@@ -66,10 +63,7 @@ import {
     BUFFER_VIEW_KINDS,
     TYPED_ARRAY_KINDS,
 } from "./data-types/typed-arrays.js";
-import {
-    callResultHoldsArguments,
-    libraryResultMayHold,
-} from "./kept-values.js";
+import { libraryResultMayHold } from "./kept-values.js";
 import {
     typeCanCarryReference,
     arrayElementType,
@@ -115,12 +109,6 @@ type ParameterUse = UseBase &
               readonly kind: "method";
               readonly call: ts.CallExpression;
               readonly method: string;
-              /**
-               * The method is a function the object's member holds, which
-               * cannot reach the object as its `this`
-               * (`memberCallLeavesReceiver`): the call reaches that member.
-               */
-              readonly memberOnly: boolean;
           }
         | {
               readonly kind: "argument";
@@ -149,8 +137,6 @@ type ParameterUse = UseBase &
 interface ParameterEffects {
     /** False for a destructured or rest parameter, or a function without a body. */
     readonly analyzable: boolean;
-    /** An async function or generator: its body runs on after the call returns. */
-    readonly deferred: boolean;
     readonly uses: readonly ParameterUse[];
 }
 
@@ -239,7 +225,6 @@ const summaries = new WeakMap<
 
 const OPAQUE: ParameterEffects = {
     analyzable: false,
-    deferred: false,
     uses: [],
 };
 
@@ -300,7 +285,6 @@ function summarize(
     try {
         return {
             analyzable: true,
-            deferred: functionKind(fn) !== "plain",
             // A rest parameter holds each argument as an element.
             uses: new EffectWalker(checker, fn).run(binding, symbol, {
                 at: isRestBinding(binding) ? [ANY_KEY] : [],
@@ -320,8 +304,7 @@ interface Scope {
 
 /** One walk of a function's body for the uses of one parameter's objects. */
 class EffectWalker {
-    /** What each local binding may hold of the parameter's objects. */
-    /** State of one analysis walk, discarded with the walker. */
+    /** What each local binding may hold of the parameter's objects; one walk's state. */
     private readonly aliases = new Map<ts.Symbol, readonly Projection[]>();
     /** The binding names an alias declares, which are not references; one walk's state. */
     private readonly aliasNames = new Set<ts.Node>();
@@ -643,7 +626,6 @@ class EffectWalker {
                     node: call,
                     call,
                     method,
-                    memberOnly,
                     path: value.from,
                     derived: value.derived,
                     ...scope,
@@ -1248,19 +1230,6 @@ function isBufferSource(
     );
 }
 
-/** A library call that reads the argument and keeps nothing of it. */
-function libraryOnlyReads(
-    checker: ts.TypeChecker,
-    call: ts.CallExpression,
-    index: number,
-): boolean {
-    return (
-        libraryArgumentEffect(checker, call, index) === "reads" &&
-        !isStoringDataCall(call, checker) &&
-        !callResultHoldsArguments(checker, call)
-    );
-}
-
 /**
  * One predicate's answers per checker and parameter binding. A query that
  * reaches itself through recursion assumes `assumed` for the inner one (the
@@ -1321,21 +1290,6 @@ class PredicateMemo<T> {
         }
         bindings.set(binding, result);
         return result;
-    }
-}
-
-/** One {@link PredicateMemo} per key, each assuming `assumed`. */
-class KeyedPredicateMemo<T> {
-    /** Pure functions of the checked source. */
-    private readonly memos = new Map<string, PredicateMemo<T>>();
-
-    public constructor(private readonly assumed: T) {}
-
-    public for(key: string): PredicateMemo<T> {
-        let memo = this.memos.get(key);
-        if (!memo)
-            this.memos.set(key, (memo = new PredicateMemo(this.assumed)));
-        return memo;
     }
 }
 
@@ -1414,6 +1368,15 @@ export function parameterIsReadOnly(
     });
 }
 
+/** Pure function of the checked AST: memoized per `(checker, call, parameter)`. */
+const passedArgumentCache = new WeakMap<
+    ts.TypeChecker,
+    WeakMap<
+        ts.CallExpression,
+        Map<ts.ParameterDeclaration, ts.Expression | undefined>
+    >
+>();
+
 /**
  * The argument a call passes a parameter, when the parameter's reads in
  * the function's body read that argument as written: the call calls the
@@ -1422,24 +1385,11 @@ export function parameterIsReadOnly(
  * and the argument names nothing the function declares and no invocation
  * context (`this`, `super`, `new.target`, `arguments`).
  */
-/** Pure function of the checked AST: memoized per `(checker, call, parameter, held)`. */
-const passedArgumentCache = new WeakMap<
-    ts.TypeChecker,
-    WeakMap<
-        ts.CallExpression,
-        Map<
-            ts.ParameterDeclaration,
-            [ts.Expression | null | undefined, ts.Expression | null | undefined]
-        >
-    >
->();
-
 export function passedArgument(
     checker: ts.TypeChecker,
     call: ts.CallExpression,
     fn: EffectFunction,
     parameter: ts.ParameterDeclaration,
-    held: "value" | "object" = "value",
 ): ts.Expression | undefined {
     let byCall = passedArgumentCache.get(checker);
     if (!byCall) {
@@ -1451,20 +1401,16 @@ export function passedArgument(
         byParam = new Map();
         byCall.set(call, byParam);
     }
-    const slot = held === "object" ? 1 : 0;
-    let entry = byParam.get(parameter);
-    if (entry && entry[slot] !== undefined) return entry[slot] ?? undefined;
+    if (byParam.has(parameter)) return byParam.get(parameter);
     const index = fn.parameters.indexOf(parameter);
     const argument = call.arguments[index];
-    let result: ts.Expression | null = null;
+    let result: ts.Expression | undefined;
     if (
         argument &&
         ts.isIdentifier(parameter.name) &&
         calledDeclaration(checker, call) === fn &&
         !call.arguments.slice(0, index + 1).some(ts.isSpreadElement) &&
-        (held === "object"
-            ? !parameterIsRebound(checker, fn, parameter.name)
-            : parameterIsReadOnly(checker, fn, parameter.name))
+        parameterIsReadOnly(checker, fn, parameter.name)
     ) {
         const foreign = someAnalysisNode(
             argument,
@@ -1487,23 +1433,8 @@ export function passedArgument(
         );
         if (!foreign) result = argument;
     }
-    if (!entry) {
-        entry = [undefined, undefined];
-        byParam.set(parameter, entry);
-    }
-    entry[slot] = result;
-    return result ?? undefined;
-}
-
-/** Whether a function rebinds a parameter: its name then no longer holds the argument. */
-function parameterIsRebound(
-    checker: ts.TypeChecker,
-    fn: EffectFunction,
-    binding: ts.Identifier,
-): boolean {
-    return parameterEffects(checker, fn, binding).uses.some(
-        (use) => use.kind === "rebind",
-    );
+    byParam.set(parameter, result);
+    return result;
 }
 
 function argumentWritesNothing(
@@ -1740,11 +1671,6 @@ function heldObjectWritten(
 }
 
 /**
- * An engine body writes its argument when both answers allow it: one
- * follows every store the parameter reaches, the other proves a parameter
- * it only reads unchanged.
- */
-/**
  * Whether an engine body visibly writes through `binding`: a write it is seen
  * to make that its own read-only proof does not discount (a write into an
  * engine resource a member names changes no member).
@@ -1781,160 +1707,6 @@ export function engineCallMutatesArgument(
             (bodyChecker, body, binding) =>
                 !engineBodyWrites(bodyChecker, body, binding),
         )
-    );
-}
-
-/** Array methods that read their receiver's elements and return none of them. */
-const READING_ARRAY_METHODS: ReadonlySet<string> = new Set([
-    "every",
-    "findIndex",
-    "findLastIndex",
-    "forEach",
-    "map",
-    "some",
-]);
-
-const onlyReadMemo = new PredicateMemo(true);
-/** `onlyRead` of one property of the parameter's record, by property name. */
-const onlyReadPropertyMemos = new KeyedPredicateMemo(true);
-
-/**
- * Whether a call only reads the object a parameter binding holds -- or,
- * with `property`, the object that property of its record holds -- so a
- * copy lent for the call cannot be told apart while nothing else writes the
- * original. The object is read only while the call runs: by a plain
- * function, or by an async one before it first suspends (later its caller
- * runs on). In that time the object -- for an array, the array and each
- * element, an object of its own -- is never written, resized, rebound,
- * compared, enumerated, called, stored, returned or captured past the
- * call, and is handed only to callees reading it the same way (program and
- * engine bodies, the library's reading functions); the record holding the
- * property is only handed on to callees reading that property so. A copy
- * shares the objects its fields hold, so what happens to those cannot tell
- * it apart.
- */
-function onlyRead(
-    checker: ts.TypeChecker,
-    fn: EffectFunction,
-    binding: ts.Identifier,
-    property?: string,
-): boolean {
-    const memo =
-        property === undefined
-            ? onlyReadMemo
-            : onlyReadPropertyMemos.for(property);
-    return memo.answer(checker, binding, () => {
-        const effects = parameterEffects(checker, fn, binding);
-        const kind = functionKind(fn);
-        if (
-            !effects.analyzable ||
-            (kind !== "plain" && kind !== "async") ||
-            !fn.body ||
-            isRestBinding(binding)
-        )
-            return false;
-        const holder = checker.getNonNullableType(
-            checker.getTypeAtLocation(binding),
-        );
-        const lent =
-            property === undefined
-                ? holder
-                : checker.getPropertyOfType(holder, property) &&
-                  checker.getNonNullableType(
-                      checker.getTypeOfSymbolAtLocation(
-                          checker.getPropertyOfType(holder, property)!,
-                          binding,
-                      ),
-                  );
-        if (!lent) return false;
-        const array = checker.isArrayLikeType(lent);
-        const prefix: KeyPath = property === undefined ? [] : [property];
-        // Whether the object at `path` is one a copy duplicates; a derived
-        // use reaches the objects below it too, which a copy shares.
-        const copied = (path: KeyPath): boolean => {
-            if (!prefix.every((key, index) => path[index] === key))
-                return false;
-            const below = path.slice(prefix.length);
-            return (
-                below.length === 0 ||
-                (array &&
-                    below.length === 1 &&
-                    (below[0] === ANY_KEY || keyIndex(below[0]) !== undefined))
-            );
-        };
-        return effects.uses.every((use) => {
-            const object =
-                use.kind === "write" ? use.path.slice(0, -1) : use.path;
-            // What happens to the record holding the property happens to it.
-            const record = property !== undefined && object.length === 0;
-            if (!copied(object) && !record) return true;
-            if (use.nested && !use.inPlace) return false;
-            if (
-                kind === "async" &&
-                !runsBeforeFirstSuspension(fn.body!, use.node)
-            )
-                return false;
-            switch (use.kind) {
-                case "method":
-                    return (
-                        !record &&
-                        !use.derived &&
-                        array &&
-                        object.length === prefix.length &&
-                        READING_ARRAY_METHODS.has(use.method)
-                    );
-                case "argument":
-                    return (
-                        !use.spread &&
-                        use.at.length === 0 &&
-                        !use.derived &&
-                        argumentUseOnlyRead(
-                            checker,
-                            use,
-                            record ? property : undefined,
-                        )
-                    );
-                default:
-                    return false;
-            }
-        });
-    });
-}
-
-function argumentUseOnlyRead(
-    checker: ts.TypeChecker,
-    use: Extract<ParameterUse, { kind: "argument" }>,
-    property?: string,
-): boolean {
-    if (ts.isNewExpression(use.call)) return false;
-    const target = callTarget(checker, use.call);
-    if (target.kind === "library")
-        return (
-            property === undefined &&
-            libraryOnlyReads(checker, use.call, use.index)
-        );
-    return (
-        target.kind === "bodies" &&
-        everyArgumentBody(use.call, target, use.index, (c, body, b) =>
-            onlyRead(c, body, b, property),
-        )
-    );
-}
-
-/**
- * Whether an engine function may write or keep the object a call hands it
- * at `index`: its pinned bodies do more than read it (`onlyRead`), or the
- * typing names none.
- */
-export function engineArgumentWritten(
-    checker: ts.TypeChecker,
-    call: ts.CallExpression | ts.NewExpression,
-    index: number,
-): boolean {
-    const target = callTarget(checker, call);
-    return !(
-        target.kind === "bodies" &&
-        everyArgumentBody(call, target, index, onlyRead)
     );
 }
 

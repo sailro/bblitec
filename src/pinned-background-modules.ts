@@ -21,6 +21,7 @@
  */
 import ts from "typescript";
 import { javascriptModuleUrl } from "./data-url.js";
+import { objectMember } from "./json-fields.js";
 import {
     importPinnedModuleFetching,
     importPinnedModuleWithExports,
@@ -42,6 +43,7 @@ import {
 } from "./shader-ir.js";
 import { pinnedSceneLayout } from "./pinned-scene-layout.js";
 import { sharedPinnedContext } from "./lowering/context.js";
+import { nativeBlendFactor } from "./lowering/pinned-blend-table.js";
 import { factoryBuilder } from "./lowering/pinned-background-lowerer.js";
 import {
     backgroundFactories,
@@ -79,19 +81,17 @@ interface PinnedBackgroundBinding {
     fragment: boolean;
 }
 
-/** One of `BlendFactor`'s names, the blend factors the pin's arms use. */
-type PinnedBlendFactor = "one" | "src_alpha" | "one_minus_src_alpha";
-
 /** The pipeline state the pin's descriptor sets, beyond modules and layouts. */
 interface PinnedBackgroundPipelineState {
     cullMode: "none" | "back";
     clockwiseFrontFace: boolean;
     depthWrite: boolean;
+    /** The native `BlendFactor` names. */
     blend?: {
-        srcColor: PinnedBlendFactor;
-        dstColor: PinnedBlendFactor;
-        srcAlpha: PinnedBlendFactor;
-        dstAlpha: PinnedBlendFactor;
+        srcColor: string;
+        dstColor: string;
+        srcAlpha: string;
+        dstAlpha: string;
     };
 }
 
@@ -329,12 +329,6 @@ function isBoundDraw(value: unknown): value is BoundDraw {
     );
 }
 
-function objectMember(value: unknown, key: string): unknown {
-    return typeof value === "object" && value !== null
-        ? Reflect.get(value, key)
-        : undefined;
-}
-
 /**
  * Whether a bound renderable's pipeline is one a recording device made: a
  * copy of the descriptor the pin passed, with a vertex module's code and a
@@ -399,22 +393,6 @@ function builderKey(
     return matches[0]![0];
 }
 
-function blendFactor(
-    value: string | undefined,
-    symbol: string,
-): PinnedBlendFactor {
-    switch (value) {
-        case "one":
-            return "one";
-        case "src-alpha":
-            return "src_alpha";
-        case "one-minus-src-alpha":
-            return "one_minus_src_alpha";
-        default:
-            refuse(symbol, `blends with factor '${String(value)}'`);
-    }
-}
-
 function pipelineState(
     pipeline: BackgroundShapes["renderPipeline"],
     symbol: string,
@@ -453,21 +431,17 @@ function pipelineState(
         ...(blend
             ? {
                   blend: {
-                      srcColor: blendFactor(
+                      srcColor: nativeBlendFactor(
                           blend.color.srcFactor ?? "one",
-                          symbol,
                       ),
-                      dstColor: blendFactor(
+                      dstColor: nativeBlendFactor(
                           blend.color.dstFactor ?? "zero",
-                          symbol,
                       ),
-                      srcAlpha: blendFactor(
+                      srcAlpha: nativeBlendFactor(
                           blend.alpha.srcFactor ?? "one",
-                          symbol,
                       ),
-                      dstAlpha: blendFactor(
+                      dstAlpha: nativeBlendFactor(
                           blend.alpha.dstFactor ?? "zero",
-                          symbol,
                       ),
                   },
               }

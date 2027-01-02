@@ -10,16 +10,22 @@
 #include <bblite/features/has_picking.hpp>
 #include <bblite/features/has_screen_space.hpp>
 #include <bblite/features/has_splats.hpp>
+#include <bblite/features/has_ssr.hpp>
 #include <bblite/features/has_sprite_renderer.hpp>
 #include <bblite/features/has_sprites.hpp>
 #include <bblite/features/has_standard_uv_transform.hpp>
 #include <bblite/features/has_ui.hpp>
+#include <bblite/features/late_fog.hpp>
 #include <bblite/features/mesh_opacity.hpp>
+#include <bblite/features/renderer_volumetric_fog.hpp>
 #include <bblite/features/shadow_morph_bounds.hpp>
 #include <bblite/features/shadow_skeleton_bounds.hpp>
 #include <bblite/features/shadows_csm.hpp>
 #include <bblite/features/thin_instances.hpp>
+#include <bblite/features/tone_mapping_curves.hpp>
 
+#include <bblite/material_rebuild.hpp>
+#include "pal_composited_scenes.hpp"
 #include "pal_gpu_common.hpp"
 #include "pal_gpu_frame.hpp"
 #include "pal_gpu_images.hpp"
@@ -30,6 +36,9 @@
 #include "pal_gpu_materials.hpp"
 #include "pal_gpu_shadows.hpp"
 #include "pal_gpu_scene_blocks.hpp"
+#if BBLITE_PINNED_MATERIALS || BBLITE_HAS_BILLBOARDS
+#include "pal_gpu_scene_pack.hpp"
+#endif
 #if BBLITE_EXTERNAL_RENDERABLES
 #include "pal_external_renderables.hpp"
 #include "pal_pass_camera.hpp"
@@ -40,6 +49,12 @@
 #include "pal_gpu_targets.hpp"
 #include "pal_gpu_pipeline.hpp"
 #include "pal_gpu_shader_passes.hpp"
+#if BBLITE_HAS_SSR
+#include "pal_gpu_ssr.hpp"
+#endif
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+#include "pal_gpu_volumetric_fog.hpp"
+#endif
 
 #if BBLITE_HAS_PBR_RENDERER
 #include <bblite/upstream/pinned_world_transform.hpp>
@@ -143,6 +158,59 @@ std::vector<std::uint16_t> decode_rgbd_cube_face(const TextureData& texture_data
         std::swap_ranges(top, top + row_channels, bottom);
     }
     return half_pixels;
+}
+
+namespace {
+
+/** `texels` as `extent` squared RGBA16F texels, or nothing when it is not that. */
+std::optional<std::span<const std::uint8_t>> square_half_texels(const TextureData& texels,
+                                                                std::uint32_t extent) {
+    const std::span<const std::uint8_t> bytes{texels.bytes.data(), texels.bytes.size()};
+    if (extent == 0 || bytes.size() != static_cast<std::size_t>(extent) * extent * 8)
+        return std::nullopt;
+    return bytes;
+}
+
+} // namespace
+
+std::span<const std::uint8_t> compiled_brdf_lut_texels(const EnvironmentState& environment) {
+    const auto texels = square_half_texels(environment.brdf_lut, environment.brdf_lut_width);
+    if (!texels)
+        throw std::runtime_error("Compiled BRDF LUT has invalid RGBA16F dimensions.");
+    return *texels;
+}
+
+std::span<const std::uint8_t> compiled_cube_face_texels(const TextureData& face,
+                                                        std::uint32_t extent) {
+    const auto texels = square_half_texels(face, extent);
+    if (!texels)
+        throw std::runtime_error("Compiled HDR cubemap face has an invalid size.");
+    return *texels;
+}
+
+std::array<DecodedImage, 6> decode_cube_faces(const std::array<TextureData, 6>* faces) {
+    std::array<DecodedImage, 6> images;
+    for (std::size_t index = 0; index < images.size(); ++index) {
+        DecodedImage& image = images[index];
+        if (faces && !(*faces)[index].bytes.empty()) {
+            image = decode_image(std::span<const std::uint8_t>{(*faces)[index].bytes.data(),
+                                                               (*faces)[index].bytes.size()});
+        } else {
+            image.width = 1;
+            image.height = 1;
+            image.rgba = {0, 0, 0, 255};
+        }
+        if (image.width != images[0].width || image.height != images[0].height)
+            throw std::runtime_error("Cube texture faces must have matching dimensions.");
+    }
+    return images;
+}
+
+void require_dds_skybox(const SceneBackground& background) {
+    if (!background.has_skybox || background.skybox_width == 0 ||
+        background.skybox_mip_count == 0 ||
+        background.skybox_data_offset >= background.skybox_texture.bytes.size())
+        throw std::runtime_error("DDS skybox metadata is incomplete.");
 }
 #endif
 
@@ -287,36 +355,21 @@ std::optional<PixelViewport> scene_camera_viewport(const Engine& engine, const S
 #endif
 
 #if BBLITE_FLOATING_ORIGIN
-void apply_light_floating_origin(std::span<upstream::LightEntry> entries, std::uint32_t count,
-                                 const Scene& scene, const Engine& engine) {
+void apply_light_floating_origin(std::span<upstream::LightEntry> entries, const Scene& scene,
+                                 const Engine& engine) {
     const Vec3d offset = floating_origin_offset(scene, engine);
-    std::uint32_t written = 0;
-    for (const LightHandle handle : scene.lights) {
-        if (written >= count)
-            break;
-        const LightRecord* light = handle_find(engine.lights, handle);
-        if (!light)
-            continue;
-        // The pin's own test: the type tag in `vLightData.w`, 0 for a point
-        // light and 2 for a spot. A direction-only entry is left alone.
-        const float type = entries[written].vLightData[3];
-        if (type == 0.0f || type == 2.0f) {
-            // From the light's WORLD translation, which is what
-            // `applyLightFoOffset` rewrites the slot from -- and what the
-            // writer beside it already reads. `light.position` agrees for
-            // an unparented light and would drift the moment one is not.
-            // From `light.position`, which is the field the entry writer
-            // composes its own local matrix from and the one every path
-            // fills -- the glTF punctual-light emission writes the
-            // flattened world there and leaves `local_matrix` alone, so
-            // reading that instead would put an imported light at the
-            // origin.
-            entries[written].vLightData[0] = static_cast<float>(light->position.x - offset.x);
-            entries[written].vLightData[1] = static_cast<float>(light->position.y - offset.y);
-            entries[written].vLightData[2] = static_cast<float>(light->position.z - offset.z);
-        }
-        ++written;
-    }
+    for_each_packed_light(
+        scene, engine, entries.size(), [&](const LightRecord& light, std::size_t slot) {
+            // The pin's own test: the type tag in `vLightData.w`, 1 for a
+            // directional light and 3 for a hemispheric one.
+            std::array<float, 4>& data = entries[slot].vLightData;
+            if (data[3] == 1.0f || data[3] == 3.0f)
+                return;
+            const std::array<double, 16> world = upstream::light_world_matrix_f64(light);
+            data[0] = static_cast<float>(world[12] - offset.x);
+            data[1] = static_cast<float>(world[13] - offset.y);
+            data[2] = static_cast<float>(world[14] - offset.z);
+        });
 }
 #endif
 
@@ -493,16 +546,19 @@ BillboardDrawPlan billboard_draw_plan(const BillboardSystemRecord& system,
     return plan;
 }
 
-BillboardPassSource billboard_pass_source(const Engine& engine, BillboardSystemHandle handle,
-                                          std::uint32_t sample_count) {
+BillboardPipelineSource billboard_pipeline_source(const BillboardSystemRecord& system,
+                                                  std::uint32_t sample_count,
+                                                  DepthCompare target_compare) {
+    return {billboard_draw_plan(system, sample_count), system.blend, system.add_pass_blend,
+            system.depth_compare.value_or(target_compare)};
+}
+
+BillboardPassSource billboard_pass_source(const Engine& engine, BillboardSystemHandle handle) {
     const BillboardSystemRecord& system = handle_at(engine.billboard_systems, handle);
     const SpriteAtlasRecord& atlas = handle_at(engine.sprite_atlases, system.atlas);
     BillboardPassSource source;
     source.system = handle;
-    source.plan = billboard_draw_plan(system, sample_count);
-    source.blend = system.blend;
-    source.add_pass_blend = system.add_pass_blend;
-    source.depth_compare = system.depth_compare;
+    source.particle_shader = system.is_particle_shader;
     source.particle_ubo = billboard_particle_ubo(system);
     source.capacity = system.capacity;
     source.custom_shader = system.custom_shader != 0u;
@@ -827,7 +883,6 @@ bool material_slot_srgb(const TextureData* texture, upstream::MaterialTextureFal
 std::array<std::uint8_t, 4> material_slot_fallback(upstream::MaterialTextureFallback rule,
                                                    const MaterialRecord* material,
                                                    bool standard_material) {
-    constexpr std::array<std::uint8_t, 4> white_texel{255, 255, 255, 255};
     constexpr std::array<std::uint8_t, 4> black_texel{0, 0, 0, 255};
     // A flat tangent-space normal, so a material with no map reads
     // (0, 0, 1) out of the sample and keeps its interpolated normal.
@@ -842,12 +897,14 @@ std::array<std::uint8_t, 4> material_slot_fallback(upstream::MaterialTextureFall
     case upstream::MaterialTextureFallback::white_or_flat_normal:
         return standard_material ? white_texel : flat_normal_texel;
     case upstream::MaterialTextureFallback::base_color_record:
-        return !standard_material && material ? material->base_color_fallback : white_texel;
+        return !standard_material && material ? material->base_color_fallback.value_or(white_texel)
+                                              : white_texel;
     case upstream::MaterialTextureFallback::orm_record:
         // The pinned ORM factor texel, so an animated metallic or
         // roughness factor multiplies the authored value rather than
         // white. Standard materials never carry one.
-        return !standard_material && material ? material->orm_fallback : white_texel;
+        return !standard_material && material ? material->orm_fallback.value_or(white_texel)
+                                              : white_texel;
     case upstream::MaterialTextureFallback::white_or_emissive_factor: {
         if (standard_material)
             return white_texel;
@@ -1030,26 +1087,19 @@ PinnedPbrMaterialRow pinned_pbr_material_row(const Engine& engine, MaterialHandl
         return row;
     }
     if (drawn.runtime_gltf_material) {
-        const bool has_base_color_factor = drawn.base_color_factor_written;
-        const bool has_uv_transform = drawn.has_uv_transform;
-        const bool has_normal = drawn.normal_texture.has_image();
-        const bool has_occlusion = drawn.has_occlusion_texture;
-        const bool has_emissive = drawn.emissive_texture.has_image();
-        const bool has_alpha_blend = upstream::pbr_material_blends(drawn);
-        const bool has_alpha_cutoff = drawn.has_alpha_cutoff;
-        const bool is_double_sided = drawn.double_sided;
-        const bool is_unlit = drawn.unlit;
+        const bool lit = !drawn.unlit;
+        const bool has_normal = lit && drawn.normal_texture.has_image();
+        const bool has_occlusion = lit && drawn.has_occlusion_texture;
+        const bool has_emissive = lit && drawn.emissive_texture.has_image();
+        const bool blends = upstream::pbr_material_blends(drawn);
         const auto matched = std::find_if(
             upstream::pbr_runtime_gltf_profiles.begin(), upstream::pbr_runtime_gltf_profiles.end(),
             [&](const upstream::RuntimeGltfPbrProfile& profile) {
-                return profile.base_color_factor == has_base_color_factor &&
-                       profile.uv_transform == has_uv_transform &&
-                       profile.normal_texture == has_normal &&
+                return profile.normal_texture == has_normal &&
                        profile.occlusion_texture == has_occlusion &&
-                       profile.emissive_texture == has_emissive &&
-                       profile.alpha_blend == has_alpha_blend &&
-                       profile.alpha_cutoff == has_alpha_cutoff &&
-                       profile.double_sided == is_double_sided && profile.unlit == is_unlit;
+                       profile.emissive_texture == has_emissive && profile.alpha_blend == blends &&
+                       profile.alpha_cutoff == drawn.has_alpha_cutoff &&
+                       profile.unlit == drawn.unlit;
             });
         if (matched == upstream::pbr_runtime_gltf_profiles.end()) {
             row.refusal =
@@ -1114,30 +1164,45 @@ PinnedPbrMaterialRow pinned_pbr_material_row(const Engine& engine, MaterialHandl
 }
 
 #if BBLITE_SHADOW_RECEIVERS
-/** The filter of each of the scene's first ten shadow generators, three bits a slot. */
+/** The filter of each of the scene's shadow generators, packed as the composed variants key it. */
 static std::uint32_t pinned_scene_shadow_filter(const Scene& scene, const Engine& engine) {
     std::uint32_t filter = 0u;
-    for_each_shadow_generator(scene, engine,
-                              [&](ShadowGeneratorHandle handle, LightHandle, std::size_t slot) {
-                                  if (slot >= 10)
-                                      return;
-                                  const auto& gen = handle_at(engine.shadow_generators, handle);
-                                  std::uint32_t code = 0u;
-                                  switch (gen.filter) {
-                                  case ShadowFilter::esm_directional:
-                                      code = 1u;
-                                      break;
-                                  case ShadowFilter::pcf_directional:
-                                  case ShadowFilter::pcf_spot:
-                                      code = gen.receiver_plane_bias ? 4u : 2u;
-                                      break;
-                                  case ShadowFilter::csm_directional:
-                                      code = 3u;
-                                      break;
-                                  }
-                                  filter |= (code << (slot * 3u));
-                              });
+    if (!upstream::pbr_shadow_filter_keyed)
+        return filter;
+    for_each_shadow_generator(
+        scene, engine, [&](ShadowGeneratorHandle handle, LightHandle, std::size_t slot) {
+            if (slot >= upstream::shadow_filter_slots)
+                throw std::runtime_error("Shadow light slot " + std::to_string(slot) +
+                                         " exceeds the " +
+                                         std::to_string(upstream::shadow_filter_slots) +
+                                         "-slot filter signature width.");
+            const auto& generator = handle_at(engine.shadow_generators, handle);
+            std::uint32_t code = 0u;
+            switch (generator.filter) {
+            case ShadowFilter::esm_directional:
+                code = upstream::shadow_filter_code_esm;
+                break;
+            case ShadowFilter::pcf_directional:
+            case ShadowFilter::pcf_spot:
+                code = generator.receiver_plane_bias
+                           ? upstream::shadow_filter_code_pcf_receiver_plane
+                           : upstream::shadow_filter_code_pcf;
+                break;
+            case ShadowFilter::csm_directional:
+                code = upstream::shadow_filter_code_csm;
+                break;
+            }
+            filter |= code << (slot * upstream::shadow_filter_slot_bits);
+        });
     return filter;
+}
+#endif
+
+#if BBLITE_TONE_MAPPING_CURVES
+/** The curve lane of the keys of a scene's draws. */
+static std::uint32_t scene_tone_curve(const Scene& scene) {
+    const PbrComposition& composition = scene.state->pbr_composition;
+    return composition.tone_mapping ? upstream::pbr_tone_curve(composition.tone_curve) : 0u;
 }
 #endif
 
@@ -1145,8 +1210,11 @@ PinnedSceneVariantContext build_pinned_scene_variant_context(const Scene& scene,
                                                              const Engine& engine) {
     PinnedSceneVariantContext ctx;
     ctx.scene_has_shadows = upstream::pinned_scene_has_shadows(engine, scene);
-    ctx.tone_mapping = scene.environment.tone_mapping_enabled;
-    ctx.has_environment = scene.environment.has_irradiance;
+    ctx.tone_mapping = scene.state->pbr_composition.tone_mapping;
+#if BBLITE_TONE_MAPPING_CURVES
+    ctx.tone_curve = scene_tone_curve(scene);
+#endif
+    ctx.has_environment = scene.state->pbr_composition.has_environment;
 #if BBLITE_SHADOW_RECEIVERS
     ctx.shadow_filter = pinned_scene_shadow_filter(scene, engine);
 #endif
@@ -1170,6 +1238,7 @@ PinnedVariantKey pinned_variant_key_impl(const Scene& scene, const Engine& engin
         return key;
     }
     const MaterialRecord& draw_material = handle_at(engine.materials, draw.item.material);
+    require_composed_plugins(draw_material);
     key.material_view = draw_material.esm_shadow ? 2u : draw_material.no_color ? 1u : 0u;
     key.material_index = row.index;
     // The mesh half of the key comes per original renderable. Renderer
@@ -1219,7 +1288,7 @@ PinnedVariantKey pinned_variant_key_impl(const Scene& scene, const Engine& engin
         // MSH_HAS_SKELETON for a baked mesh -- attachVat dropped the live
         // skeleton -- so this is a swap on the static row rather than an
         // OR beside it. Generation composed the swapped row.
-        if (record.has_vat) {
+        if (record.vat) {
             key.mesh_features &= ~static_cast<std::size_t>(upstream::pinned_msh_has_skeleton);
             key.mesh_features |= static_cast<std::size_t>(upstream::pinned_msh_vat);
         }
@@ -1256,9 +1325,12 @@ PinnedVariantKey pinned_variant_key_impl(const Scene& scene, const Engine& engin
     if (key.light_mode != 1)
         key.single_light_type = "";
     key.tone_mapping =
-        cached_ctx ? cached_ctx->tone_mapping : scene.environment.tone_mapping_enabled;
+        cached_ctx ? cached_ctx->tone_mapping : scene.state->pbr_composition.tone_mapping;
+#if BBLITE_TONE_MAPPING_CURVES
+    key.tone_curve = cached_ctx ? cached_ctx->tone_curve : scene_tone_curve(scene);
+#endif
     key.has_environment =
-        cached_ctx ? cached_ctx->has_environment : scene.environment.has_irradiance;
+        cached_ctx ? cached_ctx->has_environment : scene.state->pbr_composition.has_environment;
 #if BBLITE_SHADOW_RECEIVERS
     if ((key.mesh_features & static_cast<std::size_t>(upstream::pinned_msh_receive_shadows)) != 0) {
         key.shadow_filter =
@@ -1268,6 +1340,9 @@ PinnedVariantKey pinned_variant_key_impl(const Scene& scene, const Engine& engin
 #if BBLITE_RECT_AREA_LIGHTS
     key.area_lighting =
         cached_ctx ? cached_ctx->area_lighting : upstream::scene_rect_area_lighting(scene);
+#endif
+#if BBLITE_LATE_FOG
+    key.fog = scene.state->pbr_composition.fog;
 #endif
     key.resolved = true;
     return key;
@@ -1300,9 +1375,16 @@ std::size_t pinned_variant_from_key(const Scene& scene, const Engine& engine,
     // the guard missing from the composed fragments, not pass structure.
     const std::size_t variant = upstream::pbr_variant_for(
         key.material_index, key.material_view, static_cast<std::uint32_t>(key.mesh_features),
-        key.light_mode, key.single_light_type, key.tone_mapping, key.has_environment,
+        key.light_mode, key.single_light_type, key.tone_mapping,
+#if BBLITE_TONE_MAPPING_CURVES
+        key.tone_curve,
+#endif
+        key.has_environment,
 #if BBLITE_RECT_AREA_LIGHTS
         key.area_lighting,
+#endif
+#if BBLITE_LATE_FOG
+        key.fog,
 #endif
         geometry_task, geometry_task == npos ? key.shadow_filter : 0u);
     if (variant == npos) {
@@ -1314,12 +1396,12 @@ std::size_t pinned_variant_from_key(const Scene& scene, const Engine& engine,
     // generation recorded for this variant.
     if (const std::string_view refusal = upstream::pbr_variant_area_selected_refusal(variant);
         !refusal.empty()) {
-        for_each_packed_light(scene, engine, upstream::pinned_max_lights,
-                              [&](const LightRecord& light, std::size_t) {
-                                  if (light.kind == LightKind::rect_area &&
-                                      upstream::light_affects_mesh(light, draw.item.mesh))
-                                      throw std::runtime_error(std::string(refusal));
-                              });
+        for_each_packed_light(
+            scene, engine, upstream::pinned_max_lights, [&](const LightRecord& light, std::size_t) {
+                if (light.kind == LightKind::rect_area &&
+                    upstream::light_affects_mesh(light, handle_at(engine.meshes, draw.item.mesh)))
+                    throw std::runtime_error(std::string(refusal));
+            });
     }
 #else
     (void)scene;
@@ -1346,10 +1428,16 @@ std::string pinned_variant_request(const PinnedVariantKey& key, std::size_t geom
            std::to_string(key.material_view) + ", mesh features " +
            std::to_string(key.mesh_features) + ", light mode " + std::to_string(key.light_mode) +
            ", single light '" + std::string(key.single_light_type) + "'" + ", tone mapping " +
-           (key.tone_mapping ? "on" : "off") + ", environment " +
-           (key.has_environment ? "on" : "off") +
+           (key.tone_mapping ? "on" : "off") +
+#if BBLITE_TONE_MAPPING_CURVES
+           ", curve " + std::to_string(key.tone_curve) +
+#endif
+           ", environment " + (key.has_environment ? "on" : "off") +
 #if BBLITE_RECT_AREA_LIGHTS
            ", area lighting " + std::to_string(key.area_lighting) +
+#endif
+#if BBLITE_LATE_FOG
+           ", fog " + (key.fog ? "on" : "off") +
 #endif
            (key.shadow_filter != 0u ? ", shadow filter " + std::to_string(key.shadow_filter)
                                     : std::string()) +
@@ -1372,6 +1460,20 @@ pinned_variant_for_draw(const Scene& scene, const Engine& engine,
     }
     const PinnedVariantKey key = pinned_variant_key_impl(scene, engine, draw, nullptr);
     return pinned_variant_from_key(scene, engine, draw, geometry_task, key, key_out);
+}
+
+std::optional<std::size_t> composed_pbr_variant(const Scene& scene, MeshHandle mesh) {
+    const Engine& engine = *scene.engine;
+    const MeshRecord& record = handle_at(engine.meshes, mesh);
+    upstream::RenderDrawCommand draw;
+    draw.item.mesh = mesh;
+    draw.item.geometry = record.geometry;
+#if BBLITE_MESH_OPACITY
+    draw.item.mesh_feature_extra = upstream::pinned_mesh_feature_extra(record);
+#endif
+    draw.item = upstream::bind_render_item(draw.item, engine, record.material);
+    const std::size_t variant = pinned_variant_for_draw(scene, engine, draw);
+    return variant == npos ? std::nullopt : std::optional{variant};
 }
 
 std::size_t pinned_variant_for_draw_cached(PinnedVariantCache& cache, const Scene& scene,
@@ -1427,6 +1529,7 @@ StandardVariantKey standard_variant_key(const Scene& scene, const Engine& engine
         return key;
     }
     const MaterialRecord& material = handle_at(engine.materials, draw.item.material);
+    require_composed_plugins(material);
     key.features = upstream::standard_material_features(material);
 #if BBLITE_RECT_AREA_LIGHTS
     // `renderFeatures.features | sceneShader._materialFeatures`: the bits of
@@ -1512,6 +1615,9 @@ StandardVariantKey standard_variant_key(const Scene& scene, const Engine& engine
 #endif
     key.soft_transparent_shadow =
         (material.no_color || material.esm_shadow) && material.soft_transparent_shadow;
+#if BBLITE_LATE_FOG
+    key.fog = scene.state->standard_fog;
+#endif
     key.resolved = true;
     return key;
 }
@@ -1548,7 +1654,12 @@ standard_variant_for_draw(const Scene& scene, const Engine& engine,
     }
     return upstream::standard_variant_for(
         key.features, static_cast<std::uint32_t>(key.mesh_features), geometry_task,
-        key.plugin_index, key.soft_transparent_shadow);
+        key.plugin_index, key.soft_transparent_shadow
+#if BBLITE_LATE_FOG
+        ,
+        key.fog
+#endif
+    );
 }
 
 upstream::StandardMaterialUniforms standard_material_block(const MaterialRecord* material,
@@ -1637,20 +1748,18 @@ void fitted_shadow_casters(const Engine& engine, const ShadowGeneratorRecord& ge
         // the bounds retirement left on its record.
         const MeshRecord& record = handle_at(engine.meshes, handle);
         upstream::ShadowCaster caster;
-        auto local_min = upstream::shadow_caster_bounds_fallback_min;
-        auto local_max = upstream::shadow_caster_bounds_fallback_max;
+        const auto lanes = [](const Vec3& value) {
+            return std::array<float, 3>{value.x, value.y, value.z};
+        };
+        const MeshLocalBounds bounds = mesh_local_bounds(engine, record);
+        auto local_min =
+            bounds.minimum ? lanes(*bounds.minimum) : upstream::shadow_caster_bounds_fallback_min;
+        auto local_max =
+            bounds.maximum ? lanes(*bounds.maximum) : upstream::shadow_caster_bounds_fallback_max;
+        // A deformation stage's box replaces the mesh's own bounds, those
+        // scene code assigned included (`updateShadowMesh`).
         if (record.geometry < engine.geometries.size()) {
-            const ModelGeometry& geometry = engine.geometries[record.geometry];
-            local_min = {
-                geometry.bounds_min.x,
-                geometry.bounds_min.y,
-                geometry.bounds_min.z,
-            };
-            local_max = {
-                geometry.bounds_max.x,
-                geometry.bounds_max.y,
-                geometry.bounds_max.z,
-            };
+            [[maybe_unused]] const ModelGeometry& geometry = engine.geometries[record.geometry];
             // Whether the morph stage writes the carrier's box: the skeleton
             // stage composes over it.
             [[maybe_unused]] const bool morph_bounded =
@@ -1660,23 +1769,13 @@ void fitted_shadow_casters(const Engine& engine, const ShadowGeneratorRecord& ge
             // are what the scene animates, and the fit has to follow them
             // or it bounds a scrambled mesh by its unmorphed box.
             if (morph_bounded) {
+                // It starts from the box of the mesh's positions.
+                local_min = lanes(geometry.bounds_min);
+                local_max = lanes(geometry.bounds_max);
                 upstream::ensure_morph_target_ranges(geometry);
-                // The two weight lanes handed over as a pointer and a
-                // count rather than selected with a ternary. There is no
-                // common type between a vector and an array, so the arm
-                // this replaced had to build a vector from the array
-                // explicitly -- which made the conditional's result a
-                // vector PRVALUE and copied the storage lane whole, for
-                // every caster of every refreshed generator, on a path
-                // that runs each frame. Pointers have a common type and
-                // copy nothing.
-                const std::vector<float>& storage_weights = record.morph_storage_weights;
-                const bool uncapped = !storage_weights.empty();
                 upstream::expand_morph_caster_bounds(
-                    geometry.morph_bounds,
-                    uncapped ? storage_weights.data() : record.morph_weights.data(),
-                    uncapped ? storage_weights.size() : record.morph_weights.size(), local_min,
-                    local_max);
+                    geometry.morph_bounds, record.morph_storage_weights.data(),
+                    record.morph_storage_weights.size(), local_min, local_max);
             }
 #endif
 #if BBLITE_SHADOW_SKELETON_BOUNDS
@@ -1687,11 +1786,8 @@ void fitted_shadow_casters(const Engine& engine, const ShadowGeneratorRecord& ge
                                                         local_max);
 #endif
         }
-        Vec3 minimum{local_min[0], local_min[1], local_min[2]};
-        Vec3 maximum{local_max[0], local_max[1], local_max[2]};
-        apply_mesh_bound_overrides(record, minimum, maximum);
-        caster.bounds_min = {minimum.x, minimum.y, minimum.z};
-        caster.bounds_max = {maximum.x, maximum.y, maximum.z};
+        caster.bounds_min = {local_min[0], local_min[1], local_min[2]};
+        caster.bounds_max = {local_max[0], local_max[1], local_max[2]};
         caster.world = upstream::mesh_world_matrix_f64(engine, record);
         if (record.thin_instances || generator.filter == ShadowFilter::csm_directional) {
             // Copies of a MeshRecord are distinct WeakMap keys in the pin.
@@ -1766,96 +1862,22 @@ std::vector<TaskHandle> take_moved_task_lists([[maybe_unused]] ShadowRefreshStat
 upstream::SceneUniforms pinned_scene_block(const Scene& scene, const Engine& engine,
                                            const CameraRecord& camera,
                                            const std::array<float, 16>& view_projection) {
+    static_assert(std::is_trivially_copyable_v<upstream::SceneUniforms>);
+    std::array<float, sizeof(upstream::SceneUniforms) / sizeof(float)> lanes{};
+    pack_scene_block(lanes, scene, camera, view_projection, engine.options.width,
+                     engine.options.height);
     upstream::SceneUniforms scene_block{};
-    scene_block.viewProjection = view_projection;
-    // The pin's fragment reads the view direction from `vEyePosition`, and its
-    // reflection path from `view`. Both come from the camera the pass renders
-    // with, the same one `build_pbr_uniforms` reads.
-#if BBLITE_FLOATING_ORIGIN
-    const Vec3d fo_offset = floating_origin_offset(scene, engine);
-    const Vec3d fo_camera_eye = upstream::arc_rotate_eye_position(camera);
-#else
-    const std::array<upstream::CameraMatrixScalar, 16> camera_world =
-        upstream::camera_world_matrix(camera);
-#endif
-    scene_block.vEyePosition = {
-#if BBLITE_FLOATING_ORIGIN
-        // `writePassSceneUBO` writes `cameraWorld - offset` under floating
-        // origin, and the offset IS this camera's world position -- so the
-        // eye sits at the origin of the same frame the mesh worlds and the
-        // view translation were put in. Written as the difference rather
-        // than as zero because a render task drawing through a second
-        // camera is relative to the scene camera, not to itself.
-        // Both sides are the camera's own F64 world translation, so the
-        // steady-state eye is exactly zero -- reading the left side off the
-        // narrowed float world instead would leave half an ULP of the
-        // large coordinate behind.
-        static_cast<float>(fo_camera_eye.x - fo_offset.x),
-        static_cast<float>(fo_camera_eye.y - fo_offset.y),
-        static_cast<float>(fo_camera_eye.z - fo_offset.z),
-#else
-        static_cast<float>(camera_world[12]),
-        static_cast<float>(camera_world[13]),
-        static_cast<float>(camera_world[14]),
-#endif
-        1.0f,
-    };
-    scene_block.view = upstream::build_camera_view_matrix(camera);
-    scene_block.envRotationY = scene.environment.rotation_y;
-    // `vImageInfos` is documented in the pin's own declaration as
-    // exposureLinear, contrast, lodGenerationScale, toneMappingEnabled.
-    scene_block.vImageInfos = {
-        scene.environment.exposure,
-        scene.environment.contrast,
-        scene.environment.lod_generation_scale,
-        // The pin's executeRenderTaskLinear stamps its negative flag over
-        // toneMappingEnabled while a transmission scene's retargeted linear
-        // passes run; every composed fragment and background arm then skips
-        // its processing tail (`if(scene.vImageInfos.w>=0.0)`) and the
-        // trailing image-processing pass applies it once. The captured
-        // browser block carries the same -1 (scene30 buffer#1).
-        scene.linear_scene_color_enabled()
-            ? ((scene.linear_standard_materials_enabled && scene.environment.tone_mapping_enabled)
-                   ? -2.0f
-                   : upstream::pinned_linear_tone_mapping)
-        : scene.environment.tone_mapping_enabled ? 1.0f
-                                                 : 0.0f,
-    };
-    scene_block.vFogInfos = {
-        scene.fog_mode,
-        scene.fog_start,
-        scene.fog_end,
-        scene.fog_density,
-    };
-    // `_packSceneUniforms` writes the canvas size into the block's two spare
-    // lanes -- `vFogColor.w` and `_envPad0` -- for every scene, and a node
-    // graph's ScreenSizeBlock is what reads them back. The size is the
-    // engine's configured one, which is what `eng.canvas` reports.
-    scene_block.vFogColor = {
-        scene.fog_color.r,
-        scene.fog_color.g,
-        scene.fog_color.b,
-        static_cast<float>(engine.options.width),
-    };
-    scene_block._envPad0 = static_cast<float>(engine.options.height);
-    // `writeClipPlaneUbo`, the scene-UBO contributor `setClipPlane`
-    // registers. A scene that never clips carries the zero vector, which
-    // is the same distance the pin's unwritten lanes produce.
-    scene_block.clipPlane = {
-        scene.clip_plane.x,
-        scene.clip_plane.y,
-        scene.clip_plane.z,
-        scene.clip_plane.w,
-    };
-    const std::array<std::array<float, 4>*, 9> harmonics{
-        &scene_block.vSphericalL00, &scene_block.vSphericalL1_1, &scene_block.vSphericalL10,
-        &scene_block.vSphericalL11, &scene_block.vSphericalL2_2, &scene_block.vSphericalL2_1,
-        &scene_block.vSphericalL20, &scene_block.vSphericalL21,  &scene_block.vSphericalL22,
-    };
-    for (std::size_t index = 0; index < harmonics.size(); ++index) {
-        const Color3& band = scene.environment.spherical_harmonics[index];
-        *harmonics[index] = {band.r, band.g, band.b, 0.0f};
-    }
+    std::memcpy(static_cast<void*>(&scene_block), lanes.data(), sizeof(scene_block));
+    // `executeRenderTaskLinear` stamps its negative flag over
+    // `toneMappingEnabled` while the scene draws into linear colour: every
+    // composed fragment and background arm then skips its processing tail
+    // (`if(scene.vImageInfos.w>=0.0)`), which the image-processing pass
+    // applies once.
+    if (scene.linear_scene_color_enabled())
+        scene_block.vImageInfos[3] =
+            scene.linear_standard_materials_enabled && scene.environment.tone_mapping_enabled
+                ? -2.0f
+                : upstream::pinned_linear_tone_mapping;
     return scene_block;
 }
 #endif
@@ -1919,7 +1941,7 @@ std::vector<std::uint8_t> pinned_lights_block(const Scene& scene, const Engine& 
                           });
     header[0] = count;
 #if BBLITE_FLOATING_ORIGIN
-    apply_light_floating_origin(entries, count, scene, engine);
+    apply_light_floating_origin(entries, scene, engine);
 #endif
     std::vector<std::uint8_t> bytes(sizeof(header) + entries.size() * sizeof(upstream::LightEntry));
     std::memcpy(bytes.data(), header.data(), sizeof(header));
@@ -2081,10 +2103,10 @@ void validate_pick_contributors([[maybe_unused]] const Engine& engine,
 #endif
 
 #if BBLITE_HAS_PICKING && BBLITE_HAS_SPLATS
-std::array<float, 3> encode_pick_id_to_color(std::uint32_t id) {
+std::array<float, 4> cloud_pick_color(std::uint32_t id) {
     const std::array<double, 3> color = upstream::encode_id_to_color(static_cast<double>(id));
     return {static_cast<float>(color[0]), static_cast<float>(color[1]),
-            static_cast<float>(color[2])};
+            static_cast<float>(color[2]), 0.0f};
 }
 #endif
 
@@ -2121,7 +2143,7 @@ PickReadback decode_pick_readback(const std::uint8_t* staging, [[maybe_unused]] 
 int pick_mesh_projection(const Engine& engine, const MeshRecord& mesh) {
 #if BBLITE_VAT
     // The pin deliberately declines VAT before inspecting skeleton or morph.
-    if (mesh.has_vat)
+    if (mesh.vat)
         return -1;
 #endif
     const bool skeleton = mesh.skinned;
@@ -2147,12 +2169,12 @@ int pick_mesh_projection(const Engine& engine, const MeshRecord& mesh) {
 
 #if BBLITE_HAS_PBR_RENDERER && BBLITE_HAS_PICKING && BBLITE_VAT_PICKING
 int pick_vat_projection(const MeshRecord& mesh, bool thin) {
-    if (!mesh.has_vat)
+    if (!mesh.vat)
         return -1;
     // A thin candidate reads its clip params from the published storage,
     // else from the instance texture; with neither the pin draws it affine.
-    const bool instance_storage = mesh.vat.instance_storage.has_value();
-    if (thin && !instance_storage && mesh.vat.instance_texels == 0)
+    const bool instance_storage = mesh.vat->instance_storage.has_value();
+    if (thin && !instance_storage && mesh.vat->instance_texels == 0)
         return -1;
     for (std::size_t index = 0; index < upstream::pick_vat_variants.size(); ++index) {
         const auto& variant = upstream::pick_vat_variants[index];
@@ -2426,7 +2448,13 @@ bool geometry_depth_is_borrowed(const Engine& engine, std::size_t task) {
 }
 
 bool geometry_depth_is_sampled(const Engine& engine, std::size_t task) {
-    return geometry_depth_read(engine, task, false);
+    // The pin refuses a multisampled depth where the pyramid reads it.
+    return geometry_depth_read(engine, task, false) ||
+           (engine.frame_tasks[task].geometry.samples == 1 &&
+            std::any_of(engine.frame_tasks.begin(), engine.frame_tasks.end(),
+                        [](const FrameTaskRecord& record) {
+                            return record.kind == FrameTaskKind::depth_pyramid;
+                        }));
 }
 
 const EffectTextureSlot& effect_texture_slot(const EffectWrapperRecord& wrapper,
@@ -2449,6 +2477,18 @@ void require_effect_uniform_size(const EffectWrapperRecord& wrapper, std::uint32
     throw std::runtime_error("Effect uniforms carry " + std::to_string(bytes) +
                              " bytes where the declared block takes " +
                              std::to_string(uniform_bytes) + ".");
+}
+
+std::pair<std::uint32_t, std::uint32_t> render_target_extent(const Engine& engine,
+                                                             RenderTargetHandle target) {
+    const RenderTargetRecord& record = handle_at(engine.render_targets, target);
+    if (record.scale_source.value == invalid_handle)
+        return surface_target_extent(engine, record,
+                                     static_cast<std::uint32_t>(engine.options.width),
+                                     static_cast<std::uint32_t>(engine.options.height));
+    const auto [width, height] = render_target_extent(engine, record.scale_source);
+    const ScaledExtents scaled = scaled_target_extents(record, width, height);
+    return {scaled.width, scaled.height};
 }
 
 ScaledExtents scaled_target_extents(const RenderTargetRecord& record, std::uint32_t source_width,
@@ -2631,32 +2671,37 @@ void require_geometry_target_count(const GeometryTargetClasses& classes,
 }
 
 #if BBLITE_PINNED_BACKGROUNDS
-PinnedBackgroundDraws select_pinned_backgrounds(const FrameOptions& options,
-                                                const EnvironmentState& environment) {
+std::vector<upstream::PinnedBackgroundArmKind>
+select_pinned_backgrounds(const FrameOptions& options, const SceneBackground& background) {
     using Kind = upstream::PinnedBackgroundArmKind;
-    PinnedBackgroundDraws draws;
-    const bool background = options.background_enabled(environment);
-    if (background && environment.has_solid_skybox)
-        draws.solid = Kind::solid_skybox;
-    if (options.skybox_enabled(environment)) {
-        draws.environment = environment.skybox_uses_environment ? Kind::hdr_skybox
-                            : environment.enable_noise          ? Kind::dds_skybox
-                                                                : Kind::dds_skybox_no_dither;
+    std::vector<Kind> kinds;
+    if (options.skyboxes_enabled()) {
+        if (background.has_solid_skybox)
+            kinds.push_back(Kind::solid_skybox);
+        if (background.has_skybox)
+            kinds.push_back(background.skybox_environment ? Kind::hdr_skybox
+                            : background.enable_noise     ? Kind::dds_skybox
+                                                          : Kind::dds_skybox_no_dither);
+        if (background.has_image_skybox)
+            kinds.push_back(Kind::image_skybox);
     }
-    if (background && environment.has_image_skybox)
-        draws.image = Kind::image_skybox;
-    if (options.ground_enabled(environment))
-        draws.ground = environment.enable_noise ? Kind::ground_dither : Kind::ground;
-    return draws;
+    if (background.has_ground && options.ground_enabled())
+        kinds.push_back(background.enable_noise ? Kind::ground_dither : Kind::ground);
+    return kinds;
 }
 
-std::vector<PinnedBackgroundArmBuffers>
-pinned_background_arm_buffers(const PinnedBackgroundDraws& draws, const Scene& scene) {
+std::vector<PinnedBackgroundArmBuffers> pinned_background_arm_buffers(const FrameOptions& options,
+                                                                      const Scene& scene) {
     std::vector<PinnedBackgroundArmBuffers> arms;
-    draws.for_each([&](upstream::PinnedBackgroundArmKind kind) {
-        arms.push_back({kind, upstream::pinned_background_buffers(
-                                  upstream::pinned_background_arm(kind), scene)});
-    });
+    for (const std::shared_ptr<const SceneBackground>& background : scene.state->backgrounds) {
+        if (!background->uploaded())
+            continue;
+        for (const upstream::PinnedBackgroundArmKind kind :
+             select_pinned_backgrounds(options, *background))
+            arms.push_back({kind, background,
+                            upstream::pinned_background_buffers(
+                                upstream::pinned_background_arm(kind), *background)});
+    }
     return arms;
 }
 #endif
@@ -2732,7 +2777,7 @@ bool block_is_shared_scene_matrix(const upstream::ShaderVariantStageBlock& block
 
 std::array<float, 4> shader_camera_position(const Scene& scene, const Engine& engine,
                                             const CameraRecord& camera) {
-    const Vec3d eye = upstream::arc_rotate_eye_position(camera);
+    const Vec3d eye = upstream::camera_position(camera);
 #if BBLITE_FLOATING_ORIGIN
     const Vec3d origin = floating_origin_offset(scene, engine);
     return {static_cast<float>(eye.x - origin.x), static_cast<float>(eye.y - origin.y),
@@ -2918,6 +2963,252 @@ void shader_stage_block_floats(const upstream::ShaderVariantStageBlock& block,
 
 } // namespace bbl::pal
 
+// ---------------------------------------------------------------------------
+// Volumetric fog (pal_gpu_volumetric_fog.hpp)
+
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+namespace bbl {
+void validate_volumetric_fog_part(Engine& engine, const VolumetricFogRecord& fog,
+                                  VolumetricFogPart part) {
+    ensure_canvas_box(engine);
+    RenderTargetRecord surface;
+    if (const std::shared_ptr<SceneState> scene = fog.scene.lock())
+        surface.surface_canvas = scene->surface_canvas;
+    const auto [width, height] = pal::surface_target_extent(
+        engine, surface, static_cast<std::uint32_t>(engine.options.width),
+        static_cast<std::uint32_t>(engine.options.height));
+    pal::check_volumetric_fog_part(engine, fog, part, width, height);
+}
+} // namespace bbl
+#endif
+
+// ---------------------------------------------------------------------------
+// Screen-space reflections (pal_gpu_ssr.hpp)
+
+#if BBLITE_HAS_SSR
+namespace bbl {
+namespace {
+
+std::string_view ssr_format_name(TextureFormatClass format) {
+    switch (format) {
+    case TextureFormatClass::rgba8_unorm:
+        return "rgba8unorm";
+    case TextureFormatClass::r8_unorm:
+        return "r8unorm";
+    case TextureFormatClass::r16_float:
+        return "r16float";
+    case TextureFormatClass::rg16_float:
+        return "rg16float";
+    case TextureFormatClass::r32_float:
+        return "r32float";
+    case TextureFormatClass::rgba16_float:
+        return "rgba16float";
+    }
+    return {};
+}
+
+/** The target a texture reference names; none for a geometry task's own attachment. */
+RenderTargetHandle ssr_input_target(const Engine& engine, const RenderTextureRef& texture) {
+    switch (texture.source) {
+    case RenderTextureSource::render_target:
+        return texture.target;
+    case RenderTextureSource::geometry_output:
+        return handle_at(engine.frame_tasks, texture.task).geometry.target;
+    case RenderTextureSource::geometry:
+        return {};
+    default:
+        throw std::runtime_error(
+            "An SSR input is a render target or a geometry renderer's colour attachment.");
+    }
+}
+
+/** An input's `_descriptor`. */
+upstream::SsrInput ssr_input_descriptor(const Engine& engine, const RenderTextureRef& texture) {
+    upstream::SsrInput input;
+    const RenderTargetHandle target = ssr_input_target(engine, texture);
+    if (target.value == invalid_handle) {
+        const auto& attachments = handle_at(engine.frame_tasks, texture.task).geometry.attachments;
+        const auto found = std::find_if(attachments.begin(), attachments.end(),
+                                        [&](const GeometryTextureDescription& description) {
+                                            return description.type == texture.geometry_type;
+                                        });
+        if (found == attachments.end())
+            throw std::runtime_error("Geometry source attachment was not requested.");
+        input.format = ssr_format_name(pal::geometry_format_class(*found));
+        return input;
+    }
+    // A released slot keeps its descriptor; a reused one is another target's.
+    const RenderTargetRecord& record = engine.render_targets.at(target.value);
+    input.samples = static_cast<double>(record.samples);
+    if (record.has_color && !record.swapchain && record.has_format)
+        input.format = ssr_format_name(record.format);
+    return input;
+}
+
+/**
+ * An input with its texture as the canvas's present size builds it. A geometry
+ * task's attachments follow its scene's surface, as a canvas-sized target does.
+ */
+template <class Built>
+upstream::SsrInput ssr_input(const Engine& engine, const SceneState* scene,
+                             const RenderTextureRef& texture, Built&& built) {
+    upstream::SsrInput input = ssr_input_descriptor(engine, texture);
+    const RenderTargetHandle target = ssr_input_target(engine, texture);
+    input.built = built(texture, target);
+    if (!input.built)
+        return input;
+    std::pair<std::uint32_t, std::uint32_t> extent;
+    if (target.value == invalid_handle) {
+        RenderTargetRecord surface;
+        if (scene)
+            surface.surface_canvas = scene->surface_canvas;
+        extent = pal::surface_target_extent(engine, surface,
+                                            static_cast<std::uint32_t>(engine.options.width),
+                                            static_cast<std::uint32_t>(engine.options.height));
+    } else {
+        extent = pal::render_target_extent(engine, target);
+        if (handle_at(engine.render_targets, target).mipmapped)
+            input.mips = pal::render_target_mip_level_count(extent.first, extent.second);
+    }
+    input.width = extent.first;
+    input.height = extent.second;
+    return input;
+}
+
+template <class Built>
+upstream::SsrInputs ssr_inputs(const Engine& engine, const FrameTaskRecord& task, Built&& built) {
+    const SceneState* scene = task.source_scene.get();
+    const SsrTaskOptions& options = task.ssr;
+    const DepthPyramidRecord& pyramid = handle_at(engine.depth_pyramids, options.depth_pyramid);
+    return {.source = ssr_input(engine, scene, options.source_texture, built),
+            .normal = ssr_input(engine, scene, options.normal_texture, built),
+            .reflectivity = ssr_input(engine, scene, options.reflectivity_texture, built),
+            .pyramid_format =
+                pyramid.reduce == DepthPyramidReduce::nearest_farthest ? "rg32float" : "r32float",
+            .pyramid_width = static_cast<double>(pyramid.width),
+            .pyramid_height = static_cast<double>(pyramid.height),
+            .pyramid_built = pyramid.built};
+}
+
+void validate_ssr_controls(const Engine& engine, const SsrTaskOptions& options) {
+    upstream::validate_ssr_controls(options, handle_at(engine.cameras, options.camera).viewport);
+}
+
+/** `prepare()` of either task: its inputs, and the reduced resolution's scale. */
+template <class Built>
+void validate_ssr_inputs(const Engine& engine, const FrameTaskRecord& task, bool tracing,
+                         Built&& built) {
+    if (task.kind == FrameTaskKind::ssr) {
+        validate_ssr_controls(engine, task.ssr);
+        upstream::validate_ssr_live_inputs(task.ssr, tracing, ssr_inputs(engine, task, built));
+        static_cast<void>(upstream::ssr_resolution_scale(task.ssr));
+        return;
+    }
+    const FrameTaskRecord& reflections =
+        handle_at(engine.frame_tasks, task.ssr_composite.reflections_task);
+    const auto input = [&](const RenderTextureRef& texture) {
+        return ssr_input(engine, reflections.source_scene.get(), texture, built);
+    };
+    RenderTextureRef output;
+    output.target = reflections.ssr.output_target;
+    const upstream::SsrInput color = input(task.ssr_composite.color_texture);
+    upstream::validate_ssr_composite_inputs(
+        task.ssr_composite, color,
+        {color, input(task.ssr_composite.specular_texture), input(reflections.ssr.normal_texture),
+         input(reflections.ssr.reflectivity_texture), input(output)});
+}
+
+/** The colour target both tasks write, at `source`'s extent. */
+RenderTargetHandle create_ssr_output(Engine& engine, const RenderTextureRef& source) {
+    RenderTargetOptions output;
+    output.format = TextureFormatClass::rgba16_float;
+    output.has_format = true;
+    output.scale_source = source.target;
+    return create_render_target(engine, output);
+}
+
+} // namespace
+
+TaskHandle create_ssr_task(Engine& engine, Scene& scene, SsrTaskOptions options) {
+    FrameTaskRecord task;
+    task.kind = FrameTaskKind::ssr;
+    task.source_scene = scene.state;
+    validate_ssr_controls(engine, options);
+    task.ssr = std::move(options);
+    const auto unbuilt = [](const RenderTextureRef&, RenderTargetHandle) { return false; };
+    upstream::validate_ssr_descriptors(task.ssr, ssr_inputs(engine, task, unbuilt));
+    task.ssr.output_target = create_ssr_output(engine, task.ssr.source_texture);
+    return append_frame_task(engine, std::move(task));
+}
+
+TaskHandle create_ssr_composite_task(Engine& engine, Scene&, SsrCompositeTaskOptions options) {
+    upstream::validate_ssr_composite_descriptors(
+        options, ssr_input_descriptor(engine, options.color_texture),
+        ssr_input_descriptor(engine, options.specular_texture));
+    options.output_target = create_ssr_output(engine, options.color_texture);
+    FrameTaskRecord task;
+    task.kind = FrameTaskKind::ssr_composite;
+    task.ssr_composite = std::move(options);
+    return append_frame_task(engine, std::move(task));
+}
+
+void record_ssr_inputs(Engine& engine, const Scene& scene, TaskHandle handle) {
+    ensure_canvas_box(engine);
+    // Whether `builds` accepts a task recorded before this one: one of a
+    // registered scene's, or an earlier one of this scene's.
+    const auto recorded = [&](const auto& builds) {
+        const auto any = [&](const std::vector<TaskHandle>& tasks) {
+            for (const TaskHandle each : tasks) {
+                if (each == handle)
+                    return false;
+                if (builds(each, handle_at(engine.frame_tasks, each)))
+                    return true;
+            }
+            return false;
+        };
+        return any(scene.frame_passes()) ||
+               std::any_of(engine.scenes().begin(), engine.scenes().end(),
+                           [&](const auto& other) { return other && any(other->frame_passes()); });
+    };
+    const auto built = [&](const RenderTextureRef& texture, RenderTargetHandle target) {
+        if (target.value == invalid_handle)
+            return recorded(
+                [&](TaskHandle each, const FrameTaskRecord&) { return each == texture.task; });
+        const RenderTargetRecord* record = handle_find(engine.render_targets, target);
+        if (!record || record->retired)
+            return false;
+        if (record->swapchain || record->allocation != TargetAllocation::record)
+            return render_target_allocated(*record);
+        return recorded([&](TaskHandle, const FrameTaskRecord& task) {
+            if (task.kind == FrameTaskKind::render && task.render.shared_target)
+                return false;
+            bool written = false;
+            pal::visit_task_targets(
+                task, [](RenderTargetHandle) {},
+                [&](RenderTargetHandle each) { written = written || each == target; });
+            return written;
+        });
+    };
+    validate_ssr_inputs(engine, handle_at(engine.frame_tasks, handle), false, built);
+}
+
+void pal::validate_ssr_frame(Engine& engine, const FrameTaskRecord& task) {
+    ensure_canvas_box(engine);
+    if (task.kind == FrameTaskKind::ssr_composite)
+        upstream::validate_ssr_composite_strength(task.ssr_composite);
+    validate_ssr_inputs(engine, task, task.ssr.enabled,
+                        [&](const RenderTextureRef& texture, RenderTargetHandle target) {
+                            if (target.value == invalid_handle)
+                                return handle_find(engine.frame_tasks, texture.task) != nullptr;
+                            const RenderTargetRecord* record =
+                                handle_find(engine.render_targets, target);
+                            return record && render_target_allocated(*record);
+                        });
+}
+
+} // namespace bbl
+#endif
+
 #if BBLITE_PBR_VARIANTS > 0
 namespace bbl {
 std::uint32_t pinned_pbr_material_features(const Engine& engine, MaterialHandle material) {
@@ -2942,12 +3233,9 @@ std::uint32_t pinned_pbr_material_features(const Engine&, MaterialHandle) {
 
 #if BBLITE_HAS_PBR_RENDERER && BBLITE_THIN_INSTANCES
 namespace bbl {
-void upload_thin_instance_matrices(Engine& engine, MeshHandle mesh, const js::F32Array& matrices,
-                                   double count) {
-    const auto& pool = thin_instance_data(handle_at(engine.meshes, mesh).thin_instances);
-    pal::source_gpu_device(engine).write_buffer(pool.gpu_buffer, 0.0, matrices.buffer(),
-                                                static_cast<double>(matrices.byte_offset()),
-                                                count * 64.0);
+void write_gpu_buffer(Engine& engine, const GpuBufferWrite& write) {
+    pal::source_gpu_device(engine).write_buffer(write.buffer, write.buffer_offset, write.data,
+                                                write.data_offset, write.size);
 }
 } // namespace bbl
 #endif

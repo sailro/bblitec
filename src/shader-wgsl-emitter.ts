@@ -1,18 +1,9 @@
 import {
     emitShaderWgslPrelude,
-    shaderSamplerName,
-    shaderVertexInputStruct,
+    type ShaderTextureBinding,
     type ShaderWgslPreludeSpec,
 } from "./shader-material-programs.js";
 import type { CompiledBlendState } from "./compiler/types.js";
-import { GPU_VERTEX_ATTRIBUTES } from "./gpu-vertex-attributes.js";
-import {
-    composeInstanceCull,
-    planInstanceStage,
-    type InstanceRecordSource,
-    type InstanceStageGlobal,
-    type InstanceStagePlan,
-} from "./shader-instance-stage.js";
 import {
     declaredLocalNames,
     expressionSome,
@@ -20,9 +11,7 @@ import {
     mapShaderExpression,
     mapShaderModule,
     mapShaderStatements,
-    reflectWgslModule,
     rootPathName,
-    shaderInstanceLanes,
     shaderSystemUniformType,
     statementExpressions,
     statementSome,
@@ -236,11 +225,8 @@ function emitSimpleStatement(statement: ShaderStatement): string {
     }
 }
 
-export function emitWgslStatements(
-    statements: ShaderStatement[],
-    indent = "    ",
-): string {
-    return emitStatements(statements, indent).join("\n");
+export function emitWgslStatements(statements: ShaderStatement[]): string {
+    return emitStatements(statements, "    ").join("\n");
 }
 
 export function emitWgslFunction(fn: ShaderFunction): string {
@@ -301,14 +287,14 @@ function emitEntryPoint(entry: ShaderEntryPoint): string {
 }
 
 /** Emit a complete typed module without inventing or specializing bindings. */
-export function emitWgslModule(module: ShaderModule, helpers = ""): string {
+export function emitWgslModule(module: ShaderModule): string {
     return [
         ...module.structs.map(emitStruct),
         ...(module.bindings ?? []).map(
             (binding) =>
                 `@group(${binding.group}) @binding(${binding.binding}) var${binding.addressSpace ? `<${binding.addressSpace}>` : ""} ${binding.name}: ${binding.type};`,
         ),
-        helpers,
+        "",
         ...emitHelpers(module),
         emitEntryPoint(module.entryPoint),
         "",
@@ -1203,7 +1189,7 @@ function statementsHaveSideEffect(
 }
 
 /** True when the fragment stage writes `@builtin(frag_depth)`. */
-export function fragmentWritesDepth(fragment: ShaderModule): boolean {
+function fragmentWritesDepth(fragment: ShaderModule): boolean {
     const entry = fragment.entryPoint;
     if (
         entry.returnAttribute?.kind === "builtin" &&
@@ -5295,7 +5281,7 @@ export function fragmentModifiesDepthOrDiscards(
 }
 
 /** True when the fragment stage writes storage buffers/textures or atomics. */
-export function fragmentHasSideEffects(
+function fragmentHasSideEffects(
     fragment: ShaderModule,
     storageBuffers: readonly { name: string; fragment: boolean }[],
 ): boolean {
@@ -5316,17 +5302,21 @@ export function fragmentHasSideEffects(
 }
 
 /**
- * Strip fragment output channels that a custom additive blend state provably
+ * Strip fragment output channels that a custom blend state provably
  * multiplies by zero and never references through destination factors, so
  * Tint and DXC dead-code-eliminate unreachable lighting, shadow and texture
  * work (and `pruneUnusedVertexOutputs` drops now-unused vertex outputs).
+ * `alphaToCoverage` keeps the alpha: the coverage mask reads it before the
+ * blend does.
  */
 export function stripDeadBlendFragment(
     program: ShaderIrProgram,
     blend: CompiledBlendState | undefined,
+    alphaToCoverage: boolean,
 ): ShaderIrProgram {
     if (!blend) return program;
-    const [srcColor, dstColor, srcAlpha, dstAlpha] = blend;
+    const { srcFactor: srcColor, dstFactor: dstColor } = blend.color;
+    const { srcFactor: srcAlpha, dstFactor: dstAlpha } = blend.alpha;
     const usesSrcColor = (factor: string): boolean =>
         factor === "src" || factor === "one-minus-src";
     const usesSrcAlpha = (factor: string): boolean =>
@@ -5339,6 +5329,7 @@ export function stripDeadBlendFragment(
         !usesSrcColor(srcAlpha) &&
         !usesSrcColor(dstAlpha);
     const alphaDead =
+        !alphaToCoverage &&
         srcAlpha === "zero" &&
         !usesSrcAlpha(srcColor) &&
         !usesSrcAlpha(dstColor) &&
@@ -7232,7 +7223,6 @@ function returnAfterDiscards(
 function nativeStage(
     program: ShaderIrProgram,
     stage: ShaderStage,
-    defineText: string,
     interstageFragment: ShaderModule = program.fragment,
 ): { module: ShaderModule; prelude: ShaderWgslPreludeSpec } {
     const block = program.reflection.uniformBlocks.find(
@@ -7254,6 +7244,7 @@ function nativeStage(
     const storageNames = program.reflection.storageBuffers.map(
         ({ name }) => name,
     );
+    const { defineText } = program.prelude;
     const reservedText = [
         defineText,
         ...program.reflection.samplerDeclarations.map(({ name }) => name),
@@ -7307,11 +7298,7 @@ function nativeStage(
         samplers: {
             group: resourceGroup,
             firstBinding: 0,
-            declarations:
-                program.reflection.samplers.length > 0
-                    ? program.reflection.samplerDeclarations
-                    : [],
-            externalAs2d: true,
+            declarations: nativeTextures(program),
         },
         storageBuffers: {
             group: resourceGroup,
@@ -7320,7 +7307,6 @@ function nativeStage(
                 (buffer) => buffer[stage],
             ),
         },
-        storageBeforeSamplers: true,
         defineText,
         ...(stage === "vertex"
             ? { vertexAttributes: program.reflection.attributes }
@@ -7329,8 +7315,17 @@ function nativeStage(
     return { module, prelude: preludeSpec };
 }
 
-const nativeWgslHeader =
-    "// Native-specialized WGSL generated from the bblitec typed shader IR.";
+/**
+ * The pin's texture/sampler pairs, with an external texture bound as a plain
+ * `texture_2d<f32>` over its baked RGBA8 video frame.
+ */
+function nativeTextures(program: ShaderIrProgram): ShaderTextureBinding[] {
+    return program.prelude.textures.map((texture) =>
+        texture.textureType === "texture_external"
+            ? { ...texture, textureType: "texture_2d<f32>" }
+            : texture,
+    );
+}
 
 function emitNativeModule(
     prelude: ShaderWgslPreludeSpec,
@@ -7343,7 +7338,7 @@ function emitNativeModule(
         stage,
     };
     return [
-        nativeWgslHeader,
+        "// Native-specialized WGSL generated from the bblitec typed shader IR.",
         ...emitShaderWgslPrelude(prelude),
         ...module.structs.map((structure) => `${emitStruct(structure)};`),
         "",
@@ -7356,292 +7351,19 @@ function emitNativeModule(
 export function emitNativeWgslProgram(
     program: ShaderIrProgram,
     stage: ShaderStage,
-    /**
-     * The `const` lines the pin's own prelude writes for this program's
-     * defines (`pinnedShaderDefineText`). They are the one part of the
-     * prelude this port does not re-address: a `const` needs no SDL
-     * binding or location, so the pin's text is spliced unchanged, in the
-     * pin's own position — after the uniform blocks, before `VertexInput`.
-     */
-    defineText = "",
 ): string {
-    const { module, prelude } = nativeStage(program, stage, defineText);
+    const { module, prelude } = nativeStage(program, stage);
     return emitNativeModule(prelude, module, stage);
 }
 
 /** A discard-free specialization's fragment stage, under its discarding fragment's interstage plan. */
 export function emitNativeNoDiscardFragment(
     specialization: NoDiscardSpecialization,
-    defineText = "",
 ): string {
     const { module, prelude } = nativeStage(
         specialization.program,
         "fragment",
-        defineText,
         specialization.discardingFragment,
     );
     return emitNativeModule(prelude, module, "fragment");
-}
-
-/**
- * Where the instance stage's own resources sit in the compute module, in the
- * bind group the cull module leaves free. A compute stage's compiled slots
- * carry no names, so each binding states what it is by its number: the
- * program's vertex uniform block, the payload records, then the program's
- * declared samplers and storage buffers in declaration order.
- */
-export interface InstanceStageBindings {
-    group: number;
-    uniformBlock: number;
-    records: number;
-    /** The texture of declared sampler `n` is at `firstSampler + 2n`, its sampler one after. */
-    firstSampler: number;
-    /** Declared storage buffer `m` is at `firstStorage + m`. */
-    firstStorage: number;
-}
-
-/** What SDL_GPU binds to one compute stage, by resource class. */
-const computeStageLimits = {
-    samplers: 16,
-    readOnlyBuffers: 8,
-    writableBuffers: 8,
-    uniformBuffers: 4,
-} as const;
-
-/** A program's instanced vertex stage, split for the instance cull pass. */
-export interface NativeInstanceStage {
-    /** The staged vertex stage: the program's, reading the payload records. */
-    vertex: string;
-    /** The cull module, its entry extended to run the instance stage. */
-    compute: string;
-    computeEntryPoint: string;
-    /** Whether the cull entry copies the instances' colour records. */
-    colors: boolean;
-    /** The locations the staged vertex stage declares: the program's, then the payload's. */
-    attributeLocations: number[];
-    bindings: InstanceStageBindings;
-    plan: InstanceStagePlan;
-}
-
-/**
- * Splits a thin-instance program's vertex stage into the instance stage a
- * cull pass runs and the staged vertex stage that reads its payload, or says
- * why the program keeps its one vertex stage. `cullSource` yields the pinned
- * cull module for instances with or without colour records.
- */
-export function emitNativeInstanceStage(
-    program: ShaderIrProgram,
-    defineText: string,
-    triangleList: boolean,
-    cullSource: (colors: boolean) => string,
-): NativeInstanceStage | { refusal: string } {
-    const { attributes } = program.reflection;
-    const lanes = shaderInstanceLanes.filter((lane) =>
-        attributes.some(
-            ({ name, location }) =>
-                name === lane.name && location === lane.location,
-        ),
-    );
-    if (lanes.length === 0)
-        return { refusal: "the program draws no thin instances" };
-    const { module, prelude } = nativeStage(program, "vertex", defineText);
-    const [input] = module.entryPoint.parameters;
-    if (
-        input?.type !== shaderVertexInputStruct ||
-        module.structs.some(({ name }) => name === shaderVertexInputStruct)
-    )
-        return {
-            refusal: "the entry does not take the prelude's vertex input",
-        };
-    const globals = new Map<string, InstanceStageGlobal>();
-    for (const block of prelude.uniformBlocks)
-        globals.set(block.varName, {
-            kind: "uniform",
-            members: new Map(
-                block.fields.map(({ name, type }) => [name, type]),
-            ),
-        });
-    for (const declaration of prelude.samplers?.declarations ?? []) {
-        globals.set(declaration.name, {
-            kind: "texture",
-            sampled:
-                declaration.comparison || declaration.sampleType === "depth"
-                    ? "f32"
-                    : "vec4<f32>",
-        });
-        globals.set(shaderSamplerName(declaration.name), { kind: "sampler" });
-    }
-    for (const buffer of prelude.storageBuffers?.buffers ?? [])
-        globals.set(buffer.name, { kind: "storage", type: buffer.type });
-    const defines = reflectWgslModule(defineText).declarations.flatMap(
-        (declaration) => (declaration.kind === "const" ? [declaration] : []),
-    );
-    for (const { name, type } of defines)
-        globals.set(name, {
-            kind: "constant",
-            ...(type ? { type: type.text } : {}),
-        });
-    const planned = planInstanceStage({
-        module: {
-            ...module,
-            structs: [
-                {
-                    name: shaderVertexInputStruct,
-                    members: attributes.map(({ name, location, type }) => ({
-                        name,
-                        type,
-                        attribute: { kind: "location", value: location },
-                    })),
-                },
-                ...module.structs,
-            ],
-        },
-        instanceAttributes: new Set(lanes.map(({ name }) => name)),
-        globals,
-        triangleList,
-        attributeCount: attributes.length,
-        reservedLocations: [
-            ...Object.values(GPU_VERTEX_ATTRIBUTES),
-            ...shaderInstanceLanes,
-        ].map(({ location }) => location),
-    });
-    if (planned.refusal !== undefined) return planned;
-    const { plan } = planned;
-    const colors = lanes.some(({ record }) => record === "color");
-    const cull = composeInstanceCull(
-        cullSource(colors),
-        plan,
-        new Map(
-            lanes.map(
-                ({ name, record, column }): [string, InstanceRecordSource] => [
-                    name,
-                    record === "matrix" ? { record, column } : { record },
-                ],
-            ),
-        ),
-        colors,
-    );
-    if (cull.refusal !== undefined) return cull;
-    const stageStructs = module.structs.filter(
-        ({ name }) => name !== module.entryPoint.returnType,
-    );
-    const stageNames = new Set([
-        ...globals.keys(),
-        // The cull entry declares every buffer, the fragment stage's included.
-        ...program.reflection.storageBuffers.map(({ name }) => name),
-        ...prelude.uniformBlocks.map(({ structName }) => structName),
-        ...stageStructs.map(({ name }) => name),
-        ...(module.constants ?? []).map(({ name }) => name),
-        ...plan.stageFunctions.map(({ name }) => name),
-        plan.stageFunction.name,
-        plan.stageInput.name,
-        plan.stageResult.name,
-        plan.recordsName,
-        plan.entryName,
-    ]);
-    const shared = cull.entry.names.find((name) => stageNames.has(name));
-    if (shared !== undefined)
-        return {
-            refusal: `the program and the cull module both declare '${shared}'`,
-        };
-    const reads = (kind: InstanceStageGlobal["kind"]): number =>
-        plan.stageGlobals.filter((name) => globals.get(name)?.kind === kind)
-            .length;
-    const bound = {
-        samplers: reads("texture"),
-        readOnlyBuffers: cull.entry.buffers.readOnly + reads("storage"),
-        writableBuffers: cull.entry.buffers.writable + 1,
-        uniformBuffers: cull.entry.buffers.uniform + reads("uniform"),
-    };
-    for (const resource of [
-        "samplers",
-        "readOnlyBuffers",
-        "writableBuffers",
-        "uniformBuffers",
-    ] as const)
-        if (bound[resource] > computeStageLimits[resource])
-            return {
-                refusal: `the cull entry would bind ${bound[resource]} ${resource}; a compute stage binds at most ${computeStageLimits[resource]}`,
-            };
-    const samplers = program.reflection.samplerDeclarations;
-    const bindings: InstanceStageBindings = {
-        group: cull.entry.freeGroup,
-        uniformBlock: 0,
-        records: 1,
-        firstSampler: 2,
-        firstStorage: 2 + samplers.length * 2,
-    };
-    const vertex = emitNativeModule(
-        {
-            ...prelude,
-            vertexAttributes: [
-                ...attributes,
-                ...plan.payloadMembers.map((name, record) => ({
-                    name,
-                    location: plan.payloadLocations[record]!,
-                    type: "vec4<f32>",
-                })),
-            ],
-        },
-        {
-            ...module,
-            functions: plan.vertexFunctions,
-            entryPoint: {
-                ...module.entryPoint,
-                statements: plan.vertexStatements,
-            },
-        },
-        "vertex",
-    );
-    const compute = [
-        nativeWgslHeader,
-        cull.entry.declarations,
-        ...emitShaderWgslPrelude({
-            uniformBlocks: prelude.uniformBlocks.map((block) => ({
-                ...block,
-                group: bindings.group,
-                binding: bindings.uniformBlock,
-            })),
-            samplers: {
-                group: bindings.group,
-                firstBinding: bindings.firstSampler,
-                declarations: samplers,
-                externalAs2d: true,
-            },
-            // Every declared buffer, so a binding is its declaration index.
-            storageBuffers: {
-                group: bindings.group,
-                firstBinding: bindings.firstStorage,
-                buffers: program.reflection.storageBuffers,
-            },
-            storageBeforeSamplers: true,
-            defineText,
-        }),
-        `@group(${bindings.group}) @binding(${bindings.records}) var<storage, read_write> ${plan.recordsName}: array<vec4<f32>>;`,
-        ...[...stageStructs, plan.stageInput, plan.stageResult].map(
-            (structure) => `${emitStruct(structure)};`,
-        ),
-        "",
-        ...emitHelpers({
-            ...module,
-            functions: [...plan.stageFunctions, plan.stageFunction],
-        }),
-        `@compute @workgroup_size(${cull.entry.workgroupSize.join(", ")})`,
-        `fn ${plan.entryName}(${cull.entry.parameters}) {`,
-        ...emitStatements(cull.entry.statements, "    "),
-        "}",
-        "",
-    ].join("\n");
-    return {
-        vertex,
-        compute,
-        computeEntryPoint: plan.entryName,
-        colors,
-        attributeLocations: [
-            ...attributes.map(({ location }) => location),
-            ...plan.payloadLocations,
-        ],
-        bindings,
-        plan,
-    };
 }

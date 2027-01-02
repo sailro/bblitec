@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
+import { withBrowserPage } from "../src/browser-harness.js";
 import { compileIrSource } from "../src/ir/compile.js";
 import { sharedPinnedContext } from "../src/lowering/context.js";
 import {
     AUDIO_LIBRARY_ROOTS,
     staticSoundLibraryHeader,
 } from "../src/lowering/static-sound-library.js";
+import { htmlPageServer } from "./html-page-server.js";
 import {
     nativeFixtureLibrary,
     optionalNativeFixtureTools,
@@ -16,15 +18,16 @@ import {
 
 const skip = !optionalNativeFixtureTools() || !nativeFixtureLibrary("labsound");
 
-/** A mono 16-bit WAVE file at 48 kHz, of one level or a function of time. */
+/** A mono 16-bit WAVE file, of one level or a function of time. */
 function wave(
     seconds: number,
     level: number | ((time: number) => number),
+    rate = 48000,
 ): Buffer {
-    const frames = Math.round(seconds * 48000);
+    const frames = Math.round(seconds * rate);
     const data = Buffer.alloc(frames * 2);
     for (let index = 0; index < frames; index++) {
-        const value = typeof level === "number" ? level : level(index / 48000);
+        const value = typeof level === "number" ? level : level(index / rate);
         data.writeInt16LE(Math.round(value * 32767), index * 2);
     }
     const header = Buffer.alloc(44);
@@ -35,8 +38,8 @@ function wave(
     header.writeUInt32LE(16, 16);
     header.writeUInt16LE(1, 20);
     header.writeUInt16LE(1, 22);
-    header.writeUInt32LE(48000, 24);
-    header.writeUInt32LE(96000, 28);
+    header.writeUInt32LE(rate, 24);
+    header.writeUInt32LE(rate * 2, 28);
     header.writeUInt16LE(2, 32);
     header.writeUInt16LE(16, 34);
     header.write("data", 36);
@@ -114,6 +117,30 @@ test(
 );
 
 test(
+    "decoding a source above the context rate keeps only what that rate can hold",
+    { skip },
+    () => {
+        const tone = (frequency: number) => (time: number) =>
+            0.5 * Math.sin(2 * Math.PI * frequency * time);
+        const lines = capture("audio-decode-rate", {
+            // 30 kHz would fold to 18 kHz; 1 kHz passes whole.
+            "tone-30k.wav": wave(0.5, tone(30000), 96000),
+            "tone-1k.wav": wave(0.5, tone(1000), 96000),
+            "tone-1k-low.wav": wave(0.5, tone(1000), 44100),
+        });
+        const [folded, passed, raised] = lines.map((line) =>
+            printed(line, "decoded"),
+        );
+        assert.equal(folded![0], 24000);
+        assert.ok(folded![1]! < 0.001, `a 30 kHz tone left ${folded![1]}`);
+        assert.equal(passed![0], 24000);
+        assert.ok(Math.abs(passed![1]! - 0.5) < 0.002, `${passed![1]}`);
+        assert.equal(raised![0], 24000);
+        assert.ok(Math.abs(raised![1]! - 0.5) < 0.002, `${raised![1]}`);
+    },
+);
+
+test(
     "a capture recorder survives an idle context and inputs that all disconnect",
     { skip },
     () => {
@@ -129,12 +156,17 @@ test(
 );
 
 /** Runs a fixture over the captured LabSound graph alone. */
-function graphFixture(name: string, flags: readonly string[]): string {
+function graphFixture(
+    name: string,
+    flags: readonly string[],
+    args: readonly string[] = [],
+): string {
     const output = resolve("artifacts", name);
     mkdirSync(output, { recursive: true });
     return runLabSoundFixture({
         output,
         source: `test/fixtures/${name}.cpp`,
+        args,
         flags: [
             "/DBBLITE_HAS_AUDIO_BUFFER_SOURCE=1",
             "/DBBLITE_HAS_AUDIO_OSCILLATOR=1",
@@ -143,6 +175,215 @@ function graphFixture(name: string, flags: readonly string[]): string {
         ],
     });
 }
+
+/** A buffer source's start: seconds, `duration` null when absent. */
+interface SourceStart {
+    readonly when: number;
+    readonly offset: number;
+    readonly duration: number | null;
+    readonly loop: boolean;
+    readonly rate: number;
+    /** The buffer's sample rate. */
+    readonly sampleRate: number;
+}
+
+/** What Chrome's offline render plays of each start, and whether it ended. */
+async function browserSourceStarts(
+    starts: readonly SourceStart[],
+): Promise<readonly { ended: boolean; samples: readonly number[] }[]> {
+    return withBrowserPage(
+        htmlPageServer("<!doctype html>"),
+        { serverName: "audio source starts", headless: true },
+        async (page, origin) => {
+            await page.goto(origin);
+            return page.evaluate(
+                (rows) =>
+                    Promise.all(
+                        rows.map(async (row) => {
+                            const context = new OfflineAudioContext(
+                                1,
+                                2304,
+                                48000,
+                            );
+                            const buffer = context.createBuffer(
+                                1,
+                                960,
+                                row.sampleRate,
+                            );
+                            const channel = buffer.getChannelData(0);
+                            for (let i = 0; i < channel.length; i++)
+                                channel[i] = (i + 1) / 1024;
+                            const source = context.createBufferSource();
+                            source.buffer = buffer;
+                            source.loop = row.loop;
+                            source.playbackRate.value = row.rate;
+                            source.connect(context.destination);
+                            let ended = false;
+                            source.onended = () => (ended = true);
+                            source.start(
+                                row.when,
+                                row.offset,
+                                row.duration ?? undefined,
+                            );
+                            const pcm = await context.startRendering();
+                            await new Promise((done) => setTimeout(done, 50));
+                            return {
+                                ended,
+                                samples: [...pcm.getChannelData(0)],
+                            };
+                        }),
+                    ),
+                starts,
+            );
+        },
+    );
+}
+
+test(
+    "a buffer source plays the bounds, loop and start frame Chrome plays, and ends when it does",
+    { skip },
+    async () => {
+        const start = (row: Partial<SourceStart>): SourceStart => ({
+            when: 0,
+            offset: 0,
+            duration: null,
+            loop: false,
+            rate: 1,
+            sampleRate: 48000,
+            ...row,
+        });
+        const frames = (count: number) => count / 48000;
+        const starts = {
+            "a duration inside the buffer": start({
+                offset: frames(240),
+                duration: frames(240),
+            }),
+            "a duration past the end": start({
+                offset: frames(240),
+                duration: 1,
+            }),
+            "a duration past the end from the second half": start({
+                offset: frames(720),
+                duration: 1,
+            }),
+            "an endless duration": start({
+                offset: frames(240),
+                duration: 1e30,
+            }),
+            "an offset past the end": start({ offset: 1 }),
+            "no duration at all": start({ duration: 0 }),
+            "a loop from an offset": start({ offset: frames(480), loop: true }),
+            "a loop from past the end": start({ offset: 1, loop: true }),
+            "a start inside a quantum": start({ when: frames(200) }),
+            "a slowed start inside a quantum": start({
+                when: frames(200),
+                rate: 0.5,
+            }),
+            "a slowed duration": start({ duration: frames(500), rate: 0.75 }),
+            "a hurried loop": start({ loop: true, rate: 1.5 }),
+            "a loop held on its first frame": start({ loop: true, rate: 0 }),
+            "a rate past the highest": start({ loop: true, rate: 2000 }),
+            "a duration between two frames": start({
+                offset: frames(100.5),
+                duration: frames(300.3),
+            }),
+            "a slowed duration between two frames": start({
+                offset: frames(100.5),
+                duration: frames(300.3),
+                rate: 0.75,
+            }),
+            "a looped start between two frames": start({
+                when: frames(200.25),
+                loop: true,
+                rate: 1.5,
+            }),
+            "a start between two frames": start({ when: frames(200.25) }),
+            "a slowed start between two frames": start({
+                when: frames(200.25),
+                rate: 0.5,
+            }),
+            "a start between two frames, backwards": start({
+                when: frames(200.25),
+                offset: frames(240),
+                rate: -1,
+            }),
+            "a duration started between two frames": start({
+                when: frames(200.25),
+                duration: frames(10.6),
+                rate: 0.5,
+            }),
+            "a duration, backwards": start({
+                offset: frames(240),
+                duration: frames(100),
+                rate: -1,
+            }),
+            // At, below and above the source's own rate, backwards too.
+            ...Object.fromEntries(
+                [
+                    1, 0.005, 0.5, 0.75, 1.0005, 1.5, 2, 3.7, 900, -0.5, -1,
+                    -1.5,
+                ].flatMap((rate) =>
+                    [0, 240, 100.5, 959.7, 960].flatMap((offset) =>
+                        [false, true].map((loop) => [
+                            `rate ${rate} from frame ${offset}${loop ? ", looped" : ""}`,
+                            start({ offset: frames(offset), loop, rate }),
+                        ]),
+                    ),
+                ),
+            ),
+            ...Object.fromEntries(
+                [
+                    [44100, 1],
+                    [44100, 0.5],
+                    [24000, 2],
+                    [96000, 1],
+                ].map(([sampleRate, rate]) => [
+                    `rate ${rate} of a ${sampleRate} Hz buffer`,
+                    start({
+                        offset: 100.5 / sampleRate!,
+                        rate: rate!,
+                        sampleRate: sampleRate!,
+                    }),
+                ]),
+            ),
+        };
+        const expected = await browserSourceStarts(Object.values(starts));
+        const actual = graphFixture(
+            "audio-source-bounds-check",
+            [],
+            Object.values(starts).flatMap((row) => [
+                String(row.when),
+                String(row.offset),
+                row.duration === null ? "-" : String(row.duration),
+                row.loop ? "1" : "0",
+                String(row.rate),
+                String(row.sampleRate),
+            ]),
+        )
+            .trimEnd()
+            .split(/\r?\n/)
+            .map((line) => line.split(" ").map(Number));
+        const differences = Object.keys(starts).flatMap((name, index) => {
+            const [ended, ...samples] = actual[index]!;
+            const reference = expected[index]!;
+            const at = samples.findIndex(
+                (value, frame) =>
+                    Math.abs(value - reference.samples[frame]!) > 1e-5,
+            );
+            return [
+                ...(at < 0
+                    ? []
+                    : [
+                          `${name}: frame ${at} is ${samples[at]}, Chrome's ${reference.samples[at]}`,
+                      ]),
+                ...(Boolean(ended) === reference.ended
+                    ? []
+                    : [`${name}: ended ${ended}, Chrome's ${reference.ended}`]),
+            ];
+        });
+        assert.deepEqual(differences, []);
+    },
+);
 
 test(
     "a packaged static sound plays, ramps, stops and disposes in a LabSound capture",

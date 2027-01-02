@@ -285,7 +285,7 @@ const DOCUMENT = JSON.stringify({
 test("the record model lowers dynamic values, views, spreads, iteration and literal methods as the pin runs them", async (t) => {
     const header = lowered(SOURCE);
     // Callbacks are inline lambdas; a literal's method closes over `this`.
-    assert.match(header, /bbl::pinned::array_map<double>\([^]*\[&\]\(/);
+    assert.match(header, /bbl::js::array_map<double>\([^]*\[&\]\(/);
     assert.match(header, /->self->retired/);
     const javascript = ts.transpileModule(SOURCE, {
         compilerOptions: {
@@ -356,10 +356,10 @@ test("the record model refuses what its dynamic values, spreads and keys cannot 
         "...(flag ? { flag: true } : {}), ...(Kind.Large as unknown as object) };",
         /spread of/,
     );
-    // A tuple of two element types.
+    // A tuple of no fixed length.
     refuses(
         "const delta: [number, number, number] = [3, 4, 12];",
-        'const delta: [number, number, number] = [3, 4, 12];\n    const mixed: [number, string] = [1, "a"];\n    void mixed;',
-        /tuples are admitted over numbers or one element type/,
+        'const delta: [number, number, number] = [3, 4, 12];\n    const mixed: [number, ...string[]] = [1, "a"];\n    void mixed;',
+        /tuples are admitted over a fixed list of elements/,
     );
 });

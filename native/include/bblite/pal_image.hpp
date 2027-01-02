@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bblite/little_endian.hpp>
 #include <bblite/js_data.hpp>
 
 #include <algorithm>
@@ -44,15 +45,6 @@ inline constexpr std::uint32_t max_header_image_side = 65536;
                                                    std::size_t at, std::size_t count) {
     std::uint32_t value = 0;
     for (std::size_t index = 0; index < count; ++index)
-        value = (value << 8) | static_cast<std::uint32_t>(bytes[at + index]);
-    return value;
-}
-
-/** `count` bytes at `at`, least significant first; the caller checked the range. */
-[[nodiscard]] inline std::uint32_t read_little_endian(std::span<const std::uint8_t> bytes,
-                                                      std::size_t at, std::size_t count) {
-    std::uint32_t value = 0;
-    for (std::size_t index = count; index-- > 0;)
         value = (value << 8) | static_cast<std::uint32_t>(bytes[at + index]);
     return value;
 }
@@ -257,15 +249,17 @@ inline DecodedImage decode_image(const js::ArrayBuffer& buffer) {
     return decode_image(std::span<const std::uint8_t>{buffer.data(), buffer.byte_length()});
 }
 
-inline void premultiply_image_alpha(DecodedImage& image) {
-    for (std::size_t index = 0; index + 3 < image.rgba.size(); index += 4) {
-        const std::uint32_t alpha = image.rgba[index + 3];
+/** Premultiplies straight RGBA8 pixels in place, rounding to nearest as Chromium does. */
+inline void premultiply_image_alpha(std::span<std::uint8_t> rgba) {
+    for (std::size_t index = 0; index + 3 < rgba.size(); index += 4) {
+        const std::uint32_t alpha = rgba[index + 3];
         for (std::size_t channel = 0; channel < 3; ++channel) {
-            image.rgba[index + channel] = static_cast<std::uint8_t>(
-                (static_cast<std::uint32_t>(image.rgba[index + channel]) * alpha + 127u) / 255u);
+            rgba[index + channel] = static_cast<std::uint8_t>(
+                (static_cast<std::uint32_t>(rgba[index + channel]) * alpha + 127u) / 255u);
         }
     }
 }
+inline void premultiply_image_alpha(DecodedImage& image) { premultiply_image_alpha(image.rgba); }
 
 /**
  * The pin's upload transforms of decoded texels, the one owner of their

@@ -21,15 +21,20 @@
  *   image baked from a load's file).
  */
 import ts from "typescript";
+import { CONTAINER_METHOD_FACTS } from "../compiler/library-call-facts.js";
 import { engineOperation } from "../engine-operations.js";
 import {
+    closedPropertyNames,
     finiteScalarValues,
     nullability,
     recordObjectType,
 } from "../compiler/type-facts.js";
+import { isGenerationScalar, madeAs, madeBy, takesRight } from "./fold.js";
 import {
-    directCalls,
+    callSites,
+    type KeptWalks,
     engineCallName,
+    evalPureCallee,
     generationValue,
     isGenerationList,
     isGenerationRecord,
@@ -43,18 +48,24 @@ import {
     objectField,
     passedArguments,
     pathMember,
+    leavesObjects,
+    stepsNoIterator,
+    declaredPart,
+    readsAsDeclared,
+    reassignedByClosure,
+    rewriteBlocks,
     settledTest,
     unview,
     UNKNOWN_AT_GENERATION,
     withPathValues,
     type GenerationValue,
 } from "./engine.js";
-import { engineHandleKind } from "./storage-types.js";
+import { engineHandleKind, resolveDirectCallee } from "./storage-types.js";
 import { runtimeProfileConstructionIntrinsics } from "../compiler/runtime-construction.js";
 import {
     bindCallArguments,
+    closedEvalTest,
     closedGenerationValue,
-    evalPureCallee,
     formattedLiftedHoleValue,
     liftedBuilderVariants,
     liftedTemplateStageVariants,
@@ -62,17 +73,16 @@ import {
     liftShaderStageExpression,
     liftVariantWgslHoles,
     registerLiftedUniform,
-    shaderSourceValue,
     withReachingExpressions,
     type LiftedBuilderVariant,
     type LiftedStageVariant,
 } from "./shader-builders.js";
 import {
     moduleScopeWeakMaps,
+    pureWeakMapLookupWrapper,
     weakMapSetSites,
     type WeakMapSetSite,
 } from "./shader-material-views.js";
-import { calledFunction } from "./storage-types.js";
 import type { ShaderStage } from "../shader-ir.js";
 import {
     freshLocalId,
@@ -87,8 +97,13 @@ import {
     type IrStatement,
     isCopy,
 } from "./model.js";
-import { accessorNames, hasEffects, type AccessorReads } from "./effects.js";
+import { hasEffects, type AccessorReads } from "./effects.js";
+import { unwrittenCalls } from "./unwritten-calls.js";
 import {
+    argumentAt,
+    bindsByPosition,
+    declaredValues,
+    returnedValues,
     rewriteFunction,
     rewriter,
     substituteLocals,
@@ -107,7 +122,7 @@ const MAX_TOTAL_CALL_SITE_ARMS = 1024;
 
 /**
  * Option paths below a creation's prepared options object whose values
- * compose its program (each resolved through `shaderSourceValue` on every
+ * compose its program (each resolved through `closedGenerationValue` on every
  * arm), and top-level option fields that do not drive a split on their own.
  */
 interface ComposedOptions {
@@ -169,11 +184,6 @@ interface Selector {
     readonly requiredOnPresent?: boolean;
 }
 
-/**
- * Splits each creation whose composed option paths or prepared arguments
- * generation knows per outcome of selectors in scope (loop elements,
- * call-site primitives, callback elements, or finite parameter values).
- */
 /** The active program's layout table during `splitCreationCases`, so synthetic layouts register cleanly. */
 let activeProgramLayouts: IrLayout[] | undefined;
 
@@ -191,6 +201,11 @@ function registerSyntheticLayout(
     return layout;
 }
 
+/**
+ * Splits each creation whose composed option paths or prepared arguments
+ * generation knows per outcome of selectors in scope (loop elements,
+ * call-site primitives, callback elements, or finite parameter values).
+ */
 export function splitCreationCases(
     program: IrProgram,
     checker: ts.TypeChecker,
@@ -198,7 +213,7 @@ export function splitCreationCases(
     activeProgramLayouts = program.layouts;
     try {
         splitCallSites(program, checker, "direct");
-        const reads = accessorNames(program);
+        const reads = unwrittenCalls(program);
         const storedThrough = localsStoredThrough(
             program.functions.map((fn) => fn.body),
         );
@@ -370,12 +385,11 @@ interface ForwardedCallSiteInfo {
 function indexSplitCalls(
     program: IrProgram,
     owners: Map<IrExpression, IrFunction>,
+    kept?: KeptWalks,
 ): Map<IrFunction, IrExpression[]> {
     owners.clear();
-    const sites = directCalls(program, owners);
-    for (const [fn, calls] of localCalledFunctions(program, owners))
-        sites.set(fn, calls);
-    return sites;
+    const { direct, local } = callSites(program, owners, kept);
+    return new Map([...direct, ...local]);
 }
 
 function splitCallSites(
@@ -397,16 +411,11 @@ function splitCallSites(
             fn.generator ||
             calls.length < 2 ||
             calls.length > MAX_CALL_SITE_ARMS ||
-            fn.parameters.some((each) => each.rest || each.initializer) ||
-            calls.some(
-                (call) =>
-                    call.kind !== "call" ||
-                    call.arguments.some((each) => each.spread) ||
-                    call.arguments.length > fn.parameters.length,
-            )
+            fn.parameters.some((each) => each.initializer) ||
+            !bindsByPosition(fn, calls)
         )
             continue;
-        const creations = returnedCreations(fn);
+        const { creations, setters } = returnedCreations(fn);
         if (creations.length === 0) continue;
         const forwardsOptions = creations.some((creation) =>
             optionsForwardsParameter(creation, fn),
@@ -431,7 +440,6 @@ function splitCallSites(
         )
             continue;
         if (!forwardsOptions && calls.length > MAX_ARMS) continue;
-        const setters = materialSetters(fn, creations);
         if (
             !forwardsOptions &&
             !calls.some((call) => taken.has(call)) &&
@@ -522,39 +530,23 @@ function splitCallSites(
     return info;
 }
 
+/** What an engine call takes as its material (a setter's first argument); undefined for another. */
+function takenMaterial(expression: IrExpression): IrExpression | undefined {
+    const first = engineOperation(engineCallName(expression) ?? "")
+        ?.parameters[0];
+    const argument = argumentAt(expression, 0);
+    return first?.kind === "handle" && first.handle === "material" && argument
+        ? unview(argument)
+        : undefined;
+}
+
 /** The calls of program functions whose result an engine call takes as its material (a setter's first argument), directly or through a local never reassigned. */
 function takenAsMaterial(program: IrProgram): Set<IrExpression> {
-    const declaredWith = new Map<IrLocal, IrExpression>();
     const materials: IrExpression[] = [];
-    for (const fn of program.functions)
-        walker(
-            (expression) => {
-                const name = engineCallName(expression);
-                const first = engineOperation(name ?? "")?.parameters[0];
-                const argument =
-                    expression.kind === "call"
-                        ? expression.arguments[0]
-                        : undefined;
-                if (
-                    first?.kind === "handle" &&
-                    first.handle === "material" &&
-                    argument &&
-                    !argument.spread
-                )
-                    materials.push(unview(argument.value));
-            },
-            (statement) => {
-                if (
-                    statement.kind === "declare" &&
-                    statement.initializer &&
-                    !statement.local.reassigned
-                )
-                    declaredWith.set(
-                        statement.local,
-                        unview(statement.initializer),
-                    );
-            },
-        ).block(fn.body);
+    const declaredWith = declaredValues(program.functions, (expression) => {
+        const material = takenMaterial(expression);
+        if (material) materials.push(material);
+    });
     return new Set(
         materials.flatMap((material) => {
             const call =
@@ -564,51 +556,6 @@ function takenAsMaterial(program: IrProgram): Set<IrExpression> {
             return call?.kind === "call" ? [call] : [];
         }),
     );
-}
-
-/** The engine calls of a function taking one of `creations` as their material (a setter's first argument), directly or through a local declared with it. */
-function materialSetters(
-    fn: IrFunction,
-    creations: readonly IrExpression[],
-): IrExpression[] {
-    const declaredWith = new Map<IrLocal, IrExpression>();
-    const setters: IrExpression[] = [];
-    walker(
-        (expression) => {
-            const first = engineOperation(engineCallName(expression) ?? "")
-                ?.parameters[0];
-            const argument =
-                expression.kind === "call"
-                    ? expression.arguments[0]
-                    : undefined;
-            if (
-                first?.kind !== "handle" ||
-                first.handle !== "material" ||
-                !argument ||
-                argument.spread
-            )
-                return;
-            const material = unview(argument.value);
-            const created =
-                material.kind === "local"
-                    ? declaredWith.get(material.local)
-                    : material;
-            if (created && creations.includes(created))
-                setters.push(expression);
-        },
-        (statement) => {
-            if (
-                statement.kind === "declare" &&
-                statement.initializer &&
-                !statement.local.reassigned
-            )
-                declaredWith.set(
-                    statement.local,
-                    unview(statement.initializer),
-                );
-        },
-    ).block(fn.body);
-    return setters;
 }
 
 /**
@@ -666,29 +613,24 @@ function readsParameter(expression: IrExpression, fn: IrFunction): boolean {
     return reads;
 }
 
-/** The creations of a material at run time a function returns, directly or through a local of its own never reassigned. */
-function returnedCreations(fn: IrFunction): IrExpression[] {
-    const declaredWith = new Map<IrLocal, IrExpression>();
-    const returned: IrExpression[] = [];
-    walker(
-        () => undefined,
-        (statement) => {
-            if (
-                statement.kind === "declare" &&
-                statement.initializer &&
-                !statement.local.reassigned
-            )
-                declaredWith.set(
-                    statement.local,
-                    unview(statement.initializer),
-                );
-            if (statement.kind === "return" && statement.value)
-                returned.push(unview(statement.value));
-        },
-    ).block(fn.body);
-    return returned.flatMap((value) => {
-        const creation =
-            value.kind === "local" ? declaredWith.get(value.local) : value;
+/**
+ * The creations of a material at run time a function returns, and the
+ * engine calls of it taking one as their material (`takenMaterial`), each
+ * directly or through a local of its own never reassigned.
+ */
+function returnedCreations(fn: IrFunction): {
+    readonly creations: readonly IrExpression[];
+    readonly setters: readonly IrExpression[];
+} {
+    const taken: { call: IrExpression; material: IrExpression }[] = [];
+    const declaredWith = declaredValues([fn], (call) => {
+        const material = takenMaterial(call);
+        if (material) taken.push({ call, material });
+    });
+    const held = (read: IrExpression): IrExpression | undefined =>
+        read.kind === "local" ? declaredWith.get(read.local) : read;
+    const creations = returnedValues(fn).flatMap((returned) => {
+        const creation = held(unview(returned));
         const name = creation && engineCallName(creation);
         return creation &&
             name !== undefined &&
@@ -697,6 +639,13 @@ function returnedCreations(fn: IrFunction): IrExpression[] {
             ? [creation]
             : [];
     });
+    return {
+        creations,
+        setters: taken.flatMap(({ call, material }) => {
+            const created = held(material);
+            return created && creations.includes(created) ? [call] : [];
+        }),
+    };
 }
 
 /** A creation split over its arms: one creation per arm. */
@@ -899,7 +848,7 @@ function elementSelector(
                   : undefined,
         );
         if (
-            outcomes.every(isPrimitive) &&
+            outcomes.every(isGenerationScalar) &&
             new Set(outcomes).size === outcomes.length
         )
             selector = {
@@ -924,7 +873,7 @@ function possibleConstantOutcomes(
     depth = 0,
 ): readonly (string | number | boolean | null | undefined)[] | undefined {
     const known = closedGenerationValue(expr, checker);
-    if (isPrimitive(known) || known === undefined || known === null)
+    if (isGenerationScalar(known) || known === undefined || known === null)
         return [known];
     if (depth >= 4) return undefined;
     const at = unview(expr);
@@ -987,14 +936,6 @@ function callSelectors(fn: IrFunction, checker: ts.TypeChecker): Selector[] {
               ]
             : [];
     });
-}
-
-function isPrimitive(value: unknown): value is string | number | boolean {
-    return (
-        typeof value === "string" ||
-        typeof value === "number" ||
-        typeof value === "boolean"
-    );
 }
 
 /**
@@ -1302,31 +1243,19 @@ function functionLocalDeps(
     return deps;
 }
 
-/**
- * The selectors from `selectors` that can influence `seeds` directly, through
- * locals declared or assigned in `fn`, or through control-flow tests guarding
- * those writes. Preserves `selectors` order (ancestor paths before descendants).
- */
+/** The parameter, or the member of one, a local is another name of, read at `base`. */
+interface ParamAlias {
+    readonly param: IrLocal;
+    readonly path: readonly string[];
+    readonly base: IrExpression;
+}
+
 /** Non-reassigned aliases `const a = param` or `const a = param.prop` inside `fn.body`. */
 function localParamAliases(
     fn: IrFunction,
     paramSet: ReadonlySet<IrLocal>,
-): Map<
-    IrLocal,
-    {
-        readonly param: IrLocal;
-        readonly path: readonly string[];
-        readonly base: IrExpression;
-    }
-> {
-    const aliasOf = new Map<
-        IrLocal,
-        {
-            readonly param: IrLocal;
-            readonly path: readonly string[];
-            readonly base: IrExpression;
-        }
-    >();
+): Map<IrLocal, ParamAlias> {
+    const aliasOf = new Map<IrLocal, ParamAlias>();
     walker(
         () => {},
         (statement) => {
@@ -1369,14 +1298,7 @@ function localParamAliases(
 function localObjectForwardedFields(
     fn: IrFunction,
     paramSet: ReadonlySet<IrLocal>,
-    aliasOf: ReadonlyMap<
-        IrLocal,
-        {
-            readonly param: IrLocal;
-            readonly path: readonly string[];
-            readonly base: IrExpression;
-        }
-    >,
+    aliasOf: ReadonlyMap<IrLocal, ParamAlias>,
 ): Map<
     IrLocal,
     Map<
@@ -1935,7 +1857,7 @@ function knownParts(value: IrExpression, reads: AccessorReads): number {
  * literal; a literal's fields and elements so; a conditional it settles as
  * its branch; an object literal's spreads of literals (or of conditionals it
  * settles choosing one, or null or undefined) as their members; a composed
- * option path resolved through `shaderSourceValue`. Undefined for a spread or
+ * option path resolved through `closedGenerationValue`. Undefined for a spread or
  * composed option it cannot resolve so.
  */
 function residualValue(
@@ -1949,14 +1871,14 @@ function residualValue(
     if (composed?.some((path) => path.length === 0)) {
         const resolved = residualValue(value, reads, checker);
         if (!resolved) return undefined;
-        const known = shaderSourceValue(resolved, checker);
+        const known = closedGenerationValue(resolved, checker);
         if (known === UNKNOWN_AT_GENERATION) return undefined;
         if (resolved.kind === "constant" && resolved.value === known)
             return resolved;
         return generationValueToIr(known, resolved.node, checker) ?? resolved;
     }
     const known = generationValue(value);
-    if (isPrimitive(known) || known === null || known === undefined)
+    if (isGenerationScalar(known) || known === null || known === undefined)
         return value.kind === "constant"
             ? value
             : {
@@ -1980,7 +1902,7 @@ function residualValue(
     if (
         known !== UNKNOWN_AT_GENERATION &&
         isGenerationList(known) &&
-        known.every(isPrimitive)
+        known.every(isGenerationScalar)
     )
         return {
             node: value.node,
@@ -2041,7 +1963,7 @@ function residualValue(
             const elements = [];
             for (const element of at.elements) {
                 if (element.spread) {
-                    const knownSpread = shaderSourceValue(
+                    const knownSpread = closedGenerationValue(
                         element.value,
                         checker,
                     );
@@ -2183,12 +2105,6 @@ function generationValueToIr(
 }
 
 /**
- * An object literal's members with each spread resolved to the data
- * members of the literal it spreads (`residualValue`), appending any fields
- * introduced by spreads onto a cloned layout; undefined where a spread does
- * not resolve to an object literal.
- */
-/**
  * Whether `expr` is a pure direct call to a single-return function returning a
  * non-spread array literal of effect-free elements (captures allowed because
  * the call itself is preserved, not inlined).
@@ -2290,6 +2206,12 @@ function expandSpreadArrayCall(
     return out;
 }
 
+/**
+ * An object literal's members with each spread resolved to the data
+ * members of the literal it spreads (`residualValue`), appending any fields
+ * introduced by spreads onto a cloned layout; undefined where a spread does
+ * not resolve to an object literal.
+ */
 function residualMembers(
     object: IrExpression & { kind: "object-members" },
     reads: AccessorReads,
@@ -2429,7 +2351,8 @@ function composedKnown(
     return paths.every((path) => {
         const part = optionAtPath(options, path);
         return (
-            !part || shaderSourceValue(part, checker) !== UNKNOWN_AT_GENERATION
+            !part ||
+            closedGenerationValue(part, checker) !== UNKNOWN_AT_GENERATION
         );
     });
 }
@@ -2451,7 +2374,7 @@ function callArgProperty(
         return undefined;
     if (at.kind === "local" && !at.local.reassigned) {
         const init = localInitializer(at.local);
-        return init
+        return init && readsAsDeclared(at.local, undefined, name)
             ? callArgProperty(init, name, depth + 1)
             : UNKNOWN_AT_GENERATION;
     }
@@ -2575,9 +2498,7 @@ function callSitePathOutcomes(
         if (
             known === undefined ||
             known === null ||
-            typeof known === "boolean" ||
-            typeof known === "number" ||
-            typeof known === "string"
+            isGenerationScalar(known)
         ) {
             results.push(known);
             continue;
@@ -2610,14 +2531,7 @@ function optionalBooleanModeOf(
     fn: IrFunction,
     parameter: IrLocal,
     path: readonly string[],
-    aliasOf?: ReadonlyMap<
-        IrLocal,
-        {
-            readonly param: IrLocal;
-            readonly path: readonly string[];
-            readonly base: IrExpression;
-        }
-    >,
+    aliasOf: ReadonlyMap<IrLocal, ParamAlias>,
 ): "truthy" | "not-false" | undefined {
     const unwrapRead = (expr: IrExpression): IrExpression => {
         let at = unview(expr);
@@ -2638,7 +2552,7 @@ function optionalBooleanModeOf(
             parts.every((name, i) => path[i] === name)
         )
             return true;
-        const alias = aliasOf?.get(at.local);
+        const alias = aliasOf.get(at.local);
         if (alias && alias.param === parameter) {
             const full = [...alias.path, ...parts];
             return (
@@ -3415,20 +3329,8 @@ function boundExpressions(arm: Arm): Map<IrExpression, GenerationValue> {
     return values;
 }
 
-/** Resolves a direct call to its target `IrFunction` (declared function or non-reassigned closure local). */
-function resolveDirectCallee(
-    call: IrExpression & { kind: "call" },
-): IrFunction | undefined {
-    if (call.callee.kind === "function") return call.callee.function;
-    if (call.callee.kind === "value") return calledFunction(call.callee.value);
-    return undefined;
-}
-
-/** Peels up to `maxDepth` property accesses off `expression` (including optional chains). */
-function localPropertyPath(
-    expression: IrExpression,
-    maxDepth = 2,
-): {
+/** Peels up to two property accesses off `expression` (including optional chains). */
+function localPropertyPath(expression: IrExpression): {
     readonly local: IrLocal | undefined;
     readonly localExpr: IrExpression | undefined;
     readonly path: string[];
@@ -3439,7 +3341,7 @@ function localPropertyPath(
     while (
         at.kind === "property" &&
         (isChain || !at.optional) &&
-        path.length < maxDepth
+        path.length < 2
     ) {
         path.unshift(at.name);
         at = unview(at.object);
@@ -3478,7 +3380,7 @@ function callSiteBounds(
     return calls.map((call) => {
         if (call.kind !== "call") return new Map<IrLocal, GenerationValue>();
         return (
-            bindCallArguments(fn, call.arguments, (expr, param) =>
+            bindCallArguments(checker, fn, call.arguments, (expr, param) =>
                 partialGenerationValue(expr, param.type, checker),
             ) ?? new Map<IrLocal, GenerationValue>()
         );
@@ -3607,11 +3509,20 @@ function helperParamPropertyPaths(
     return helperParamPropertyReads(callee, param).map((each) => each.path);
 }
 
+/** Whether a block's own last statement ends the function's run. */
+function endsRun(block: IrBlock): boolean {
+    const last = block.statements.at(-1);
+    return last?.kind === "throw" || last?.kind === "return";
+}
+
 /**
- * The values the reassigned locals of a function hold where `call` runs,
- * walking its statements before it in order (a declaration, a store, an
- * `if` the bound values settle); a local a statement stores otherwise is
- * unknown there. Undefined when the walk does not reach `call`.
+ * The values the locals of a function hold where `call` runs, walking its
+ * statements before it in order (a declaration, a store, a `push` on a
+ * list, an `if` the bound values settle). A local a statement stores
+ * otherwise is unknown there, as is what an effect the walk does not follow
+ * may change: a local a closure reassigns, a member of its object
+ * (`declaredPart`).
+ * Undefined when the walk does not reach `call`.
  */
 function walkedLocals(
     body: IrBlock,
@@ -3643,16 +3554,56 @@ function walkedLocals(
         }).block({ statements: [statement] });
         return found;
     };
-    const forget = (statement: IrStatement): void =>
-        walker((expression) => {
-            if (
-                expression.kind === "assign" &&
-                expression.target.kind === "local"
-            ) {
-                values.delete(expression.target.local);
-                outExprs?.delete(expression.target.local);
-            }
-        }).block({ statements: [statement] });
+    const drop = (local: IrLocal): void => {
+        values.delete(local);
+        outExprs?.delete(local);
+    };
+    const settle = (kept?: IrLocal): void => {
+        for (const [local, value] of [...values]) {
+            if (local === kept) continue;
+            const part = reassignedByClosure(local)
+                ? UNKNOWN_AT_GENERATION
+                : declaredPart(local, value, checker);
+            if (part === value) continue;
+            drop(local);
+            if (part !== UNKNOWN_AT_GENERATION) values.set(local, part);
+        }
+    };
+    const forget = (statement: IrStatement): void => {
+        // What runs of an `if` where `call` is reached after it.
+        if (statement.kind === "if" && !holds(statement)) {
+            forget({ kind: "expression", value: statement.test });
+            for (const branch of [statement.then, statement.otherwise])
+                if (branch && !endsRun(branch))
+                    branch.statements.forEach(forget);
+            return;
+        }
+        let leaves = true;
+        walker(
+            (expression) => {
+                leaves &&= leavesObjects(expression, reads);
+                if (
+                    (expression.kind === "assign" ||
+                        expression.kind === "update") &&
+                    expression.target.kind === "local"
+                )
+                    drop(expression.target.local);
+            },
+            (each) => {
+                leaves &&= stepsNoIterator(each);
+            },
+        ).block({ statements: [statement] });
+        if (!leaves) settle();
+    };
+    // A value the statement evaluates before it holds or stores it.
+    const evaluate = (...evaluated: readonly IrExpression[]): void => {
+        let leaves = true;
+        const check = walker((expression) => {
+            leaves &&= leavesObjects(expression, reads);
+        });
+        for (const each of evaluated) check.expression(each);
+        if (!leaves) settle();
+    };
     const walk = (block: IrBlock): "found" | "dead" | "continue" => {
         for (const statement of block.statements) {
             if (statement.kind === "if") {
@@ -3660,6 +3611,7 @@ function walkedLocals(
                     settledTest(statement.test, reads),
                 );
                 if (taken !== undefined) {
+                    evaluate(statement.test);
                     const branch = taken ? statement.then : statement.otherwise;
                     if (branch) {
                         const result = walk(branch);
@@ -3668,7 +3620,16 @@ function walkedLocals(
                     continue;
                 }
             }
-            if (holds(statement)) return "found";
+            if (holds(statement)) {
+                // The call may follow any other statement it is nested with.
+                if (
+                    statement.kind !== "declare" &&
+                    statement.kind !== "expression" &&
+                    statement.kind !== "return"
+                )
+                    forget(statement);
+                return "found";
+            }
             if (statement.kind === "throw" || statement.kind === "return")
                 return "dead";
             if (statement.kind === "block") {
@@ -3676,17 +3637,19 @@ function walkedLocals(
                 if (result !== "continue") return result;
                 continue;
             }
-            if (statement.kind === "declare" && statement.initializer)
+            if (statement.kind === "declare" && statement.initializer) {
+                evaluate(statement.initializer);
                 set(statement.local, statement.initializer);
-            else if (
+            } else if (
                 statement.kind === "expression" &&
                 statement.value.kind === "assign" &&
                 statement.value.target.kind === "local" &&
                 statement.value.operator === undefined &&
                 statement.value.target.local.reassigned
-            )
+            ) {
+                evaluate(statement.value.value);
                 set(statement.value.target.local, statement.value.value);
-            else if (
+            } else if (
                 statement.kind === "expression" &&
                 statement.value.kind === "call" &&
                 statement.value.callee.kind === "intrinsic" &&
@@ -3695,8 +3658,12 @@ function walkedLocals(
                 !statement.value.arguments.some((a) => a.spread)
             ) {
                 const target = unview(statement.value.callee.receiver);
-                if (target.kind === "local") {
+                evaluate(...statement.value.arguments.map((a) => a.value));
+                if (target.kind !== "local") settle();
+                else {
                     const current = values.get(target.local);
+                    // Another local may hold the list too.
+                    settle(target.local);
                     if (isGenerationList(current)) {
                         const next = [...current];
                         let ok = true;
@@ -3886,7 +3853,8 @@ function typeSymbol(
 /**
  * Discovers closed constant-descriptor interfaces (where every constructed
  * instance of that interface type in the program folds to a plain record
- * with a unique primitive key field, e.g. `key`, `id`, `kind`, `name`).
+ * with a unique primitive key field, e.g. `key`, `id`, `kind`, `name`), each
+ * without the members the program changes.
  */
 function closedInterfaceCatalog(
     program: IrProgram,
@@ -3928,9 +3896,12 @@ function closedInterfaceCatalog(
                     checker,
                 );
                 if (!isGenerationRecord(val)) return;
+                // What the program changes of a record is no constant of its type.
+                const part = declaredPart(statement.local, val, checker);
+                if (!isGenerationRecord(part)) return;
                 let list = candidates.get(sym);
                 if (!list) candidates.set(sym, (list = []));
-                list.push(val);
+                list.push(part);
             },
         ).block(fn.body);
     }
@@ -3949,7 +3920,7 @@ function closedInterfaceCatalog(
         if (disqualified.has(sym)) continue;
         const uniqueByJson = new Map<string, Record<string, GenerationValue>>();
         for (const rec of rawList) {
-            const json = JSON.stringify(rec);
+            const json = `${isPartialRecord(rec)} ${JSON.stringify(rec)}`;
             if (!uniqueByJson.has(json)) uniqueByJson.set(json, rec);
         }
         const list = [...uniqueByJson.values()];
@@ -3993,7 +3964,7 @@ function shaderMaterialWrappers(program: IrProgram): Map<IrFunction, number> {
     const wrappers = new Map<IrFunction, number>();
     for (const fn of program.functions) {
         if (fn.async || fn.generator) continue;
-        for (const creation of returnedCreations(fn)) {
+        for (const creation of returnedCreations(fn).creations) {
             if (!optionsForwardsParameter(creation, fn)) continue;
             if (creation.kind !== "call") continue;
             const raw = unview(creation.arguments[0]!.value);
@@ -4084,7 +4055,7 @@ function residualHelperArgument(
         );
         return { ...at, fields };
     }
-    const known = shaderSourceValue(value, checker);
+    const known = closedGenerationValue(value, checker);
     if (known !== UNKNOWN_AT_GENERATION) {
         const ir = generationValueToIr(known, value.node, checker);
         if (ir) return ir;
@@ -4120,7 +4091,7 @@ function residualHelperArgument(
 /** The closed property names an object literal (or closed interface type / nullish) may introduce, or undefined if open. */
 function closedObjectKeys(
     expr: IrExpression,
-    checker?: ts.TypeChecker,
+    checker: ts.TypeChecker,
     depth = 0,
 ): readonly string[] | undefined {
     if (depth > 4) return undefined;
@@ -4160,24 +4131,7 @@ function closedObjectKeys(
         }
         return [...new Set(keys)];
     }
-    if (checker) {
-        const nonNull = checker.getNonNullableType(at.type);
-        if (
-            (nonNull.flags & ts.TypeFlags.Object) !== 0 &&
-            !checker.isArrayType(nonNull) &&
-            !checker.isTupleType(nonNull) &&
-            checker.getIndexTypeOfType(nonNull, ts.IndexKind.String) ===
-                undefined &&
-            checker.getIndexTypeOfType(nonNull, ts.IndexKind.Number) ===
-                undefined &&
-            checker.getSignaturesOfType(nonNull, ts.SignatureKind.Call)
-                .length === 0
-        ) {
-            const props = checker.getPropertiesOfType(nonNull);
-            if (props.length > 0) return props.map((p) => p.name);
-        }
-    }
-    return undefined;
+    return closedPropertyNames(checker, at.type);
 }
 
 /** Recursively merges two bound-local maps without dropping sibling fields of partial records. */
@@ -4190,7 +4144,7 @@ function mergeBoundMaps(
         b: GenerationValue,
     ): GenerationValue => {
         if (isGenerationRecord(a) && isGenerationRecord(b)) {
-            const out: Record<string, GenerationValue> = { ...a };
+            const out: Record<string, GenerationValue> = madeAs(a, { ...a });
             for (const [k, v] of Object.entries(b)) {
                 out[k] = Object.hasOwn(out, k) ? mergeValues(out[k], v) : v;
             }
@@ -4240,60 +4194,22 @@ function partialGenerationValue(
                 depth + 1,
                 nextSeen,
             );
-            if (resolved !== UNKNOWN_AT_GENERATION) return resolved;
+            if (resolved !== UNKNOWN_AT_GENERATION)
+                return declaredPart(at.local, resolved, checker);
         }
     }
-    if (at.kind === "logical" && at.operator === "??") {
-        const left = partialGenerationValue(
-            at.left,
-            targetType,
-            checker,
-            depth + 1,
-            seen,
-        );
-        if (left !== UNKNOWN_AT_GENERATION) {
-            return left === null || left === undefined
-                ? partialGenerationValue(
-                      at.right,
-                      targetType,
-                      checker,
-                      depth + 1,
-                      seen,
-                  )
+    if (at.kind === "logical" && at.operator !== "||") {
+        const defaults = at.operator === "??";
+        const side = (value: IrExpression, type: ts.Type | undefined) =>
+            partialGenerationValue(value, type, checker, depth + 1, seen);
+        const left = side(at.left, defaults ? targetType : undefined);
+        if (left !== UNKNOWN_AT_GENERATION)
+            return takesRight(at.operator, left)
+                ? side(at.right, targetType)
                 : left;
-        }
-        const right = partialGenerationValue(
-            at.right,
-            targetType,
-            checker,
-            depth + 1,
-            seen,
-        );
-        if (
-            right !== UNKNOWN_AT_GENERATION &&
-            (typeof right === "number" || typeof right === "string")
-        )
+        const right = defaults ? side(at.right, targetType) : left;
+        if (typeof right === "number" || typeof right === "string")
             return markPresentScalar();
-    }
-    if (at.kind === "logical" && at.operator === "&&") {
-        const left = partialGenerationValue(
-            at.left,
-            undefined,
-            checker,
-            depth + 1,
-            seen,
-        );
-        if (left !== UNKNOWN_AT_GENERATION) {
-            return isPartialRecord(left) || Boolean(left)
-                ? partialGenerationValue(
-                      at.right,
-                      targetType,
-                      checker,
-                      depth + 1,
-                      seen,
-                  )
-                : left;
-        }
     }
     if (at.kind === "conditional") {
         const taken = settledTest(at.test, false);
@@ -4327,6 +4243,7 @@ function partialGenerationValue(
             callee.body.statements.length <= 16
         ) {
             const callBound = bindCallArguments(
+                checker,
                 callee,
                 at.arguments,
                 (arg, param) =>
@@ -4339,7 +4256,7 @@ function partialGenerationValue(
                     ),
             );
             if (callBound) {
-                const res = evalPureCallee(callee.body, callBound, {
+                const res = evalPureCallee(callee.body, {
                     onReturn: (value) =>
                         value
                             ? withPathValues(callBound, () =>
@@ -4396,7 +4313,7 @@ function partialGenerationValue(
         }
     };
     if (at.kind === "object") {
-        const out: Record<string, GenerationValue> = {};
+        const out: Record<string, GenerationValue> = madeBy(at.node, {});
         const presentKeys = new Set<string>();
         let hasUnknown = false;
         for (const [index, field] of at.layout.fields.entries()) {
@@ -4415,7 +4332,7 @@ function partialGenerationValue(
         return hasUnknown ? markPartialRecord(out) : out;
     }
     if (at.kind === "object-members") {
-        const out: Record<string, GenerationValue> = {};
+        const out: Record<string, GenerationValue> = madeBy(at.node, {});
         const maybeSetKeys = new Set<string>();
         let hasUnknownSpread = false;
         let hasUnknownField = false;
@@ -4437,102 +4354,41 @@ function partialGenerationValue(
                     hasUnknownField = true;
                 }
             } else if (member.kind === "spread") {
+                // The branch a settled test takes; both branches' keys may be set otherwise.
                 const spread = unview(member.value);
-                if (spread.kind === "conditional") {
-                    const testVal = closedGenerationValue(spread.test, checker);
-                    const taken =
-                        testVal !== UNKNOWN_AT_GENERATION
-                            ? Boolean(testVal)
-                            : settledTest(spread.test, false);
-                    if (taken !== undefined) {
-                        const branch = taken ? spread.then : spread.otherwise;
-                        const bv = partialGenerationValue(
-                            branch,
-                            undefined,
-                            checker,
-                            depth + 1,
-                            seen,
-                        );
-                        if (isGenerationRecord(bv)) {
-                            Object.assign(out, bv);
-                            for (const k of Object.keys(bv))
-                                maybeSetKeys.delete(k);
-                            if (isPartialRecord(bv)) {
-                                const keys = closedObjectKeys(branch, checker);
-                                if (keys) {
-                                    for (const k of keys) {
-                                        if (!Object.hasOwn(bv, k)) {
-                                            delete out[k];
-                                            maybeSetKeys.add(k);
-                                        }
-                                    }
-                                    hasUnknownField = true;
-                                } else {
-                                    hasUnknownSpread = true;
-                                }
-                            }
-                        } else if (bv !== null && bv !== undefined) {
-                            const keys = closedObjectKeys(branch, checker);
-                            if (keys) {
-                                for (const k of keys) {
-                                    delete out[k];
-                                    maybeSetKeys.add(k);
-                                }
-                                hasUnknownField = true;
-                            } else {
-                                hasUnknownSpread = true;
-                            }
-                        }
-                        continue;
-                    }
-                    const branchKeys = closedObjectKeys(spread, checker);
-                    if (branchKeys) {
-                        for (const k of branchKeys) {
-                            delete out[k];
-                            maybeSetKeys.add(k);
-                        }
-                        hasUnknownField = true;
-                    } else {
-                        hasUnknownSpread = true;
-                    }
-                    continue;
-                }
-                const sv = partialGenerationValue(
-                    member.value,
+                const taken =
+                    spread.kind === "conditional"
+                        ? closedEvalTest(spread.test, checker)
+                        : undefined;
+                const source =
+                    spread.kind === "conditional" && taken !== undefined
+                        ? taken
+                            ? spread.then
+                            : spread.otherwise
+                        : member.value;
+                const value = partialGenerationValue(
+                    source,
                     undefined,
                     checker,
                     depth + 1,
                     seen,
                 );
-                if (isGenerationRecord(sv)) {
-                    Object.assign(out, sv);
-                    for (const k of Object.keys(sv)) maybeSetKeys.delete(k);
-                    if (isPartialRecord(sv)) {
-                        const keys = closedObjectKeys(member.value, checker);
-                        if (keys) {
-                            for (const k of keys) {
-                                if (!Object.hasOwn(sv, k)) {
-                                    delete out[k];
-                                    maybeSetKeys.add(k);
-                                }
-                            }
-                            hasUnknownField = true;
-                        } else {
-                            hasUnknownSpread = true;
-                        }
-                    }
-                } else if (sv !== null && sv !== undefined) {
-                    const keys = closedObjectKeys(member.value, checker);
-                    if (keys) {
-                        for (const k of keys) {
-                            delete out[k];
-                            maybeSetKeys.add(k);
-                        }
-                        hasUnknownField = true;
-                    } else {
-                        hasUnknownSpread = true;
-                    }
+                if (value === null || value === undefined) continue;
+                const known = isGenerationRecord(value) ? value : {};
+                Object.assign(out, known);
+                for (const key of Object.keys(known)) maybeSetKeys.delete(key);
+                if (known === value && !isPartialRecord(value)) continue;
+                const keys = closedObjectKeys(source, checker);
+                if (!keys) {
+                    hasUnknownSpread = true;
+                    continue;
                 }
+                for (const key of keys)
+                    if (!Object.hasOwn(known, key)) {
+                        delete out[key];
+                        maybeSetKeys.add(key);
+                    }
+                hasUnknownField = true;
             } else {
                 hasUnknownSpread = true;
             }
@@ -4700,6 +4556,9 @@ function residualShaderMaterialOptions(
         : rebuilt;
 }
 
+/** The most shader variants one call site's options split into. */
+const MAX_CALL_VARIANTS = 8;
+
 /**
  * Like `residualShaderMaterialOptions`, but also handles multi-variant guarded
  * shader builders in `vertexSource` / `fragmentSource` (e.g. `deckVertexSource(cfg)`
@@ -4711,7 +4570,6 @@ function residualShaderMaterialCallVariants(
     reads: AccessorReads,
     checker: ts.TypeChecker,
     paths: readonly (readonly string[])[],
-    maxVariants = 8,
 ): IrExpression | undefined {
     const optionsExpr = call.arguments[0]?.value;
     if (!optionsExpr) return undefined;
@@ -4777,12 +4635,12 @@ function residualShaderMaterialCallVariants(
                 value,
                 stage,
                 checker,
-                maxVariants,
+                MAX_CALL_VARIANTS,
             );
             if (
                 variants &&
                 variants.length > 0 &&
-                totalVariants * variants.length <= maxVariants
+                totalVariants * variants.length <= MAX_CALL_VARIANTS
             ) {
                 stageVariants.set(name, variants);
                 totalVariants *= variants.length;
@@ -5029,13 +4887,7 @@ function specializeFactoryCallers(
             wrappers.has(fn) ||
             calls.length < 2 ||
             calls.length > 8 ||
-            fn.parameters.some((p) => p.rest) ||
-            calls.some(
-                (c) =>
-                    c.kind !== "call" ||
-                    c.arguments.some((a) => a.spread) ||
-                    c.arguments.length > fn.parameters.length,
-            )
+            !bindsByPosition(fn, calls)
         )
             continue;
 
@@ -5146,11 +4998,12 @@ function splitCreationsByCallSites(
     depsCache: Map<IrFunction, ReadonlyMap<IrLocal, readonly IrExpression[]>>,
 ): void {
     let nextId = freshLocalId(program);
+    const walks: KeptWalks = new Map();
 
     for (let pass = 0; pass < 2; pass++) {
         let changed = false;
         const callOwners = new Map<IrExpression, IrFunction>();
-        let sites = indexSplitCalls(program, callOwners);
+        let sites = indexSplitCalls(program, callOwners, walks);
         const candidates = [...sites.keys()];
         for (const fn of candidates) {
             const calls = sites.get(fn);
@@ -5160,13 +5013,7 @@ function splitCreationsByCallSites(
                 wrappers.has(fn) ||
                 calls.length === 0 ||
                 calls.length > MAX_CALL_SITE_ARMS ||
-                fn.parameters.some((p) => p.rest) ||
-                calls.some(
-                    (c) =>
-                        c.kind !== "call" ||
-                        c.arguments.some((a) => a.spread) ||
-                        c.arguments.length > fn.parameters.length,
-                )
+                !bindsByPosition(fn, calls)
             ) {
                 continue;
             }
@@ -6227,7 +6074,13 @@ function splitCreationsByCallSites(
                     );
                 });
             }
-            sites = indexSplitCalls(program, callOwners);
+            // The split rewrote these functions, and the calls of this one.
+            for (const rewritten of [
+                ...ownerReplacements.keys(),
+                ...calls.map((call) => callOwners.get(call)!),
+            ])
+                walks.delete(rewritten);
+            sites = indexSplitCalls(program, callOwners, walks);
         }
         if (!changed) break;
     }
@@ -6252,7 +6105,7 @@ function substituteRecipeAccesses(
         }
         return e;
     };
-    const sub = (e: IrExpression): IrExpression => {
+    return rewriter((e) => {
         const at = unview(e);
         if (at.kind === "property") {
             const obj = unview(at.object);
@@ -6289,79 +6142,8 @@ function substituteRecipeAccesses(
                 }
             }
         }
-        switch (e.kind) {
-            case "view":
-                return { ...e, value: sub(e.value) };
-            case "property":
-                return { ...e, object: sub(e.object) };
-            case "optional-chain":
-                return { ...e, value: sub(e.value) };
-            case "element":
-                return { ...e, object: sub(e.object), index: sub(e.index) };
-            case "unary":
-                return { ...e, operand: sub(e.operand) };
-            case "binary":
-                return { ...e, left: sub(e.left), right: sub(e.right) };
-            case "logical":
-                return { ...e, left: sub(e.left), right: sub(e.right) };
-            case "conditional":
-                return {
-                    ...e,
-                    test: sub(e.test),
-                    then: sub(e.then),
-                    otherwise: sub(e.otherwise),
-                };
-            case "array":
-                return {
-                    ...e,
-                    elements: e.elements.map((el) => ({
-                        ...el,
-                        value: sub(el.value),
-                    })),
-                };
-            case "object":
-                return { ...e, fields: e.fields.map((f) => sub(f)) };
-            case "object-members":
-                return {
-                    ...e,
-                    members: e.members.map((m) =>
-                        m.kind === "field" || isCopy(m)
-                            ? { ...m, value: sub(m.value) }
-                            : m,
-                    ),
-                };
-            case "template":
-                return { ...e, values: e.values.map((v) => sub(v)) };
-            case "tagged-template":
-                return {
-                    ...e,
-                    callee:
-                        e.callee.kind === "intrinsic" && e.callee.receiver
-                            ? { ...e.callee, receiver: sub(e.callee.receiver) }
-                            : e.callee.kind === "value"
-                              ? { ...e.callee, value: sub(e.callee.value) }
-                              : e.callee,
-                    values: e.values.map((v) => sub(v)),
-                };
-            case "call":
-                return {
-                    ...e,
-                    callee:
-                        e.callee.kind === "intrinsic" && e.callee.receiver
-                            ? { ...e.callee, receiver: sub(e.callee.receiver) }
-                            : e.callee.kind === "value"
-                              ? { ...e.callee, value: sub(e.callee.value) }
-                              : e.callee,
-                    arguments: e.arguments.map((a) => ({
-                        ...a,
-                        value: sub(a.value),
-                    })),
-                };
-            default:
-                return { ...e };
-        }
-    };
-    return sub(expr);
+        return undefined;
+    }).expression(expr);
 }
 
 /**
@@ -6390,42 +6172,13 @@ function weakMapLookupOf(
         }
     }
     const getter = resolveDirectCallee(call);
-    if (
-        getter &&
-        !getter.async &&
-        !getter.generator &&
-        getter.parameters.length === 1 &&
-        !getter.parameters[0]!.rest &&
-        call.arguments.length === 1 &&
-        getter.body.statements.length === 1 &&
-        getter.body.statements[0]!.kind === "return" &&
-        getter.body.statements[0].value
-    ) {
-        const ret = unview(getter.body.statements[0].value);
-        if (
-            ret.kind === "call" &&
-            ret.callee.kind === "intrinsic" &&
-            ret.callee.name === "WeakMap.prototype.get" &&
-            ret.callee.receiver &&
-            ret.arguments.length === 1 &&
-            !ret.arguments[0]!.spread
-        ) {
-            const recv = unview(ret.callee.receiver);
-            const arg = unview(ret.arguments[0]!.value);
-            if (
-                recv.kind === "local" &&
-                weakMaps.has(recv.local) &&
-                arg.kind === "local" &&
-                arg.local === getter.parameters[0]!.local
-            ) {
-                return {
-                    mapLocal: recv.local,
-                    keyExpr: call.arguments[0]!.value,
-                };
-            }
-        }
-    }
-    return undefined;
+    const lookup =
+        getter?.parameters.length === 1 && call.arguments.length === 1
+            ? pureWeakMapLookupWrapper(getter, weakMaps)
+            : undefined;
+    return lookup?.kind === "get"
+        ? { mapLocal: lookup.map, keyExpr: call.arguments[0]!.value }
+        : undefined;
 }
 
 /**
@@ -6439,13 +6192,35 @@ function splitWeakMapRecipeCreations(
     reads: AccessorReads,
     forwardingSites: ReadonlyMap<IrFunction, ForwardedCallSiteInfo>,
 ): void {
-    // 1. Collect module-scope WeakMap locals declared in `program.entry`.
+    // 1. Collect module-scope WeakMap locals declared in `program.entry`,
+    // each of whose reads calls a method of it: no alias sets another key.
     const weakMaps = moduleScopeWeakMaps(program);
+    if (weakMaps.size === 0) return;
+    const setSites = weakMapSetSites(program, weakMaps);
+    const setCalls = new Set(setSites.map((site) => site.call));
+    const receivers = new Set<IrExpression>();
+    const aliased = new Set<IrLocal>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind === "call" &&
+                expression.callee.kind === "intrinsic" &&
+                expression.callee.receiver &&
+                ((expression.callee.name.startsWith("WeakMap.prototype.") &&
+                    CONTAINER_METHOD_FACTS.get(expression.callee.name)
+                        ?.receiver !== "stores") ||
+                    setCalls.has(expression))
+            )
+                receivers.add(unview(expression.callee.receiver));
+            else if (expression.kind === "local" && !receivers.has(expression))
+                aliased.add(expression.local);
+        });
+    for (const local of aliased) weakMaps.delete(local);
     if (weakMaps.size === 0) return;
 
     // 2. Collect all `WeakMap.prototype.set` calls per WeakMap local.
     const setsByMap = new Map<IrLocal, WeakMapSetSite[]>();
-    for (const setSite of weakMapSetSites(program, weakMaps)) {
+    for (const setSite of setSites) {
         let list = setsByMap.get(setSite.mapLocal);
         if (!list) setsByMap.set(setSite.mapLocal, (list = []));
         list.push(setSite);
@@ -6511,31 +6286,17 @@ function splitWeakMapRecipeCreations(
                     { spread: false, value: siteValue },
                 ],
             };
-            const insertAfterSet = (block: IrBlock): void => {
-                for (let i = 0; i < block.statements.length; i++) {
-                    const stmt = block.statements[i]!;
-                    if (
-                        stmt.kind === "expression" &&
-                        unview(stmt.value) === setSite.call
-                    ) {
-                        block.statements.splice(i + 1, 0, {
-                            kind: "expression",
-                            value: recordCall,
-                        });
-                        return;
-                    }
-                    if (stmt.kind === "if") {
-                        insertAfterSet(stmt.then);
-                        if (stmt.otherwise) insertAfterSet(stmt.otherwise);
-                    } else if (
-                        stmt.kind === "block" ||
-                        stmt.kind === "labeled"
-                    ) {
-                        insertAfterSet(stmt.body);
-                    }
-                }
-            };
-            insertAfterSet(setSite.fn.body);
+            // The key records its site, then its recipe, wherever the call stands.
+            rewriteFunction(setSite.fn, (expression) =>
+                expression === setSite.call
+                    ? {
+                          node: expression.node,
+                          type: expression.type,
+                          kind: "sequence",
+                          expressions: [recordCall, expression],
+                      }
+                    : undefined,
+            );
         }
         siteMaps.set(mapLocal, siteMapLocal);
         return siteMapLocal;
@@ -6548,6 +6309,7 @@ function splitWeakMapRecipeCreations(
         const replacements = new Map<
             IrExpression,
             {
+                readonly recipeLocal: IrLocal;
                 readonly siteLocal: IrLocal;
                 readonly mapLocal: IrLocal;
                 readonly keyExpr: IrExpression;
@@ -6584,12 +6346,22 @@ function splitWeakMapRecipeCreations(
             walker((inner) => {
                 if (recipeMatch || inner.kind !== "local") return;
                 const found = weakMapLookupOf(inner.local, weakMaps);
-                if (found) recipeMatch = { recipeLocal: inner.local, ...found };
+                if (
+                    found &&
+                    inner.local.function === fn &&
+                    !hasEffects(found.keyExpr, reads)
+                )
+                    recipeMatch = { recipeLocal: inner.local, ...found };
             }).expression(optionsArg);
             if (!recipeMatch) return;
 
             const setSites = setsByMap.get(recipeMatch.mapLocal);
-            if (!setSites || setSites.length === 0) return;
+            if (
+                !setSites ||
+                setSites.length === 0 ||
+                setSites.some((site) => hasEffects(site.keyExpr, reads))
+            )
+                return;
 
             interface RecipeEntry {
                 readonly recipeExpr: IrExpression;
@@ -6848,6 +6620,7 @@ function splitWeakMapRecipeCreations(
 
             if (!allOk || arms.length === 0) return;
             replacements.set(expression, {
+                recipeLocal: recipeMatch.recipeLocal,
                 siteLocal,
                 mapLocal: recipeMatch.mapLocal,
                 keyExpr: recipeMatch.keyExpr,
@@ -6888,39 +6661,13 @@ function splitWeakMapRecipeCreations(
                     ],
                 },
             };
-            const insertBeforeTarget = (block: IrBlock): boolean => {
-                for (let i = 0; i < block.statements.length; i++) {
-                    const stmt = block.statements[i]!;
-                    let contains = false;
-                    walker((e) => {
-                        if (e === targetExpr) contains = true;
-                    }).block({ statements: [stmt] });
-                    if (!contains) continue;
-                    if (stmt.kind === "if") {
-                        if (insertBeforeTarget(stmt.then)) return true;
-                        if (
-                            stmt.otherwise &&
-                            insertBeforeTarget(stmt.otherwise)
-                        )
-                            return true;
-                    } else if (
-                        stmt.kind === "block" ||
-                        stmt.kind === "labeled"
-                    ) {
-                        if (insertBeforeTarget(stmt.body)) return true;
-                    } else if (
-                        stmt.kind === "loop" ||
-                        stmt.kind === "for-of" ||
-                        stmt.kind === "for-in"
-                    ) {
-                        if (insertBeforeTarget(stmt.body)) return true;
-                    }
-                    block.statements.splice(i, 0, lookupDecl);
-                    return true;
-                }
-                return false;
-            };
-            insertBeforeTarget(fn.body);
+            // The site is read where the recipe is.
+            rewriteBlocks(fn.body, (statement) =>
+                statement.kind === "declare" &&
+                statement.local === rep.recipeLocal
+                    ? [statement, lookupDecl]
+                    : undefined,
+            );
         }
 
         rewriteFunction(fn, (expression) => {

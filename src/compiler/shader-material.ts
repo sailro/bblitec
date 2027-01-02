@@ -1,7 +1,7 @@
 // Shader-material descriptors retain stable creation-order IDs and declared
 // resource slots. Scene-local stages lower through typed Shader IR after their
 // reached draws establish the mesh layout; unused descriptors need no stages.
-import type { LoweringServices } from "./lowering-services.js";
+import type { ReachServices } from "./reach-services.js";
 import type { SceneManifestRecorder } from "./scene-manifest.js";
 import ts from "typescript";
 import { cppIdentifierPattern } from "../cpp-literals.js";
@@ -58,15 +58,10 @@ export interface ShaderMaterialContext
         ObjectValidationContext,
         StaticBooleanContext,
         Pick<
-            LoweringServices,
+            ReachServices,
             | "checker"
             | "sceneManifest"
-            | "objectProperty"
-            | "compileValue"
-            | "compileStaticString"
             | "symbols"
-            | "emit"
-            | "program"
             | "evaluationOrder"
             | "unwrap"
             | "fail"
@@ -323,6 +318,11 @@ export function reachSceneShaderProgram(
             fail.uniforms(
                 `Reached scene-local shader materials support the ${shaderSystemMatrices.join("/")} system uniforms, received '${signature}'.`,
             );
+    }
+    try {
+        shaderUniformValueLayout(program.uniforms);
+    } catch (error: unknown) {
+        fail.uniforms(error instanceof Error ? error.message : String(error));
     }
     for (const entry of program.uniformDefaults) {
         const declared = program.uniforms.find((signature) =>

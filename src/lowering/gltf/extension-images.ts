@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration, sameSource } from "../../compiler/syntax.js";
 import { LoweringContext } from "../context.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
 import type { PinnedBinding } from "../pinned-numeric-lowerer.js";
@@ -35,15 +36,12 @@ export function lowerGltfExtensionImages(
             bindings: new Map(),
             calls: new Map(),
             statement(statement, _lowerer, indent) {
-                if (
-                    !ts.isVariableStatement(statement) ||
-                    statement.declarationList.declarations.length !== 1
-                )
+                const variable = soleDeclaration(statement);
+                if (!variable)
                     context.contractError(
                         statement,
                         "Expected extension image state.",
                     );
-                const variable = statement.declarationList.declarations[0]!;
                 if (!ts.isIdentifier(variable.name) || !variable.initializer)
                     context.contractError(
                         variable,
@@ -82,17 +80,10 @@ export function lowerGltfExtensionImages(
             },
         });
     } else {
-        const decl = statements.find(
-            (statement): statement is ts.VariableStatement =>
-                ts.isVariableStatement(statement) &&
-                statement.declarationList.declarations.length === 1 &&
-                ts.isIdentifier(
-                    statement.declarationList.declarations[0]!.name,
-                ) &&
-                statement.declarationList.declarations[0]!.name.text ===
-                    fetchName,
-        );
-        if (!decl || decl.declarationList.declarations[0]!.initializer)
+        const decl = statements
+            .map(soleDeclaration)
+            .find((each) => sameSource(each?.name, fetchName));
+        if (!decl || decl.initializer)
             context.contractError(
                 declaration,
                 "Expected lazy extension image fetcher declaration.",

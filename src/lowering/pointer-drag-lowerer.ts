@@ -1,4 +1,5 @@
 import type { PinnedCallSpelling } from "./pinned-numeric-lowerer.js";
+import { recordLiteralCpp } from "./pinned-numeric-lowerer.js";
 /** The pinned axis/plane dispatcher, with source-translated drag arithmetic.
  * Native handles replace DOM identities; event delivery and synchronous GPU
  * readback are platform seams. Canvas proxies keep their source listeners.
@@ -6,15 +7,13 @@ import type { PinnedCallSpelling } from "./pinned-numeric-lowerer.js";
 import ts from "typescript";
 import { objectProperty, sameSource } from "../compiler/syntax.js";
 import type { LoweringContext } from "./context.js";
-import {
-    lowerMat4InvertCpp,
-    lowerPinnedFunction,
-} from "./pinned-function-lowerer.js";
+import { lowerMat4InvertCpp } from "./pinned-function-lowerer.js";
 import {
     PinnedNumericLowerer,
     type PinnedBinding,
 } from "./pinned-numeric-lowerer.js";
 
+import { pinnedVec3Call, pinnedVec3Calls } from "./pinned-vec3.js";
 import { lowerRotationPointerDrag } from "./rotation-pointer-drag-lowerer.js";
 import { recordAt } from "../compiler/record-access.js";
 
@@ -34,30 +33,12 @@ export function lowerPointerDrag(
         materialFactory.parameters[1]!.initializer!,
         materialFactory.getSourceFile(),
     );
-    calls.set(
-        "normalizeVec3Obj",
-        (args) => `normalize_vec3(${args.join(", ")})`,
+    calls.set("normalizeVec3Obj", (args) =>
+        pinnedVec3Call("normalizeVec3", args),
     );
-    calls.set("dotVec3", (args) => `drag_dot(${args.join(", ")})`);
+    for (const [name, spelling] of pinnedVec3Calls("dotVec3"))
+        calls.set(name, spelling);
     const vector = (cpp: string): PinnedBinding => ({ cpp, type: "vec3" });
-    const vec3Literal = (x: string, y: string, z: string): string =>
-        `Vec3d{${x}, ${y}, ${z}}`;
-    const parameters = (names: string[]) =>
-        names.map((name) => ({
-            pinned: name,
-            kind: "record" as const,
-            cpp: name,
-            cppType: "Vec3d",
-            annotation: "Vec3",
-            binding: vector(name),
-        }));
-    const dot = lowerPinnedFunction(
-        context,
-        "src/math/dot-vec3.ts",
-        "dotVec3",
-        parameters(["a", "b"]),
-        { cppName: "drag_dot", calls, returns: "double" },
-    );
     const ray = context.functionDeclaration(MATH, "rayPlaneIntersect");
     const rayLowerer: PinnedNumericLowerer = new PinnedNumericLowerer(
         ray.file,
@@ -68,7 +49,7 @@ export function lowerPointerDrag(
                 ),
             ),
             calls,
-            vec3Literal,
+            recordLiteral: recordLiteralCpp,
             returnValue: (expression) =>
                 expression?.kind === ts.SyntaxKind.NullKeyword
                     ? "std::nullopt"
@@ -93,7 +74,7 @@ export function lowerPointerDrag(
                 ["camPos", "ref", "axis"].map((name) => [name, vector(name)]),
             ),
             calls,
-            vec3Literal,
+            recordLiteral: recordLiteralCpp,
             returnValue: (expression) => normalLowerer.expression(expression!),
         },
     );
@@ -194,7 +175,7 @@ export function lowerPointerDrag(
             }
             return undefined;
         },
-        vec3Literal,
+        recordLiteral: recordLiteralCpp,
     });
     // Every native pointer gizmo supplies its root position as the live anchor.
     // Read each factory's update option; absent options retain the source default.
@@ -269,7 +250,7 @@ export function lowerPointerDrag(
             ),
         ]),
         calls,
-        vec3Literal,
+        recordLiteral: recordLiteralCpp,
     });
     const local = context.functionDeclaration(MATH, "worldDeltaToLocal");
     const localReturn = local.declaration.body!.statements.at(-1)!;
@@ -286,7 +267,7 @@ export function lowerPointerDrag(
                 ]),
             ]),
             calls,
-            vec3Literal,
+            recordLiteral: recordLiteralCpp,
             returnValue: (expression) => localLowerer.expression(expression!),
         },
     );
@@ -304,7 +285,6 @@ export function lowerPointerDrag(
     return `
 namespace {
 ${lowerMat4InvertCpp(context)}
-${dot}
 ${rotation ? lowerRotationPointerDrag(context) : ""}
 // ${context.provenance(MATH, "rayPlaneIntersect")}
 std::optional<Vec3d> drag_ray_plane(const Vec3d& rayOrigin, const Vec3d& rayDir,
@@ -318,7 +298,6 @@ ${normal.declaration
     .flatMap((statement) => normalLowerer.statement(statement, "    "))
     .join("\n")}
 }
-struct DragStep { Vec3d delta; double distance = 0.0; };
 // ${context.provenance(POINTER, "handlePointerMove")}
 DragStep drag_step(const Vec3d& hit, const Vec3d& last, const Vec3d& start,
     const Vec3d& axis, bool axis_mode) {
@@ -348,14 +327,11 @@ Vec3d drag_axis(Engine& engine, const EditGizmoRecord& drag) {
         ? transform_direction_by_world(upstream::mesh_world_matrix(engine, ${recordAt("engine.meshes", "drag.attached_node")}), drag.local_axis)
         : drag.local_axis;
 }
-Vec3d drag_anchor(const Engine& engine, const EditGizmoRecord& drag) {
-    return ${recordAt("engine.transform_nodes", "drag.root")}.position;
-}
 Vec3d drag_plane(PointerDragDispatcher& state, const EditGizmoRecord& drag, const Vec3d& hit) {
     Engine& engine = *state.engine;
     const auto& scene = utility_layer_scene(engine, state.layer);
     const auto axis = drag_axis(engine, drag);
-    return drag.plane_drag ? normalize_vec3(axis)
+    return drag.plane_drag ? ${pinnedVec3Call("normalizeVec3", ["axis"])}
         : drag_axis_plane(upstream::camera_position(${recordAt("engine.cameras", "scene.camera")}), hit, axis);
 }
 void drag_update_plane(PointerDragDispatcher& state, const EditGizmoRecord& drag, const Vec3d& hit) {
@@ -382,28 +358,6 @@ std::optional<Vec3d> drag_pointer_hit(PointerDragDispatcher& state, const Platfo
     const auto& origin = info.ray->origin;
     const auto& direction = info.ray->direction;
     return drag_ray_plane({origin[0], origin[1], origin[2]}, {direction[0], direction[1], direction[2]}, state.plane_point, state.plane_normal);
-}
-PointerDragHandle drag_pick(PointerDragDispatcher& state, const PickingInfo& info) {
-    if (!info.hit || info.picked_kind != PickedNodeKind::mesh) return {};
-    for (const auto drag : state.drags) {
-        if (pointer_drag_has_collider(*state.engine, drag, picked_mesh(info))) return drag;
-    }
-    return {};
-}
-void drag_clear_hover(PointerDragDispatcher& state) {
-    if (state.hovered.value < state.engine->edit_gizmos.size()) {
-        ${recordAt("state.engine->edit_gizmos", "state.hovered")}.hovering = false;
-        pointer_drag_hover(*state.engine, state.hovered, false);
-    }
-    state.hovered = {};
-}
-void drag_end(PointerDragDispatcher& state) {
-    if (state.active.value < state.engine->edit_gizmos.size()) {
-        ${recordAt("state.engine->edit_gizmos", "state.active")}.dragging = false;
-        pointer_drag_hover(*state.engine, state.active, false);
-    }
-    state.active = {};
-    state.pick_pending = false;
 }
 // ${context.provenance(POINTER, "installDispatcher", "handlePointerDown/Move/Up and handleHoverMove")}
 void drag_event(PointerDragDispatcher& state, unsigned event_kind, const PlatformMouseEvent& event) {
@@ -457,7 +411,7 @@ ${
             auto& node = ${recordAt("engine.meshes", "drag.attached_node")};
             const auto delta = drag_local_delta(engine, node, step.delta);
             node.position = {node.position.x + delta.x, node.position.y + delta.y, node.position.z + delta.z};
-            mark_mesh_dirty(engine, drag.attached_node);
+            node_trs_written(engine, drag.attached_node);
         }
         return;
     }
@@ -476,13 +430,6 @@ ${
 }
 } // namespace
 
-void pointer_drag_hover(Engine& engine, PointerDragHandle handle, bool hovered) {
-    if (handle.value >= engine.edit_gizmos.size()) return;
-    const auto& drag = ${recordAt("engine.edit_gizmos", "handle")};
-    for (const auto mesh : drag.visible_meshes) {
-        ${recordAt("engine.meshes", "mesh")}.material = hovered ? drag.hover_material : drag.colored_material;
-    }
-}
 void initialize_pointer_gizmo(Engine& engine, UtilityLayerHandle layer, EditGizmoHandle handle, MaterialHandle material, bool plane) {
     auto& drag = ${recordAt("engine.edit_gizmos", "handle")};
     drag.plane_drag = plane;
@@ -529,27 +476,6 @@ js::Callback<void(js::BaseEventRef)> pointer_drag_listener(const std::shared_ptr
     return [weak = std::weak_ptr<PointerDragDispatcher>(state), kind](js::BaseEventRef event) {
         if (auto live = weak.lock()) drag_event(*live, kind, event.as<PlatformMouseEvent>());
     };
-}
-void set_pointer_drag_cleanup(const std::shared_ptr<PointerDragDispatcher>& state, js::Callback<void()> cleanup) {
-    state->cleanup = std::move(cleanup);
-}
-js::Callback<void()> register_pointer_drag(const std::shared_ptr<PointerDragDispatcher>& state, PointerDragHandle drag) {
-    state->drags.push_back(drag);
-    return js::make_closure(std::tuple{state, drag}, [](auto& captures) {
-        const auto& state = std::get<0>(captures);
-        const auto drag = std::get<1>(captures);
-        auto& drags = state->drags;
-        const auto found = std::find_if(drags.begin(), drags.end(), [drag](auto item) { return item.value == drag.value; });
-        if (found == drags.end()) return;
-        drags.erase(found);
-        if (state->active.value == drag.value) drag_end(*state);
-        if (state->hovered.value == drag.value) drag_clear_hover(*state);
-        if (drags.empty()) {
-            auto cleanup = std::move(state->cleanup);
-            if (cleanup) cleanup();
-            dispose_picker(*state->engine, state->picker);
-        }
-    });
 }
 `;
 }

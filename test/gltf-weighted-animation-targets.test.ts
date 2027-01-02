@@ -209,7 +209,7 @@ using Json=nlohmann::json;
 struct Node {double parentIdx;};
 struct Override {int id;};
 struct Skeleton {std::shared_ptr<Override> overrides;};
-struct Target {const std::vector<Node>* nodes;std::vector<Skeleton> skeletons;std::shared_ptr<Override> overrides;std::optional<std::vector<float>> baseRot;std::vector<float> trs,localMat,worldMat;std::vector<std::int32_t> topoOrder;std::vector<float> tWeight,rWeight,sWeight;bool active;};
+struct Target {const std::vector<Node>* nodes;std::vector<Skeleton> skeletons;std::shared_ptr<Override> overrides;std::optional<std::vector<float>> baseRot;std::vector<float> trs,localMat,worldMat;std::vector<double> topoOrder;std::vector<float> tWeight,rWeight,sWeight;bool active;};
 using GltfWeightedNodes=std::vector<Node>;
 using GltfWeightedTarget=Target;
 using GltfAnimationFloats=std::vector<float>;
@@ -223,7 +223,7 @@ struct Transport {
     auto overrides(const Skeleton& skeleton){return skeleton.overrides;}
     ${cppFunction(transport.dispatcher, "std::shared_ptr<GltfWeightedTarget> lookup(")}
     ${cppFunction(transport.dispatcher, "void publish(")}
-    auto create_target(const std::vector<Node>& nodes,const std::vector<Skeleton>& skeletons,std::shared_ptr<Override> overrides,std::optional<std::vector<float>> baseRot,std::vector<float> trs,std::vector<float> localMat,std::vector<float> worldMat,std::vector<std::int32_t> topoOrder,std::vector<float> tWeight,std::vector<float> rWeight,std::vector<float> sWeight,bool active){
+    auto create_target(const std::vector<Node>& nodes,const std::vector<Skeleton>& skeletons,std::shared_ptr<Override> overrides,std::optional<std::vector<float>> baseRot,std::vector<float> trs,std::vector<float> localMat,std::vector<float> worldMat,std::vector<double> topoOrder,std::vector<float> tWeight,std::vector<float> rWeight,std::vector<float> sWeight,bool active){
         return std::make_shared<Target>(Target{&nodes,skeletons,std::move(overrides),std::move(baseRot),std::move(trs),std::move(localMat),std::move(worldMat),std::move(topoOrder),std::move(tWeight),std::move(rWeight),std::move(sWeight),active});
     }
     void reset_target(Target& target){events.push_back({"reset",bool(lookup(*target.nodes))});if(fail){fail=false;throw std::runtime_error("reset failed");}}

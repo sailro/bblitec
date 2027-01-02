@@ -30,15 +30,7 @@ void publish_gltf_deformation(MeshRecord& mesh,${sceneParent ? "" : " const Matr
         mesh.parent_world = node_world;
     }`
     }
-    mesh.morph_weights = {};
-    for (std::size_t target = 0; target < morph_weights.size() && target < mesh.morph_weights.size(); ++target)
-        mesh.morph_weights[target] = morph_weights[target];
-#if BBLITE_GPU_MORPH_STORAGE
-    if (mesh.morph_storage_weights != morph_weights) {
-        mesh.morph_storage_weights = morph_weights;
-        ++mesh.morph_weights_version;
-    }
-#endif
+    upstream::store_morph_target_weights(mesh, morph_weights.size(), morph_weights);
     ++mesh.transform_version;
 }
 `;

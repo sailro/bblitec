@@ -1,7 +1,7 @@
 /**
  * The third-party notices a release package owes, for every platform: one
- * entry per dependency the build links, named by what the generated scene
- * reaches and read from where the dependency was built -- the trimmed SDL,
+ * entry per dependency the build links, as its configure recorded them, read
+ * from where the dependency was built -- the trimmed SDL,
  * RmlUi, LabSound and Dawn artifacts carry their own notices, vcpkg ports
  * their `copyright` files. Every vcpkg port the linked ports depend on (the
  * install's `vcpkg/status` graph) is included too, so a transitive library
@@ -12,10 +12,10 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { readCacheConfiguration } from "./build-stamp.js";
 import { discoverDevelopmentTools } from "./development-tools.js";
-import { imageCodecs } from "./image-codec-manifest.js";
+import { asObject } from "./json-fields.js";
 import { compilerRepositoryRoot } from "./repository-root.js";
 import { readShippingProfile } from "./shipping-profile.js";
-import { isMainModule, parseFlags } from "./tooling/flags.js";
+import { type ParsedFlags, runCli } from "./tooling/flags.js";
 
 export type NoticePlatform = "windows" | "linux" | "macos" | "android" | "ios";
 
@@ -31,9 +31,8 @@ export interface NoticeRequest {
     platform: NoticePlatform;
     /** The build's CMake cache. */
     cache: Readonly<Record<string, string>>;
-    /** The generated scene's runtime features and image codecs. */
+    /** The generated scene's runtime features. */
     runtime: readonly string[];
-    codecs: readonly string[];
     /** Android: the NDK whose libc++_shared.so the package carries. */
     ndk?: string;
 }
@@ -46,92 +45,94 @@ interface PackageNotice {
 
 const repositoryRoot = (): string => compilerRepositoryRoot();
 
-/** A vcpkg port the notice table names: its notice file and the port. */
-interface PortNotice {
-    name: string;
-    port: string;
+/** The notice file of a port whose project has a name of its own; another port's is `<port>.txt`. */
+const noticeNames: Readonly<Record<string, string>> = {
+    "boost-charconv": "Boost.Charconv.txt",
+    freetype: "FreeType.txt",
+    harfbuzz: "HarfBuzz.txt",
+    icu: "ICU.txt",
+    lunasvg: "LunaSVG.txt",
+    plutovg: "PlutoVG.txt",
+    sdl3: "SDL3.txt",
+    "sdl3-image": "SDL3_image.txt",
+    sqlite3: "SQLite.txt",
+};
+
+export const noticeName = (port: string): string =>
+    noticeNames[port] ?? `${port}.txt`;
+
+const vcpkgPlatforms: Readonly<Record<NoticePlatform, string>> = {
+    windows: "windows",
+    linux: "linux",
+    macos: "osx",
+    android: "android",
+    ios: "ios",
+};
+
+/** Whether a `native/vcpkg.json` platform expression (`a`, `!a`, `a | b`, `!a & !b`) selects `platform`. */
+function selectsPlatform(
+    expression: string,
+    platform: NoticePlatform,
+): boolean {
+    const names = new Set(Object.values(vcpkgPlatforms));
+    return expression.split("|").some((alternative) =>
+        alternative.split("&").every((term) => {
+            const [, not, name] = /^\s*(!?)\s*([a-z0-9]+)\s*$/.exec(term) ?? [];
+            if (name === undefined || !names.has(name))
+                throw new Error(
+                    `native/vcpkg.json platform expression '${expression}' is not one the package notices read.`,
+                );
+            return (name === vcpkgPlatforms[platform]) !== (not === "!");
+        }),
+    );
 }
 
 /**
- * The ports a scene's reached features link, with the notice file names
- * packages use. A dependency `native/vcpkg.json` names must appear here
- * (test/package-notices.test.ts).
+ * The vcpkg ports a build links on `platform`: those of `native/vcpkg.json`
+ * itself and of its features the build selected
+ * (`native/dependency-features.cmake`).
  */
-export function linkedPortNotices(request: NoticeRequest): PortNotice[] {
-    const has = (feature: string): boolean => request.runtime.includes(feature);
-    const cache = (name: string): string => request.cache[name] ?? "";
-    const unix = request.platform !== "windows";
-    const ports: PortNotice[] = [];
-    if (!cache("BBLITE_SDL_DIR"))
-        ports.push({ name: "SDL3.txt", port: "sdl3" });
-    // The features native/CMakeLists.txt links nlohmann-json and yyjson for.
-    if (
-        [
-            "export:gltf",
-            "loader:gltf",
-            "loader:gltf-runtime",
-            "loader:babylon",
-            "environment:env",
-            "data:json",
-        ].some(has)
-    ) {
-        ports.push({ name: "nlohmann-json.txt", port: "nlohmann-json" });
-        ports.push({ name: "yyjson.txt", port: "yyjson" });
-    }
-    if (
-        request.platform === "macos" ||
-        request.platform === "ios" ||
-        (request.platform === "android" && has("ui:rml"))
-    )
-        ports.push({ name: "Boost.Charconv.txt", port: "boost-charconv" });
-    const codecs = new Set(request.codecs);
-    // Capture writes PNG screenshots through SDL_image.
-    if (cache("BBLITE_VISUAL_CAPTURE") !== "OFF") codecs.add("png");
-    for (const codec of codecs) {
-        const metadata = imageCodecs.find((entry) => entry.codec === codec);
-        if (!metadata)
+export function linkedPorts(
+    platform: NoticePlatform,
+    dependencies: readonly string[],
+    root = repositoryRoot(),
+): string[] {
+    const manifest = asObject(
+        JSON.parse(readFileSync(join(root, "native", "vcpkg.json"), "utf8")),
+    );
+    const features = asObject(manifest?.features);
+    const ports = new Set<string>();
+    const collect = (value: unknown, where: string): void => {
+        if (!Array.isArray(value))
+            throw new Error(`native/vcpkg.json ${where} has no dependencies.`);
+        for (const item of value as readonly unknown[]) {
+            const entry = asObject(item);
+            const name = entry ? entry.name : item;
+            const expression = entry?.platform;
+            if (
+                typeof name !== "string" ||
+                (expression !== undefined && typeof expression !== "string")
+            )
+                throw new Error(
+                    `native/vcpkg.json ${where} has a malformed dependency.`,
+                );
+            if (
+                expression === undefined ||
+                selectsPlatform(expression, platform)
+            )
+                ports.add(name);
+        }
+    };
+    collect(manifest?.dependencies, "root");
+    for (const dependency of dependencies) {
+        const feature = asObject(features?.[dependency]);
+        if (!feature)
             throw new Error(
-                `Unknown BBLITE_IMAGE_CODECS entry '${codec}'; regenerate the scene.`,
+                `The build links '${dependency}', which is no feature of native/vcpkg.json.`,
             );
-        ports.push({ name: "SDL3_image.txt", port: "sdl3-image" });
-        for (const [name, port] of Object.entries(metadata.licenses))
-            ports.push({ name, port });
+        collect(feature.dependencies, `feature '${dependency}'`);
     }
-    if (has("physics:world"))
-        ports.push({ name: "bullet3.txt", port: "bullet3" });
-    if (has("navigation:recast"))
-        ports.push({ name: "recastnavigation.txt", port: "recastnavigation" });
-    if (has("ui:rml") || has("text:layout"))
-        ports.push({ name: "FreeType.txt", port: "freetype" });
-    if (has("ui:rml") && unix) {
-        // freetype[png] on these platforms: the system color fonts use PNG glyphs.
-        ports.push({ name: "libpng.txt", port: "libpng" });
-        ports.push({ name: "zlib.txt", port: "zlib" });
-    }
-    if (has("text:layout"))
-        ports.push({ name: "HarfBuzz.txt", port: "harfbuzz" });
-    // The RmlUi SVG plugin links LunaSVG where ui:inline-svg is reached, and
-    // in every development build (native/dependency-features.cmake).
-    if (
-        has("ui:rml") &&
-        (has("ui:inline-svg") || cache("BBLITE_MINSIZE") !== "ON")
-    ) {
-        ports.push({ name: "LunaSVG.txt", port: "lunasvg" });
-        ports.push({ name: "PlutoVG.txt", port: "plutovg" });
-    }
-    if (has("data:locale") && unix)
-        ports.push({ name: "ICU.txt", port: "icu" });
-    if (has("platform:http") && unix)
-        ports.push({ name: "curl.txt", port: "curl" });
-    if (has("platform:compression")) {
-        ports.push({ name: "zlib.txt", port: "zlib" });
-        ports.push({ name: "libdeflate.txt", port: "libdeflate" });
-    }
-    if (has("platform:meshopt"))
-        ports.push({ name: "meshoptimizer.txt", port: "meshoptimizer" });
-    if (has("storage:indexeddb"))
-        ports.push({ name: "SQLite.txt", port: "sqlite3" });
-    return ports;
+    return [...ports];
 }
 
 interface InstalledPort {
@@ -256,12 +257,22 @@ export function packageNotices(
     // A trimmed SDL carries the notices of exactly the code it compiles
     // (tools/build-sdl-min.ps1); vcpkg's sdl3 notice covers its own build.
     if (sdl) add("SDL3.txt", join(sdl, "NOTICES.txt"));
-    const linked = linkedPortNotices(request);
-    for (const { name, port } of linked)
-        add(name, join(share, port, "copyright"));
+    const selected = request.cache.BBLITE_DEPENDENCIES;
+    if (selected === undefined)
+        throw new Error(
+            "The build records no BBLITE_DEPENDENCIES; configure it again.",
+        );
+    const named = new Set(
+        linkedPorts(
+            request.platform,
+            selected === "" ? [] : selected.split(";"),
+            root,
+        ),
+    );
+    for (const port of named)
+        add(noticeName(port), join(share, port, "copyright"));
     // What the linked ports themselves depend on, transitively.
     const ports = installedPorts(installed, triplet);
-    const named = new Set(linked.map(({ port }) => port));
     const pending = [...named];
     const reached = new Map<string, InstalledPort>();
     while (pending.length > 0) {
@@ -285,7 +296,7 @@ export function packageNotices(
     );
     for (const [port, entry] of byName) {
         if (!named.has(port) && !sharesOnly(installed, triplet, port, entry))
-            add(`${port}.txt`, join(share, port, "copyright"));
+            add(noticeName(port), join(share, port, "copyright"));
     }
 
     if (has("ui:rml")) {
@@ -362,25 +373,7 @@ export function copyPackageNotices(
         copyFileSync(notice.source, join(directory, notice.name));
 }
 
-/**
- * `node dist/src/package-notices.js --build-directory <dir> --platform <p>
- * --output <licenses> [--ndk <ndk>] [--cmake <cmake>]`: the notices of that
- * build, copied into the licenses directory.
- */
-function main(): void {
-    const parsed = parseFlags(
-        process.argv.slice(2),
-        {
-            value: [
-                "--build-directory",
-                "--platform",
-                "--output",
-                "--ndk",
-                "--cmake",
-            ],
-        },
-        "package-notices",
-    );
+function main(parsed: ParsedFlags): void {
     const buildDirectory = parsed.values.get("--build-directory");
     const platform = noticePlatforms.find(
         (candidate) => candidate === parsed.values.get("--platform"),
@@ -388,7 +381,7 @@ function main(): void {
     const output = parsed.values.get("--output");
     if (!buildDirectory || !platform || !output)
         throw new Error(
-            `package-notices: --build-directory <dir> --platform ${noticePlatforms.join("|")} --output <licenses> [--ndk <ndk>] [--cmake <cmake>]`,
+            "package-notices needs --build-directory, --platform and --output; see --help.",
         );
     const cache = readCacheConfiguration(buildDirectory);
     if (!cache)
@@ -408,7 +401,6 @@ function main(): void {
         platform,
         cache,
         runtime: profile.runtime,
-        codecs: profile.codecs,
         ...(ndk !== undefined ? { ndk } : {}),
     });
     copyPackageNotices(notices, output);
@@ -417,11 +409,21 @@ function main(): void {
     );
 }
 
-if (isMainModule(import.meta.url)) {
-    try {
-        main();
-    } catch (error) {
-        console.error(error instanceof Error ? error.message : String(error));
-        process.exitCode = 1;
-    }
-}
+runCli(
+    import.meta.url,
+    {
+        name: "package-notices",
+        invocation: "node dist/src/package-notices.js",
+        flags: {
+            value: [
+                "--build-directory",
+                "--platform",
+                "--output",
+                "--ndk",
+                "--cmake",
+            ],
+        },
+        summary: `copy the notices of a build into a licenses directory; --build-directory, --platform ${noticePlatforms.join("|")} and --output are required`,
+    },
+    main,
+);

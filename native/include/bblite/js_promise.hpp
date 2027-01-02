@@ -2,7 +2,6 @@
 
 #include <bblite/js_callback.hpp>
 #include <bblite/js_error.hpp>
-#include <bblite/js_module_namespace.hpp>
 #include <bblite/pal_event_loop.hpp>
 
 #include <array>
@@ -19,10 +18,6 @@ template <typename T, typename Convert> struct PromiseAdoption {
     Promise<T> source;
     Convert convert;
 };
-
-template <typename T, typename Convert> auto adopt_promise(Promise<T> source, Convert convert) {
-    return PromiseAdoption<T, Convert>{std::move(source), std::move(convert)};
-}
 
 /** How a return settles its promise: none yet, a value, a promise to adopt, or an adoption. */
 template <typename T>
@@ -48,15 +43,18 @@ namespace promise_detail {
 template <typename T> struct State {
     using Fulfilled = Callback<void(const T&)>;
     using Rejected = Callback<void(std::exception_ptr)>;
+    /** Its callbacks, or in their place the coroutine that awaits the outcome. */
     struct Reaction {
         Fulfilled fulfilled;
         Rejected rejected;
+        pal::EventLoop::ContinuationId continuation = 0;
         void gc_trace(const TraceVisitor& visitor) const {
             visitor(fulfilled);
             visitor(rejected);
         }
     };
-    pal::EventLoop* loop = &pal::EventLoop::current();
+    /** The realm's loop; none in a program without one, whose promises can settle but queue no job. */
+    pal::EventLoop* loop = pal::EventLoop::current_if_any();
     std::thread::id owner = std::this_thread::get_id();
     std::variant<std::monostate, T, Error> outcome;
     std::vector<Reaction> reactions;
@@ -68,6 +66,8 @@ template <typename T> struct State {
         if (owner != std::this_thread::get_id())
             throw std::logic_error("A Promise crossed realm ownership.");
     }
+    /** The loop its reactions run on. */
+    [[nodiscard]] pal::EventLoop& jobs() const { return loop ? *loop : pal::EventLoop::current(); }
     void gc_trace(const TraceVisitor& visitor) const {
         if (const auto* value = std::get_if<1>(&outcome))
             visitor(*value);
@@ -101,10 +101,10 @@ template <typename T> class Promise {
         virtual ~View() = default;
         virtual const void* get() const noexcept = 0;
         virtual void require_owner() const = 0;
-        virtual pal::EventLoop* event_loop() const = 0;
         virtual bool pending() const = 0;
         virtual T result() const = 0;
         virtual void observe(typename State::Fulfilled, typename State::Rejected) const = 0;
+        virtual void resumes(pal::EventLoop::ContinuationId) const = 0;
         virtual void gc_trace(const TraceVisitor&) const = 0;
     };
     template <typename U, typename Convert> struct ResultView final : View {
@@ -114,7 +114,6 @@ template <typename T> class Promise {
             : source(std::move(input)), convert(std::move(conversion)) {}
         const void* get() const noexcept override { return source.get(); }
         void require_owner() const override { source.require_owner(); }
-        pal::EventLoop* event_loop() const override { return source.event_loop(); }
         bool pending() const override { return source.pending(); }
         T result() const override { return convert(source.result_value()); }
         void observe(typename State::Fulfilled fulfilled,
@@ -127,6 +126,9 @@ template <typename T> class Promise {
                         std::get<1>(environment).snapshot()(std::get<0>(environment)(value));
                     }),
                 std::move(rejected));
+        }
+        void resumes(pal::EventLoop::ContinuationId continuation) const override {
+            source.resumes(continuation);
         }
         void gc_trace(const TraceVisitor& visitor) const override {
             visitor(source);
@@ -194,13 +196,14 @@ public:
             return;
         state_->resolving = true;
         if (get() == other.get()) {
-            settle(std::make_exception_ptr(std::runtime_error("Promise cannot resolve to itself")));
+            settle(std::make_exception_ptr(
+                NamedError("TypeError", "Promise cannot resolve to itself")));
             return;
         }
         // Resolution locks immediately; invoking the adopted promise's then
         // protocol is a separate job, even when it is already fulfilled.
-        state_->loop->queue_microtask([result = *this, other,
-                                       convert = std::move(convert)]() mutable {
+        state_->jobs().queue_microtask([result = *this, other,
+                                        convert = std::move(convert)]() mutable {
             other.observe(
                 make_closure(
                     std::tuple{result, std::move(convert)},
@@ -231,12 +234,15 @@ public:
             view_->observe(std::move(fulfilled), std::move(rejected));
             return;
         }
-        state_->handled = true;
-        Reaction reaction{std::move(fulfilled), std::move(rejected)};
-        if (std::holds_alternative<std::monostate>(state_->outcome))
-            state_->reactions.push_back(std::move(reaction));
+        react({std::move(fulfilled), std::move(rejected)});
+    }
+    /** Resumes the coroutine of `continuation` in the turn a reaction would run in. */
+    void resumes(pal::EventLoop::ContinuationId continuation) const {
+        require_owner();
+        if (view_)
+            view_->resumes(continuation);
         else
-            enqueue(std::move(reaction));
+            react({{}, {}, continuation});
     }
     template <typename F> auto then(F callback) const {
         using Returned = std::invoke_result_t<F&, const T&>;
@@ -337,11 +343,7 @@ public:
         std::shared_ptr<View> view;
         bool await_ready() const noexcept { return false; }
         template <typename P> void await_suspend(std::coroutine_handle<P> continuation) {
-            const auto id = continuation.promise().continuation;
-            const Promise source(state, view);
-            auto* loop = source.event_loop();
-            source.observe([loop, id](const T&) { loop->resume_continuation(id); },
-                           [loop, id](std::exception_ptr) { loop->resume_continuation(id); });
+            Promise(state, view).resumes(continuation.promise().continuation);
         }
         T await_resume() const { return Promise(state, view).result_value(); }
     };
@@ -407,7 +409,6 @@ private:
         if (view_)
             throw std::logic_error("A promise result view does not expose a resolver.");
     }
-    pal::EventLoop* event_loop() const { return view_ ? view_->event_loop() : state_->loop; }
     T result_value() const {
         if (view_)
             return view_->result();
@@ -423,12 +424,12 @@ private:
         else
             state_->outcome.template emplace<1>(std::move(value));
         if (state_->outcome.index() == 2 && !state_->handled) {
-            state_->loop->after_microtasks([state = state_] {
+            state_->jobs().after_microtasks([state = state_] {
                 if (state->handled)
                     return;
-                state->loop->post([state] {
+                state->jobs().post([state] {
                     if (!state->handled)
-                        state->loop->report_unhandled_rejection(std::get<2>(state->outcome));
+                        state->jobs().report_unhandled_rejection(std::get<2>(state->outcome));
                 });
             });
         }
@@ -436,8 +437,19 @@ private:
         for (auto& reaction : reactions)
             enqueue(std::move(reaction));
     }
+    void react(Reaction reaction) const {
+        state_->handled = true;
+        if (std::holds_alternative<std::monostate>(state_->outcome))
+            state_->reactions.push_back(std::move(reaction));
+        else
+            enqueue(std::move(reaction));
+    }
     void enqueue(Reaction reaction) const {
-        state_->loop->queue_microtask([state = state_, reaction = std::move(reaction)] {
+        if (reaction.continuation) {
+            state_->jobs().queue_resumption(reaction.continuation);
+            return;
+        }
+        state_->jobs().queue_microtask([state = state_, reaction = std::move(reaction)] {
             if (const auto* value = std::get_if<1>(&state->outcome))
                 reaction.fulfilled(*value);
             else
@@ -448,21 +460,29 @@ private:
     std::shared_ptr<View> view_;
 };
 
-/** Import evaluation and settlement occur after the current synchronous job. */
-inline Promise<ModuleNamespace> import_module(std::shared_ptr<ModuleActivation> module) {
-    Promise<ModuleNamespace> result;
-    pal::EventLoop::current().queue_microtask([module = std::move(module), result] {
-        try {
-            module->evaluate();
-            result.resolve(module->module_namespace());
-        } catch (const pal::WorkerTerminated&) {
-            throw;
-        } catch (...) {
-            result.reject(std::current_exception());
+/** What `await` waits for: a promise, or the turn a value that is none takes. */
+template <typename T> class Awaited {
+public:
+    explicit Awaited(T value) : source_(std::in_place_index<0>, std::move(value)) {}
+    explicit Awaited(const Promise<T>& promise)
+        : source_(std::in_place_index<1>, promise.operator co_await()) {}
+    bool await_ready() const noexcept { return false; }
+    template <typename P> void await_suspend(std::coroutine_handle<P> continuation) {
+        if (auto* promise = std::get_if<1>(&source_)) {
+            promise->await_suspend(continuation);
+            return;
         }
-    });
-    return result;
-}
+        pal::EventLoop::current().queue_resumption(continuation.promise().continuation);
+    }
+    T await_resume() {
+        if (const auto* promise = std::get_if<1>(&source_))
+            return promise->await_resume();
+        return std::move(std::get<0>(source_));
+    }
+
+private:
+    std::variant<T, typename Promise<T>::Awaiter> source_;
+};
 
 inline std::string promise_error_message(std::exception_ptr error) {
     try {
@@ -472,35 +492,6 @@ inline std::string promise_error_message(std::exception_ptr error) {
     } catch (...) {
         return "";
     }
-}
-
-/**
- * The value of the promise `start` returns: the entry realm reads an `await`'s
- * settlement in place, so a lowered coroutine it calls runs on a private loop
- * that closes once the promise settles. A rejection is thrown.
- */
-template <typename T, typename Start> T settle_in_place(Start start) {
-    std::optional<T> value;
-    std::exception_ptr failure;
-    {
-        pal::EventLoop loop;
-        loop.run([&] {
-            start().observe(
-                [&](const T& settled) {
-                    value = settled;
-                    loop.close();
-                },
-                [&](std::exception_ptr error) {
-                    failure = error;
-                    loop.close();
-                });
-        });
-    }
-    if (failure)
-        std::rethrow_exception(failure);
-    if (!value)
-        throw std::logic_error("A promise awaited in place did not settle.");
-    return std::move(*value);
 }
 
 } // namespace bbl::js

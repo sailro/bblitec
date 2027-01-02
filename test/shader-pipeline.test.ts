@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { lowerWgslShaderProgram } from "../src/shader-ir.js";
 import { emitNativeWgslProgram } from "../src/shader-wgsl-emitter.js";
-import { composeStandaloneWgsl } from "../src/shader-material-programs.js";
+import { shaderUniformValueLayout } from "../src/shader-material-programs.js";
 import { fixtureShaderProgram as predeclaredProgram } from "./shader-program-fixtures.js";
 import {
     blitFragmentWgsl,
@@ -123,19 +123,93 @@ test("lowers matrix, varying, branch, and discard WGSL nodes", () => {
     assert.match(fragment, /\sdiscard;/);
 });
 
-test("composes Babylon custom shader snippets into standalone WGSL", () => {
-    const source = composeStandaloneWgsl(
-        predeclaredProgram("circular-cutout"),
-        "struct Scene {} @group(0) @binding(0) var<uniform> scene: Scene;",
-        "vertex",
+test("declares a program's resources with the types the pin's prelude gives them", () => {
+    const vertex = "@vertex fn mainVertex() -> @builtin(position) vec4<f32> {";
+    const program = lowerWgslShaderProgram({
+        ...predeclaredProgram("circular-cutout"),
+        vertexSource: `${vertex}
+    return vec4<f32>(0.0);
+}`,
+        fragmentSource: `@fragment fn mainFragment() -> @location(0) vec4<f32> {
+    return vec4<f32>(LIMIT);
+}`,
+        samplerDeclarations: [
+            {
+                name: "layers",
+                sampleType: "float",
+                viewDimension: "2d-array",
+                comparison: false,
+            },
+            {
+                name: "shadow",
+                sampleType: "depth",
+                viewDimension: "2d-array",
+                comparison: true,
+            },
+        ],
+        externalTextures: ["video"],
+        storageBuffers: [{ name: "rows", type: "array<vec4<f32>>" }],
+        defines: [
+            { name: "ENABLED", value: true },
+            { name: "LIMIT", value: 2 },
+        ],
+        useThinInstances: true,
+        useThinInstanceColors: true,
+    });
+    assert.deepEqual(program.prelude.textures, [
+        {
+            name: "layers",
+            textureType: "texture_2d_array<f32>",
+            samplerType: "sampler",
+        },
+        {
+            name: "shadow",
+            textureType: "texture_depth_2d_array",
+            samplerType: "sampler_comparison",
+        },
+        {
+            name: "video",
+            textureType: "texture_external",
+            samplerType: "sampler",
+        },
+    ]);
+    assert.deepEqual(
+        program.reflection.attributes.map(
+            ({ name, location, type }) => `${location} ${name}: ${type}`,
+        ),
+        [
+            "0 position: vec3<f32>",
+            "3 uv: vec2<f32>",
+            "16 world0: vec4<f32>",
+            "17 world1: vec4<f32>",
+            "18 world2: vec4<f32>",
+            "19 world3: vec4<f32>",
+            "20 instanceColor: vec4<f32>",
+        ],
     );
-    assert.match(source, /@group\(0\) @binding\(0\)/);
-    assert.match(source, /worldViewProjection: mat4x4<f32>/);
-    assert.match(source, /@group\(1\) @binding\(0\) var<uniform> shaderSystem/);
-    assert.doesNotMatch(source, /var<uniform> shaderUniforms/);
-    assert.match(source, /@location\(0\) position: vec3<f32>/);
-    assert.match(source, /@location\(1\) uv: vec2<f32>/);
-    assert.match(source, /@vertex\s+fn mainVertex/);
+    const fragment = emitNativeWgslProgram(program, "fragment");
+    assert.match(fragment, /const ENABLED:bool = true;const LIMIT:f32 = 2\.0;/);
+    // The baked video frame binds as a plain texture.
+    assert.match(fragment, /var video: texture_2d<f32>;/);
+});
+
+test("refuses a uniform the native stages cannot fill", () => {
+    const layout = (uniform: string) => () =>
+        shaderUniformValueLayout([uniform]);
+    assert.throws(layout("count:u32"), /'count:u32' has a type with no native/);
+    assert.throws(
+        layout("alphaCutoff:f32"),
+        /declares the system uniform 'alphaCutoff' with its own type or default/,
+    );
+    assert.equal(shaderUniformValueLayout(["world"]).size, 0);
+    assert.throws(
+        () =>
+            lowerWgslShaderProgram({
+                ...predeclaredProgram("circular-cutout"),
+                uniforms: ["worldViewProjection", "alphaCutoff"],
+            }),
+        /Shader system uniform 'alphaCutoff' is not lowered/,
+    );
 });
 
 test("generates Tint utility WGSL entry points and bindings", () => {
@@ -167,8 +241,6 @@ test("generates the diagnostic Tint vertex interface", () => {
     const deformedInstancedVertex = diagnosticVertexWgsl(true, true);
     assert.doesNotMatch(staticVertex, /DeformationUniforms/);
     assert.doesNotMatch(staticVertex, /@location\(8\) joints/);
-    assert.match(vertex, /@location\(6\) color: vec4<f32>/);
-    assert.match(vertex, /@location\(5\) uv2: vec2<f32>/);
     assert.match(vertex, /@location\(8\) joints: vec4<u32>/);
     assert.match(vertex, /@location\(9\) weights: vec4<f32>/);
     assert.match(vertex, /@location\(10\) joints1: vec4<u32>/);
@@ -177,7 +249,6 @@ test("generates the diagnostic Tint vertex interface", () => {
         vertex,
         /uniforms\.viewProjection \* \(finalWorld \* vec4<f32>/,
     );
-    assert.match(vertex, /output\.worldPosition = worldPosition/);
     assert.match(
         vertex,
         /@group\(0\) @binding\(0\) var<storage, read> boneMatrices: array<mat4x4<f32>>;/,
@@ -194,7 +265,7 @@ test("generates the diagnostic Tint vertex interface", () => {
     assert.match(staticVertex, /@binding\(1\) var<uniform> mesh: MeshUniforms/);
     assert.match(
         staticVertex,
-        /var finalWorld = mesh\.world;[\s\S]*\(finalWorld \* vec4<f32>\(worldPosition, 1\.0\)\)/,
+        /var finalWorld = mesh\.world;[\s\S]*\(finalWorld \* vec4<f32>\(localPosition, 1\.0\)\)/,
     );
     assert.match(
         instancedVertex,

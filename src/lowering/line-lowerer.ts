@@ -9,27 +9,130 @@
  * (`createMeshFromData`) and the scene-local shader variant, and the only
  * genuinely new quantity is the primitive topology the pipeline is built at.
  *
- * Both halves come from the pin rather than from here:
- *
- * - the **material's WGSL** is what `line-material.ts`'s own
- *   `vertexSource`/`fragmentSource` builders return, executed at generation
- *   (`PinnedShaderBuilders`), so a bump that rewrites a stage rewrites what
- *   this port deploys;
- * - the **flatten** is emitted as C++ from this file, with each rule the
- *   emitted loop folds asserted against the pinned declaration that states it
- *   — the index pair, the per-line disconnection, the zero normals, the
- *   validation throws.
+ * Both halves come from the pin rather than from here: the **material's
+ * WGSL** is what `line-material.ts`'s own `vertexSource`/`fragmentSource`
+ * builders return, executed at generation (`PinnedShaderBuilders`), and the
+ * **geometry** is `create-line-system.ts`'s own bodies, lowered whole over
+ * native points, colours and meshes.
  */
 import ts from "typescript";
 import { containsPinnedErrorMessage } from "./pinned-error.js";
 import type { LoweredSource, LoweringContext } from "./context.js";
 import { PinnedShaderBuilders } from "./pinned-shader-builders.js";
-import { lowerComputeAabb } from "./pinned-compute-aabb.js";
+import {
+    type CallAdapter,
+    ownRecord,
+    PinnedRecordModel,
+    type RecordSpec,
+} from "./pinned-record-lowerer.js";
+import {
+    arrayOf,
+    descriptor,
+    matrixValues,
+    optionalOf,
+    reads,
+    recordOf,
+    recordScalars,
+    tupleOf,
+    typedF32,
+} from "./record-shapes.js";
 import type { CompiledShaderProgram } from "../compiler/types.js";
 import { recordAt } from "../compiler/record-access.js";
 
 const lineMaterialModule = "src/material/line/line-material.ts";
 const lineSystemModule = "src/mesh/create-line-system.ts";
+const meshFactoriesModule = "src/mesh/mesh-factories.ts";
+
+const { number } = recordScalars;
+const XYZ = tupleOf([number, number, number]);
+
+/** A native vector's lanes under the names the pin gives them. */
+const lanes = (
+    pinned: string,
+    cpp: string,
+    names: readonly (readonly [string, string])[],
+): RecordSpec =>
+    descriptor(
+        pinned,
+        cpp,
+        names.map(([name, lane]) => [
+            name,
+            reads(number, (owner) => `static_cast<double>(${owner}.${lane})`),
+        ]),
+    );
+
+const LINE_VIEWS: readonly RecordSpec[] = [
+    lanes("Vec3", "Vec3", [
+        ["x", "x"],
+        ["y", "y"],
+        ["z", "z"],
+    ]),
+    lanes("Color4", "Vec4", [
+        ["r", "x"],
+        ["g", "y"],
+        ["b", "z"],
+        ["a", "w"],
+    ]),
+    descriptor("EngineContext", "LineMeshView", []),
+    descriptor("Mesh", "LineMeshView", [
+        [
+            "_linePointCounts",
+            reads(
+                optionalOf({ kind: "typed", element: "u32array" }),
+                (owner) => `${owner}.record().line_point_counts`,
+            ),
+        ],
+        ["_gpu", reads(recordOf("MeshGPU"), (owner) => owner)],
+        ...(
+            [
+                ["boundMin", "bounds_min"],
+                ["boundMax", "bounds_max"],
+            ] as const
+        ).map(
+            ([name, field]) =>
+                [
+                    name,
+                    {
+                        shape: XYZ,
+                        access: () => "",
+                        assign: (owner: string, value: string) =>
+                            `${owner}.store_bound(&ModelGeometry::${field}, ${value})`,
+                    },
+                ] as const,
+        ),
+        ...(
+            [
+                ["_cpuPositions", "positions"],
+                ["_cpuColors", "colors"],
+            ] as const
+        ).map(
+            ([name, stream]) =>
+                [
+                    name,
+                    {
+                        shape: typedF32,
+                        access: () => "",
+                        assign: (owner: string, value: string) =>
+                            `${owner}.store_${stream}(${value})`,
+                    },
+                ] as const,
+        ),
+    ]),
+    descriptor("MeshGPU", "LineMeshView", [
+        [
+            "colorBuffer",
+            reads(recordScalars.boolean, (owner) => `${owner}.has_colors()`),
+        ],
+    ]),
+];
+
+/** The records emitted from the pin's own declarations. */
+const LINE_RECORDS: readonly RecordSpec[] = [
+    ownRecord("LineSystemDataOptions", false, {
+        views: ["LineSystemUpdateOptions"],
+    }),
+    ownRecord("LineSystemData", false),
+];
 
 /** The permutation a `createLineMaterial` call settles at generation. */
 export interface LineMaterialOptions {
@@ -351,412 +454,130 @@ export class LineLowerer {
     // -----------------------------------------------------------------
 
     /**
-     * `createLineSystemData`, `createLineSystem` and `updateLineSystem` as
-     * generated C++.
-     *
-     * The pin flattens the polylines at load and hands the result to
-     * `createMeshFromData`, so this port does the same rather than folding
-     * the buffers at generation: the flatten's *shape* is the contract — the
-     * index pair, the per-line disconnection, the zero normals a mesh
-     * uploader requires and the line shader never reads — and every rule the
-     * emitted loops fold is checked against the declaration that states it.
+     * The line-system geometry: `createLineSystemData` and, where
+     * `updateLineSystem` is reached, its checks, attribute writes and bounds,
+     * lowered whole. `createLineSystem` is the mesh made from that data with
+     * the material generation settled.
      */
-    public lowerLineSystem(): LoweredSource {
-        this.assertLineSystemDataRule();
+    public lowerLineSystem(options: { update: boolean }): LoweredSource {
         this.assertLineSystemRule();
-        this.assertUpdateRule();
-        // `computeAabb`'s local arm, the bounds both the create and the
-        // update fold over their flattened positions.
-        const computeAabb = lowerComputeAabb(this.context, {
-            arm: "local",
-            cppName: "compute_aabb",
-        });
+        const adapters = new Map<string, CallAdapter>([
+            ...(
+                [
+                    ["updateMeshPositions", "positions"],
+                    ["updateMeshColors", "colors"],
+                ] as const
+            ).map(([name, attribute]): [string, CallAdapter] => [
+                `${meshFactoriesModule}#${name}`,
+                {
+                    cpp: (argument) =>
+                        `update_mesh_${attribute}(*${argument(0)}.engine, ${argument(1)}.mesh, ${argument(2)}, 0.0, std::nullopt, 0.0)`,
+                },
+            ]),
+            // Device-lost recovery uploads the geometry's own CPU vertices.
+            ["engine._dlr?.m", { cpp: () => null }],
+        ]);
+        const model = new PinnedRecordModel(
+            this.context,
+            this.context.store.program.modules([lineSystemModule]),
+            {
+                records: [...LINE_VIEWS, ...LINE_RECORDS],
+                values: new Map([
+                    ...matrixValues,
+                    // `[min, max]`, whose module the pin ships types of alone.
+                    ["Aabb", arrayOf(XYZ)],
+                ]),
+                adapters,
+            },
+        );
+        const { declarations, definitions } = model.lower(
+            [
+                "createLineSystemData",
+                ...(options.update ? ["updateLineSystem"] : []),
+            ].map((name) => model.functionDeclaration(lineSystemModule, name)),
+        );
+        const structs = model.structs([
+            ...LINE_RECORDS.map((spec) => spec.pinned[0]!),
+            ...model.literalRecords(),
+        ]);
         return {
             modulePath: lineSystemModule,
-            symbolName:
-                "createLineSystemData,createLineSystem,updateLineSystem",
+            symbolName: `createLineSystemData,createLineSystem${options.update ? ",updateLineSystem" : ""}`,
             header: "",
             source: `// ${this.context.provenance(
                 lineSystemModule,
-                "createLineSystemData, createLineSystem, updateLineSystem",
-                "src/math/compute-aabb.ts bounds",
+                `createLineSystemData, createLineSystem${options.update ? ", updateLineSystem" : ""}`,
             )}
 #include <bblite/runtime.hpp>
-
-#include <algorithm>
-#include <array>
-#include <cmath>
-#include <cstddef>
-#include <cstdint>
-#include <limits>
+#include <bblite/units/mesh_lines.hpp>
+${[...(options.update ? ["bblite/pal_mesh_attributes.hpp"] : []), "bblite/pinned_records.hpp", ...model.includes].map((path) => `#include <${path}>\n`).join("")}
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace bbl {
-
+using namespace mesh_lines_detail;
 namespace {
 
-void assert_finite_line_component(const char* kind, float value) {
-    if (!std::isfinite(value)) {
-        throw std::runtime_error(
-            std::string("Line system data requires finite ") + kind +
-            " components");
-    }
-}
+${structs}
+${declarations}
+${definitions}
 
-${computeAabb}
-
-}  // namespace
-
-// flattenLineAttributes: concatenate the polylines in line order, copying
-// each component into its buffer at the offset the vertex counter gives it.
-// The per-line counts and the segment index pairs are written only when the
-// caller asks for them, exactly as the pin makes those two parameters
-// optional -- an update needs neither, because the topology it would
-// recompute is the one it just refused to let change.
-void flatten_line_attributes(
+LineSystemDataOptions line_options(
     const std::vector<std::vector<Vec3>>& lines,
-    const std::vector<std::vector<Vec4>>& colors,
-    std::size_t vertex_count,
-    std::vector<float>& positions,
-    std::vector<float>& out_colors,
-    std::vector<std::uint32_t>* line_point_counts,
-    std::vector<std::uint32_t>* indices) {
-    if (!colors.empty() && colors.size() != lines.size()) {
-        throw std::runtime_error(
-            "Line system data requires one color row per line");
-    }
-    positions.assign(vertex_count * 3u, 0.0f);
-    if (!colors.empty()) {
-        out_colors.assign(vertex_count * 4u, 0.0f);
-    }
-    std::size_t vertex = 0;
-    std::size_t index = 0;
-    for (std::size_t line_index = 0; line_index < lines.size(); ++line_index) {
-        const std::vector<Vec3>& line = lines[line_index];
-        if (!colors.empty() && colors[line_index].size() != line.size()) {
-            throw std::runtime_error(
-                "Line system data requires one color per point");
-        }
-        if (line_point_counts != nullptr) {
-            (*line_point_counts)[line_index] =
-                static_cast<std::uint32_t>(line.size());
-        }
-        for (std::size_t point_index = 0; point_index < line.size();
-             ++point_index) {
-            const Vec3& point = line[point_index];
-            assert_finite_line_component("position", point.x);
-            assert_finite_line_component("position", point.y);
-            assert_finite_line_component("position", point.z);
-            const std::size_t position_offset = vertex * 3u;
-            positions[position_offset] = point.x;
-            positions[position_offset + 1u] = point.y;
-            positions[position_offset + 2u] = point.z;
-            if (!colors.empty()) {
-                const Vec4& color = colors[line_index][point_index];
-                assert_finite_line_component("color", color.x);
-                assert_finite_line_component("color", color.y);
-                assert_finite_line_component("color", color.z);
-                assert_finite_line_component("color", color.w);
-                const std::size_t color_offset = vertex * 4u;
-                out_colors[color_offset] = color.x;
-                out_colors[color_offset + 1u] = color.y;
-                out_colors[color_offset + 2u] = color.z;
-                out_colors[color_offset + 3u] = color.w;
-            }
-            if (indices != nullptr && point_index > 0) {
-                (*indices)[index++] =
-                    static_cast<std::uint32_t>(vertex - 1u);
-                (*indices)[index++] = static_cast<std::uint32_t>(vertex);
-            }
-            ++vertex;
-        }
-    }
+    const std::optional<std::vector<std::vector<Vec4>>>& colors) {
+    LineSystemDataOptions options;
+    options.lines = line_rows(lines);
+    if (colors) options.colors = line_rows(*colors);
+    return options;
 }
 
-// createLineSystemData: the flatten with every buffer a new mesh needs --
-// the index pairs that make it a line list, one zero normal triple per
-// vertex because the shared mesh uploader requires the buffer while the
-// line shader binds no normal at all, and the per-line counts a later
-// update validates against.
-LineSystemData create_line_system_data(
-    const std::vector<std::vector<Vec3>>& lines,
-    const std::vector<std::vector<Vec4>>& colors) {
-    std::size_t vertex_count = 0;
-    std::size_t index_count = 0;
-    for (const std::vector<Vec3>& line : lines) {
-        vertex_count += line.size();
-        index_count += (line.size() > 1u ? line.size() - 1u : 0u) * 2u;
-    }
-    if (vertex_count == 0) {
-        throw std::runtime_error(
-            "createLineSystemData requires at least one point");
-    }
-    LineSystemData data;
-    data.normals.assign(vertex_count * 3u, 0.0f);
-    data.indices.assign(index_count, 0u);
-    data.line_point_counts.assign(lines.size(), 0u);
-    flatten_line_attributes(
-        lines,
-        colors,
-        vertex_count,
-        data.positions,
-        data.colors,
-        &data.line_point_counts,
-        &data.indices);
-    return data;
-}
+} // namespace
 
-// createLineSystem: the flattened data through createMeshFromData, then the
-// material the caller supplied or the one the factory built for it. The
-// pinned \`mesh.hasVertexAlpha\` stamp beside them is read only by the
-// Standard family, which no line mesh reaches, so it folds away here.
+// The material is the caller's or the one its factory built, whose vertex
+// colour flag generation settled. \`mesh.hasVertexAlpha\` is read only by the
+// Standard family, which no line mesh reaches.
 MeshHandle create_line_system(
     Engine& engine,
     const std::string& name,
     const std::vector<std::vector<Vec3>>& lines,
-    const std::vector<std::vector<Vec4>>& colors,
+    const std::optional<std::vector<std::vector<Vec4>>>& colors,
     MaterialHandle material) {
-    const LineSystemData data = create_line_system_data(lines, colors);
-    // The name is the compiled \`options.name ?? "lineSystem"\`, asserted
-    // in the whole createMeshFromData call shape above.
+    const LineSystemData data = create_line_system_data(line_options(lines, colors));
+    std::vector<float> vertex_colors;
+    if (data.colors) vertex_colors.assign(data.colors->begin(), data.colors->end());
     const MeshHandle mesh = create_mesh_from_data(
         engine,
         name,
-        data.positions,
-        data.normals,
-        data.indices,
+        {data.positions.begin(), data.positions.end()},
+        {data.normals.begin(), data.normals.end()},
+        {data.indices.begin(), data.indices.end()},
         {},
         {},
         {},
-        data.colors);
+        vertex_colors);
     MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
     record.material = material;
     record.line_point_counts = data.line_point_counts;
-    record.line_has_colors = !data.colors.empty();
     return mesh;
 }
-
-// updateLineSystem: the same flatten over new points, written into the
-// geometry the mesh already owns. The pin writes through the GPU buffers it
-// uploaded while the page loaded; this runtime uploads at engine start, so
-// the geometry IS what a later upload reads.
+${
+    options.update
+        ? `
 void update_line_system(
     Engine& engine,
     MeshHandle mesh,
     const std::vector<std::vector<Vec3>>& lines,
-    const std::vector<std::vector<Vec4>>& colors) {
-    if (mesh.value >= engine.meshes.size()) {
-        throw std::runtime_error("Invalid line system mesh handle.");
-    }
-    MeshRecord& record = ${recordAt("engine.meshes", "mesh")};
-    const std::vector<std::uint32_t>& point_counts = record.line_point_counts;
-    if (point_counts.empty()) {
-        throw std::runtime_error(
-            "updateLineSystem requires a mesh created by createLineSystem");
-    }
-    if (lines.size() != point_counts.size()) {
-        throw std::runtime_error(
-            "updateLineSystem requires unchanged line and point counts");
-    }
-    for (std::size_t i = 0; i < point_counts.size(); ++i) {
-        if (lines[i].size() != point_counts[i]) {
-            throw std::runtime_error(
-                "updateLineSystem requires unchanged line and point counts");
-        }
-    }
-    if (!colors.empty() && !record.line_has_colors) {
-        throw std::runtime_error(
-            "updateLineSystem cannot add colors to a mesh created without "
-            "vertex colors");
-    }
-    if (record.geometry >= engine.geometries.size()) {
-        throw std::runtime_error("Line system mesh carries no geometry.");
-    }
-    ModelGeometry& geometry = engine.geometries[record.geometry];
-    // The lean flatten the pin runs on an update: positions and colours,
-    // no normals, no index pairs and no per-line counts, because the
-    // topology it would recompute is the one refused above.
-    std::size_t vertex_count = 0;
-    for (const std::uint32_t count : point_counts) {
-        vertex_count += count;
-    }
-    std::vector<float> positions;
-    std::vector<float> updated_colors;
-    flatten_line_attributes(
-        lines,
-        colors,
-        vertex_count,
-        positions,
-        updated_colors,
-        nullptr,
-        nullptr);
-    for (std::size_t index = 0; index < vertex_count; ++index) {
-        ModelVertex& vertex = geometry.vertices[index];
-        vertex.position = Vec3{
-            positions[index * 3u],
-            positions[index * 3u + 1u],
-            positions[index * 3u + 2u]};
-        if (!updated_colors.empty()) {
-            vertex.color = Vec4{
-                updated_colors[index * 4u],
-                updated_colors[index * 4u + 1u],
-                updated_colors[index * 4u + 2u],
-                updated_colors[index * 4u + 3u]};
-        }
-    }
-    // computeAabb over the new positions, exactly as the pinned update
-    // recomputes the mesh bounds after writing them: the pin's double
-    // fold, rounded once at the record's float store.
-    const std::array<std::array<double, 3>, 2> aabb = compute_aabb(positions);
-    const Vec3 bounds_min{
-        static_cast<float>(aabb[0][0]),
-        static_cast<float>(aabb[0][1]),
-        static_cast<float>(aabb[0][2])};
-    const Vec3 bounds_max{
-        static_cast<float>(aabb[1][0]),
-        static_cast<float>(aabb[1][1]),
-        static_cast<float>(aabb[1][2])};
-    geometry.bounds_min = bounds_min;
-    geometry.bounds_max = bounds_max;
+    const std::optional<std::vector<std::vector<Vec4>>>& colors) {
+    const LineMeshView view{&engine, mesh};
+    update_line_system(view, view, line_options(lines, colors));
 }
-
-}  // namespace bbl
+`
+        : ""
+}
+} // namespace bbl
 `,
         };
-    }
-
-    /**
-     * `createLineSystemData` and the `flattenLineAttributes` it calls: the
-     * counts, the per-point copy-through, the index pair, and the guard
-     * behind each validation throw.
-     *
-     * Every rule the emitted C++ folds is located as its own pinned node
-     * and compared structurally, so a pin that keeps a throw's message
-     * while narrowing the condition behind it -- or that starts
-     * transforming a point on its way into the buffer -- refuses
-     * generation instead of leaving this port describing a flatten
-     * upstream no longer performs.
-     */
-    private assertLineSystemDataRule(): void {
-        const { declaration: data } = this.context.functionDeclaration(
-            lineSystemModule,
-            "createLineSystemData",
-        );
-        this.assertShape(
-            data,
-            "vertexCount += line.length",
-            "the vertex count",
-        );
-        this.assertShape(
-            data,
-            "indexCount += Math.max(0, line.length - 1) * 2",
-            "the per-line index count",
-        );
-        this.assertInitializer(
-            data,
-            "normals",
-            "new Float32Array(vertexCount * 3)",
-            "zero normal buffer",
-        );
-        this.assertInitializer(
-            data,
-            "indices",
-            "new Uint32Array(indexCount)",
-            "index buffer",
-        );
-        this.assertInitializer(
-            data,
-            "linePointCounts",
-            "new Uint32Array(lines.length)",
-            "per-line point counts",
-        );
-        this.assertThrow(
-            data,
-            "vertexCount === 0",
-            "createLineSystemData requires at least one point",
-        );
-
-        const { declaration: flatten } = this.context.functionDeclaration(
-            lineSystemModule,
-            "flattenLineAttributes",
-        );
-        this.assertInitializer(
-            flatten,
-            "positions",
-            "new Float32Array(vertexCount * 3)",
-            "position buffer",
-        );
-        this.assertInitializer(
-            flatten,
-            "vertexColors",
-            "colors ? new Float32Array(vertexCount * 4) : undefined",
-            "colour buffer",
-        );
-        // The copy-through itself: each component reaches its buffer
-        // untransformed, at the offset the vertex counter gives it.
-        this.assertInitializer(
-            flatten,
-            "positionOffset",
-            "vertex * 3",
-            "position offset",
-        );
-        this.assertInitializer(
-            flatten,
-            "colorOffset",
-            "vertex * 4",
-            "colour offset",
-        );
-        for (const [target, source] of [
-            ["positions[positionOffset]", "point.x"],
-            ["positions[positionOffset + 1]", "point.y"],
-            ["positions[positionOffset + 2]", "point.z"],
-            ["vertexColors[colorOffset]", "color.r"],
-            ["vertexColors[colorOffset + 1]", "color.g"],
-            ["vertexColors[colorOffset + 2]", "color.b"],
-            ["vertexColors[colorOffset + 3]", "color.a"],
-        ] as const) {
-            this.assertShape(
-                flatten,
-                `${target} = ${source}`,
-                "the per-point copy-through",
-            );
-        }
-        this.assertShape(
-            flatten,
-            "indices[index++] = vertex - 1",
-            "the segment's first index",
-        );
-        this.assertShape(
-            flatten,
-            "indices[index++] = vertex",
-            "the segment's second index",
-        );
-        this.assertShape(
-            flatten,
-            "indices && pointIndex > 0",
-            "the rule that no line joins the next",
-        );
-        this.assertThrow(
-            flatten,
-            "colors && colors.length !== lines.length",
-            "Line system data requires one color row per line",
-        );
-        this.assertThrow(
-            flatten,
-            "lineColors && lineColors.length !== line.length",
-            "Line system data requires one color per point",
-        );
-
-        const { declaration: assertFinite } = this.context.functionDeclaration(
-            lineSystemModule,
-            "assertFinite",
-        );
-        this.assertThrow(
-            assertFinite,
-            "!Number.isFinite(value)",
-            "Line system data requires finite ",
-        );
     }
 
     /** `createLineSystem`: the mesh it builds and the stamps it makes. */
@@ -793,58 +614,6 @@ void update_line_system(
     }
 
     /**
-     * `updateLineSystem`: the fixed-topology checks, the lean flatten and
-     * the bounds refresh.
-     *
-     * The lean call is why two functions are emitted rather than one: an
-     * update runs `flattenLineAttributes` with neither the counts nor the
-     * indices, so it allocates no normals, writes no index pairs and
-     * recounts no lines -- the topology it would recompute is the one it
-     * just refused to let change.
-     */
-    private assertUpdateRule(): void {
-        const { declaration } = this.context.functionDeclaration(
-            lineSystemModule,
-            "updateLineSystem",
-        );
-        this.assertShape(
-            declaration,
-            "flattenLineAttributes(options, vertexCount)",
-            "the lean flatten an update runs",
-        );
-        this.assertShape(
-            declaration,
-            "updateMeshPositions(engine, mesh, data.positions)",
-            "the position write",
-        );
-        this.assertShape(
-            declaration,
-            "updateMeshColors(engine, mesh, data.colors)",
-            "the colour write",
-        );
-        this.assertShape(
-            declaration,
-            "computeAabb(data.positions)",
-            "the bounds refresh",
-        );
-        this.assertThrow(
-            declaration,
-            "!pointCounts",
-            "updateLineSystem requires a mesh created by createLineSystem",
-        );
-        this.assertThrow(
-            declaration,
-            "options.lines.length !== pointCounts.length",
-            "updateLineSystem requires unchanged line and point counts",
-        );
-        this.assertThrow(
-            declaration,
-            "options.colors && !mesh._gpu.colorBuffer",
-            "updateLineSystem cannot add colors to a mesh created without vertex colors",
-        );
-    }
-
-    /**
      * One pinned expression this port folds, located by its own shape.
      *
      * The pin states several of these over different operands inside one
@@ -870,20 +639,6 @@ void update_line_system(
                 `Expected ${label} ('${expected}') in the pinned line system.`,
             );
         }
-    }
-
-    /** A pinned `const` this port folds, by name and by shape. */
-    private assertInitializer(
-        declaration: ts.FunctionDeclaration,
-        name: string,
-        expected: string,
-        label: string,
-    ): void {
-        this.context.assertExpressionShape(
-            this.context.variableInitializer(declaration, name),
-            expected,
-            `Pinned line-system ${label}`,
-        );
     }
 
     /**

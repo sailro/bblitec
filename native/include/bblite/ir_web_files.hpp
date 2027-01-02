@@ -25,18 +25,6 @@ inline void revoke_object_url(const Value& url) {
     js::revoke_object_url(pal::window_document_engine(), to_string(url));
 }
 
-/** `blob.text()` (a File's too): a promise of its bytes as UTF-8, a byte order mark removed. */
-[[nodiscard]] inline Value blob_text(const Value& blob) {
-    return promise_boxed(js::blob_text(detail::host_of<js::Blob>(blob, "Blob.prototype.text")));
-}
-
-/** A Blob or selected File returns a fresh buffer without a text conversion. */
-[[nodiscard]] inline Value blob_array_buffer(const Value& blob) {
-    return promise_value(
-        js::blob_array_buffer(detail::host_of<js::Blob>(blob, "Blob.prototype.arrayBuffer")),
-        [](const js::ArrayBuffer& buffer) { return array_buffer_value(buffer); });
-}
-
 #if BBLITE_HAS_UI
 /**
  * `input.files`: a selection's one FileList and File, however often they are read. A selected
@@ -48,8 +36,8 @@ inline void revoke_object_url(const Value& url) {
         return Value(Array<Value>{});
     const BrowserFileRecord& file = js::browser_file_record(engine, files.first);
     return pal::project_once<Value>(file.projection, [&] {
-        return Value(
-            Array<Value>{blob_value(js::Blob::from_bytes(file.bytes, "", file.display_name))});
+        return Value(Array<Value>{blob_value(js::Blob::from_bytes(
+            file.bytes, "", pal::FileIdentity{file.display_name, file.last_modified}))});
     });
 }
 #endif
@@ -65,12 +53,15 @@ namespace detail {
  * read completes inside `readAsText`, as `js::FileReader`'s does: the bytes decoded as UTF-8 without a label,
  * then `onload` called on the reader.
  */
-inline const Class file_reader_class{"FileReader",
-                                     nullptr,
-                                     {{"readAsText", &detail::file_reader_read_as_text}},
-                                     {},
-                                     &detail::construct_file_reader,
-                                     {}};
+inline const Class file_reader_class{
+    "FileReader",
+    nullptr,
+    {{"readAsText", &detail::file_reader_read_as_text}},
+    {},
+    &detail::construct_file_reader,
+    {},
+    {"abort", "addEventListener", "dispatchEvent", "error", "onabort", "onloadend", "onloadstart",
+     "onprogress", "readAsArrayBuffer", "readAsDataURL", "readyState", "removeEventListener"}};
 
 namespace detail {
 inline Value construct_file_reader(Args) {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bblite/pal_environment.hpp>
 #include <bblite/teardown.hpp>
 
 #include <algorithm>
@@ -72,6 +73,36 @@ enum class CompletionLane : std::uint8_t {
 };
 
 inline constexpr std::size_t completion_lane_count = 3;
+
+/** The microtasks of a realm, first in, first out: those queued wait behind the batch that runs. */
+class MicrotaskQueue {
+public:
+    using Task = std::function<void()>;
+    [[nodiscard]] bool empty() const noexcept { return next_ == batch_.size() && queued_.empty(); }
+    void push(Task&& task) { queued_.push_back(std::move(task)); }
+    /** The first of a queue that is not empty. */
+    [[nodiscard]] Task pop() {
+        if (next_ == batch_.size()) {
+            batch_.clear();
+            next_ = 0;
+            batch_.swap(queued_);
+        }
+        return std::move(batch_[next_++]);
+    }
+    /** Drops them all; what their release queues is dropped with them. */
+    void clear() noexcept {
+        while (!empty()) {
+            const auto batch = std::exchange(batch_, {});
+            const auto queued = std::exchange(queued_, {});
+            next_ = 0;
+        }
+    }
+
+private:
+    std::vector<Task> batch_;
+    std::vector<Task> queued_;
+    std::size_t next_ = 0;
+};
 
 /** One realm's scheduler. It has no dependency on Engine, SDL or a GPU. */
 class EventLoop {
@@ -168,11 +199,17 @@ public:
 
         bool terminated() const noexcept { return terminated_.load(std::memory_order_relaxed); }
 
+        /** Whether the realm closed or was terminated: `post` refuses every later event. */
+        bool closed() const {
+            const std::lock_guard lock(mutex_);
+            return closed_ || terminated();
+        }
+
     private:
         friend class EventLoop;
         struct AnimationTick {};
         using QueuedTask = std::variant<Task, std::unique_ptr<ExternalEvent>, AnimationTick>;
-        std::mutex mutex_;
+        mutable std::mutex mutex_;
         std::condition_variable wake_;
         std::deque<QueuedTask> priority_tasks_;
         std::deque<QueuedTask> tasks_;
@@ -220,6 +257,7 @@ public:
     EventLoop& operator=(const EventLoop&) = delete;
     ~EventLoop() {
         run_teardown("EventLoop teardown", [this] { discard(); });
+        dropping_activations = dropping_outside_;
     }
 
     std::shared_ptr<Inbox> inbox() const { return inbox_; }
@@ -232,7 +270,9 @@ public:
      * Step animation frames and timers by `delta_ms`. A `held` clock stays at
      * zero until `start_fixed_animation_time()`: an engine's capture clock
      * starts with its first rendered frame, as the browser capture's does, so
-     * renderer setup spanning animation frames takes no time.
+     * renderer setup spanning animation frames takes no time. Timers still
+     * pending come due their delay after that start: setup's
+     * `performance.now()` is the epoch's.
      */
     void use_fixed_animation_time(double delta_ms, bool held = false) {
         require_owner();
@@ -241,9 +281,17 @@ public:
                 "A fixed animation clock requires a positive finite delta.");
         if (fixed_frame_delta_ && *fixed_frame_delta_ != delta_ms)
             throw std::logic_error("Engines in one realm must share their capture clock.");
-        if (!fixed_frame_delta_)
-            fixed_clock_ = held ? FixedClock::held : FixedClock::first_frame;
+        if (fixed_frame_delta_)
+            return;
+        fixed_clock_ = held ? FixedClock::held : FixedClock::first_frame;
         fixed_frame_delta_ = delta_ms;
+        deadlines_ = {};
+        for (auto& [id, timer] : timers_) {
+            static_cast<void>(id);
+            timer.frame_due = fixed_due(timer.delay);
+        }
+        if (!timers_.empty())
+            request_fixed_frame();
     }
     /** Release a held fixed clock: the next animation frame is one step later. */
     void start_fixed_animation_time() {
@@ -280,9 +328,12 @@ public:
     /** The realm event loop this thread runs, if any. */
     static EventLoop* current_if_any() { return current_; }
 
+    /** Unwinds a terminated realm's program, whose activations are dropped from here on. */
     void checkpoint() const {
-        if (inbox_->terminated() && !closing_)
+        if (inbox_->terminated() && !closing_) {
+            dropping_activations = true;
             throw WorkerTerminated{};
+        }
     }
     bool aborting() const { return discarding_ || (inbox_->terminated() && !closing_); }
 
@@ -310,8 +361,16 @@ public:
             const auto continuation = found->second;
             ContinuationScope scope(continuation.context);
             continuation.handle.resume();
+            if (suspended_)
+                static_cast<void>(std::exchange(suspended_, {}));
         }
     }
+    /** `resume_continuation` in a microtask. */
+    void queue_resumption(ContinuationId id) {
+        queue_microtask([this, id] { resume_continuation(id); });
+    }
+    /** What a coroutine hands over as it suspends: dropped once its `resume_continuation` returns to the loop. */
+    void release_after_resume(std::shared_ptr<void> held) noexcept { suspended_ = std::move(held); }
 
     void on_event(EventHandler handler) {
         require_owner();
@@ -399,6 +458,23 @@ public:
         invoke(std::move(callback));
     }
 
+    /** Native code dispatches events: no script is on the stack, so each listener ends with its
+     * own microtask checkpoint (`dispatch_listener`). */
+    void dispatch_natively(Task dispatch) {
+        require_owner();
+        const NativeDispatch scope(native_dispatch_, true);
+        dispatch();
+    }
+
+    /** One listener of an event: `dispatch_callback` when native code dispatches it, else
+     * `dispatch_synchronous_callback`. */
+    void dispatch_listener(Task listener) {
+        if (!native_dispatch_)
+            return dispatch_synchronous_callback(std::move(listener));
+        const NativeDispatch scope(native_dispatch_, false);
+        dispatch_callback(std::move(listener));
+    }
+
     void post(Task task) {
         require_owner();
         if (!task)
@@ -420,7 +496,7 @@ public:
         if (!task)
             throw std::invalid_argument("Cannot queue an empty microtask.");
         checkpoint();
-        microtasks_.push_back(std::move(task));
+        microtasks_.push(std::move(task));
     }
 
     TimerId set_timer(Task task, Clock::duration delay, bool repeat = false) {
@@ -667,28 +743,22 @@ private:
     }
     /** BBLITE_TIMER_PROFILE=1: timer scheduling, callback and clearing times. */
     static bool timer_profile() {
-        static const bool profile = [] {
-#if defined(_MSC_VER)
-            char* text = nullptr;
-            std::size_t size = 0;
-            if (_dupenv_s(&text, &size, "BBLITE_TIMER_PROFILE") != 0)
-                throw std::runtime_error("Cannot read BBLITE_TIMER_PROFILE.");
-            const std::unique_ptr<char, decltype(&std::free)> owned(text, &std::free);
-            const char* value = owned.get();
-#else
-            const char* value = std::getenv("BBLITE_TIMER_PROFILE");
-#endif
-            return value && std::string_view(value) == "1";
-        }();
+        static const bool profile = pal::read_environment_variable("BBLITE_TIMER_PROFILE") == "1";
         return profile;
     }
     /** Wall time since the realm origin, independent of a fixed capture clock. */
     double profile_milliseconds() const {
         return std::chrono::duration<double, std::milli>(Clock::now() - origin_).count();
     }
-    bool closed() const {
+    bool closed() const { return inbox_->closed(); }
+    /** The fixed clock's time a timer of `delay` set now comes due. */
+    double fixed_due(Clock::duration delay) const {
+        return fixed_frame_time_ + std::chrono::duration<double, std::milli>(delay).count();
+    }
+    /** Fixed-clock timers fire in animation frames. */
+    void request_fixed_frame() {
         std::lock_guard lock(inbox_->mutex_);
-        return inbox_->closed_ || inbox_->terminated();
+        inbox_->animation_requested_ = true;
     }
     TimerId add_timer(Task task, Clock::duration delay, bool repeat, unsigned nesting) {
         const TimerId id = next_timer_++;
@@ -700,12 +770,8 @@ private:
                 static_cast<void*>(this), static_cast<unsigned long long>(id), repeat ? 1u : 0u,
                 std::chrono::duration<double, std::milli>(delay).count(), profile_milliseconds());
         if (fixed_frame_delta_) {
-            timers_.emplace(id,
-                            Timer{std::move(task), delay, repeat, nesting,
-                                  fixed_frame_time_ +
-                                      std::chrono::duration<double, std::milli>(delay).count()});
-            std::lock_guard lock(inbox_->mutex_);
-            inbox_->animation_requested_ = true;
+            timers_.emplace(id, Timer{std::move(task), delay, repeat, nesting, fixed_due(delay)});
+            request_fixed_frame();
         } else {
             timers_.emplace(id, Timer{std::move(task), delay, repeat, nesting});
             deadlines_.push(Deadline{Clock::now() + delay, id});
@@ -805,7 +871,8 @@ private:
         // suspended activation is released by this realm's owning thread.
         while (!continuations_.empty()) {
             const auto continuation = continuations_.begin()->second;
-            ContinuationScope scope(continuation.context);
+            const ContinuationScope scope(continuation.context);
+            const ActivationDrop dropping;
             continuation.handle.destroy();
         }
         auto cleanups = std::move(cleanups_);
@@ -815,7 +882,17 @@ private:
         error_handler_ = {};
         rejection_handler_ = {};
         rejection_checks_.clear();
+        suspended_.reset();
     }
+    struct NativeDispatch {
+        NativeDispatch(bool& state, bool value)
+            : state(state), previous(std::exchange(state, value)) {}
+        NativeDispatch(const NativeDispatch&) = delete;
+        NativeDispatch& operator=(const NativeDispatch&) = delete;
+        ~NativeDispatch() { state = previous; }
+        bool& state;
+        bool previous;
+    };
     void invoke(Task task) {
         checkpoint();
         try {
@@ -842,11 +919,8 @@ private:
             bool& value;
             ~Reset() { value = false; }
         } reset{draining_microtasks_};
-        while (!microtasks_.empty()) {
-            auto microtask = std::move(microtasks_.front());
-            microtasks_.pop_front();
-            invoke(std::move(microtask));
-        }
+        while (!microtasks_.empty())
+            invoke(microtasks_.pop());
         auto checks = std::move(rejection_checks_);
         rejection_checks_.clear();
         for (auto& check : checks)
@@ -1079,6 +1153,8 @@ private:
     }
 
     inline static thread_local EventLoop* current_ = nullptr;
+    /** `dropping_activations` where this loop was made, restored with it. */
+    bool dropping_outside_ = dropping_activations;
     std::shared_ptr<Inbox> inbox_;
     std::thread::id owner_;
     Clock::time_point origin_;
@@ -1093,7 +1169,7 @@ private:
     enum class FixedClock { awaiting_engine, held, first_frame, stepping };
     FixedClock fixed_clock_ = FixedClock::first_frame;
     Task rendering_update_;
-    std::deque<Task> microtasks_;
+    MicrotaskQueue microtasks_;
     std::map<TimerId, Timer> timers_;
     std::priority_queue<Deadline, std::vector<Deadline>, std::greater<Deadline>> deadlines_;
     TimerId next_timer_ = 1;
@@ -1110,12 +1186,14 @@ private:
     std::optional<Clock::duration> frame_interval_;
     unsigned timer_nesting_ = 0;
     bool draining_microtasks_ = false;
+    bool native_dispatch_ = false;
     std::array<bool, completion_lane_count> delivering_ordered_{};
     bool discarding_ = false;
     bool closing_ = false;
     bool active_ = false;
     ContinuationId next_continuation_ = 1;
     std::map<ContinuationId, Continuation> continuations_;
+    std::shared_ptr<void> suspended_;
     std::vector<Task> cleanups_;
     EventHandler event_handler_;
     ErrorHandler error_handler_;

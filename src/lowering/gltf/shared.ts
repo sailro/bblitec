@@ -1,9 +1,8 @@
-import type { RenderedCpp } from "../pinned-numeric-expression.js";
 import ts from "typescript";
+import { unwrappedIdentifier } from "../../compiler/syntax.js";
 import { doubleLiteral } from "../../cpp-literals.js";
 import {
     findNodes,
-    nullishDefault,
     numericValue,
     topLevelFunctionDeclaration,
     unwrapExpression,
@@ -12,31 +11,7 @@ import {
 // The AST reads the leaves share with every other lowering come from the
 // context module; the leaves import them here beside the family's own
 // helpers.
-export { findNodes, unwrapExpression };
-
-export const laneMembers = ["x", "y", "z", "w"] as const;
-
-export type { RenderedCpp } from "../pinned-numeric-expression.js";
-
-export interface CppExpressionScope {
-    /** The pinned symbol, for refusal messages. */
-    symbol: string;
-    file: ts.SourceFile;
-    /** Pin identifier → C++ identifier. Unknown identifiers refuse. */
-    names: ReadonlyMap<string, string>;
-    /** Pin locals inlined at their use sites, pre-rendered per lane. */
-    substitutions?: ReadonlyMap<string, RenderedCpp>;
-    /** How a numeric literal prints: a JavaScript double or a C++ enum. */
-    numeric: (literal: ts.NumericLiteral) => string;
-    /** Resolves `buf[...]` element reads, e.g. to a vector member. */
-    elementRead?: (expression: ts.ElementAccessExpression) => RenderedCpp;
-    /** Resolves `s?.prop` optional reads (the sampler's enum locals). */
-    chainRead?: (expression: ts.PropertyAccessChain) => RenderedCpp;
-    /** Resolves a pinned record field through its native storage mapping. */
-    propertyRead?: (expression: ts.PropertyAccessExpression) => RenderedCpp;
-    /** Resolves a non-Math call whose host operation has a correspondence. */
-    callRead?: (expression: ts.CallExpression) => RenderedCpp;
-}
+export { unwrapExpression };
 
 export function refuseNode(
     symbol: string,
@@ -124,7 +99,7 @@ export function topLevelFunction(
 export const pinnedDoubleLiteral = (literal: ts.NumericLiteral): string =>
     doubleLiteral(Number(literal.text));
 
-export function refuseModule(symbol: string, reason: string): never {
+function refuseModule(symbol: string, reason: string): never {
     throw new Error(`Pinned ${symbol} ${reason}.`);
 }
 
@@ -192,9 +167,25 @@ export function featureMethod(
     return found[0]!;
 }
 
-export function identifierText(expression: ts.Expression): string | undefined {
-    const node = unwrapExpression(expression);
-    return ts.isIdentifier(node) ? node.text : undefined;
+/**
+ * `gltf_json_path` over a property chain of a JSON object, where `root` names
+ * the C++ object a pinned identifier holds.
+ */
+export function gltfJsonPath(
+    expression: ts.Expression,
+    root: (name: string) => string | undefined,
+): string | undefined {
+    const keys: string[] = [];
+    let node = unwrapExpression(expression);
+    while (ts.isPropertyAccessExpression(node)) {
+        keys.unshift(node.name.text);
+        node = unwrapExpression(node.expression);
+    }
+    const object =
+        keys.length && ts.isIdentifier(node) ? root(node.text) : undefined;
+    return object
+        ? `gltf_json_path(${object}, {${keys.map((key) => JSON.stringify(key)).join(", ")}})`
+        : undefined;
 }
 
 /**
@@ -202,10 +193,10 @@ export function identifierText(expression: ts.Expression): string | undefined {
  * folds it: the single sixteen-entry F32 literal, verified diagonal with at
  * most one axis flipped by -1 and a unit homogeneous lane, and verified to
  * be the parent `computeNodeWorldMatrix` multiplies onto hierarchy roots.
- * The record folds this diagonal into its consumption sites instead of
- * multiplying it at the root — see the round-3 notes in
- * `matrix-leaves.ts`. A left-handed build's root flips one axis (RH→LH);
- * a right-handed build's is the identity, which keeps glTF's own space.
+ * `gltf_rooted_world` (`matrix-leaves.ts`) and the container's root edit
+ * (`pinnedRootScaling`) read it. A left-handed build's root flips one axis
+ * (RH→LH); a right-handed build's is the identity, which keeps glTF's own
+ * space.
  */
 export function pinnedRootFlip(file: ts.SourceFile):
     | {
@@ -227,7 +218,7 @@ export function pinnedRootFlip(file: ts.SourceFile):
             const value = unwrapExpression(declaration.initializer);
             if (
                 !ts.isNewExpression(value) ||
-                identifierText(value.expression) !== "F32" ||
+                unwrappedIdentifier(value.expression)?.text !== "F32" ||
                 value.arguments?.length !== 1
             ) {
                 continue;
@@ -275,7 +266,7 @@ export function pinnedRootFlip(file: ts.SourceFile):
             compute,
             (node): node is ts.ConditionalExpression =>
                 ts.isConditionalExpression(node) &&
-                identifierText(node.whenFalse) === root.name,
+                unwrappedIdentifier(node.whenFalse)?.text === root.name,
         ).length > 0;
     if (!usedAsRoot) {
         refuseNode(
@@ -300,53 +291,4 @@ export function pinnedRootScaling(
     const lane = (index: number): number =>
         flip?.lane === index ? flip.sign : 1;
     return [lane(0), lane(1), lane(2)];
-}
-
-/**
- * Refuses unless `root` still reads every named property (as a property
- * access, a string literal, or a bare identifier — the spellings a JSON
- * walk uses). The anchor that keeps a lowered walk honest about the keys
- * it mirrors.
- */
-export function requirePropertyReads(
-    symbol: string,
-    root: ts.Node,
-    names: readonly string[],
-): void {
-    for (const name of names) {
-        const carried =
-            findNodes(
-                root,
-                (node): node is ts.Node =>
-                    ((ts.isPropertyAccessExpression(node) ||
-                        ts.isPropertyAccessChain(node)) &&
-                        node.name.text === name) ||
-                    (ts.isStringLiteral(node) && node.text === name) ||
-                    (ts.isIdentifier(node) && node.text === name),
-            ).length > 0;
-        if (!carried) {
-            refuseModule(symbol, `no longer reads the '${name}' property`);
-        }
-    }
-}
-
-/**
- * `<base>.<key> ?? <default>` → the key and the default expression. The
- * operator defaults to `??`; a caller anchoring a pinned `||` default
- * (the falsy-name fallbacks) passes `BarBarToken`.
- */
-export function coalescedPropertyDefault(
-    expression: ts.Expression,
-    operator: ts.SyntaxKind = ts.SyntaxKind.QuestionQuestionToken,
-): { key: string; fallback: ts.Expression; read: ts.Expression } | undefined {
-    const split = nullishDefault(expression, operator);
-    if (!split) return undefined;
-    const read = unwrapExpression(split.left);
-    if (
-        !ts.isPropertyAccessExpression(read) &&
-        !ts.isPropertyAccessChain(read)
-    ) {
-        return undefined;
-    }
-    return { key: read.name.text, fallback: split.right, read };
 }

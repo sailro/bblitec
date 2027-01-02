@@ -4,6 +4,7 @@ void begin_scene_mesh_profile(Engine&, std::uint32_t);
 }
 #include "pal_physics_bullet.cpp"
 #include "physics.cpp"
+#include "physics-no-geometry.hpp"
 #include <cassert>
 #include <iostream>
 
@@ -30,9 +31,6 @@ MaterialHandle create_shader_material(Engine& engine, std::uint32_t variant) {
 }
 } // namespace bbl
 namespace bbl::upstream {
-std::array<float, 16> mesh_local_matrix(const MeshRecord&) { std::abort(); }
-std::array<float, 16> mesh_world_matrix(const Engine&, const MeshRecord&) { std::abort(); }
-std::array<float, 16> transform_node_world(const Engine&, TransformNodeHandle) { std::abort(); }
 void begin_scene_mesh_profile(Engine&, std::uint32_t profile) { assert(profile == 3); }
 } // namespace bbl::upstream
 namespace bbl::pal {
@@ -53,6 +51,7 @@ int main() {
     engine.meshes.emplace_back();
     engine.meshes.back().position = {2, 3, 4};
     engine.meshes.back().rotation_quaternion = {0, 0.6f, 0, 0.8f};
+    engine.meshes.back().has_rotation_quaternion = true;
     engine.meshes.back().scaling = {2, 3, 4};
     auto body =
         create_physics_body(world, physics_node(MeshHandle{0}), PhysicsMotionType::STATIC, false);

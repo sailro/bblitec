@@ -7,6 +7,7 @@
 #include <bblite/features/has_physics_heightfield.hpp>
 #include <bblite/features/has_physics_queries.hpp>
 #include <bblite/features/has_physics_trigger.hpp>
+#include <bblite/pal_environment.hpp>
 #include "pal_physics_bullet_internal.hpp"
 
 #include <cstdio>
@@ -84,7 +85,7 @@ PhysicsRaycastResult physics_world_raycast(PhysicsWorldHandle world, std::array<
     callback.m_collisionFilterGroup = static_cast<int>(membership);
     callback.m_collisionFilterMask = static_cast<int>(collide_with);
     world_at(world).world->rayTest(ray_from, ray_to, callback);
-    static const bool trace = std::getenv("BBLITE_TRACE_PHYSICS_RAYS") != nullptr;
+    static const bool trace = !read_environment_variable("BBLITE_TRACE_PHYSICS_RAYS").empty();
     if (trace) {
         const PhysicsBodyState* body =
             callback.hasHit() ? body_entry_of(callback.m_collisionObject) : nullptr;

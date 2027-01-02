@@ -44,12 +44,6 @@ private:
     std::size_t size_ = 0;
 };
 
-[[nodiscard]] inline BlobPart blob_part_string(const std::string& value) { return BlobPart(value); }
-
-[[nodiscard]] inline BlobPart blob_part_bytes(const U8Array& value) { return BlobPart(value); }
-
-[[nodiscard]] inline BlobPart blob_part_bytes(const ArrayBuffer& value) { return BlobPart(value); }
-
 /**
  * Native Blob value. Construction concatenates in source order and is bounded
  * before every append, so an overflowing part cannot wrap the size check.
@@ -82,19 +76,19 @@ public:
 
     /** A Blob holding `bytes` as they are, as a structured clone receives one. */
     [[nodiscard]] static Blob from_bytes(std::vector<std::uint8_t> bytes, std::string type,
-                                         std::optional<std::string> name = std::nullopt) {
+                                         std::optional<pal::FileIdentity> file = std::nullopt) {
         if (bytes.size() > maximum_blob_bytes)
             throw std::runtime_error("Blob exceeds the native 64 MiB payload bound.");
         Blob blob;
         blob.bytes_ = std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes));
         blob.mime_type_ = normalize_type(std::move(type));
-        blob.name_ = std::move(name);
+        blob.file_ = std::move(file);
         return blob;
     }
 
     [[nodiscard]] std::size_t size() const noexcept { return bytes_->size(); }
     [[nodiscard]] const std::string& type() const noexcept { return mime_type_; }
-    [[nodiscard]] const std::optional<std::string>& name() const noexcept { return name_; }
+    [[nodiscard]] const std::optional<pal::FileIdentity>& file() const noexcept { return file_; }
     [[nodiscard]] const std::vector<std::uint8_t>& bytes() const noexcept { return *bytes_; }
     [[nodiscard]] const std::shared_ptr<const std::vector<std::uint8_t>>& payload() const noexcept {
         return bytes_;
@@ -140,23 +134,23 @@ private:
 
     std::shared_ptr<const std::vector<std::uint8_t>> bytes_;
     std::string mime_type_;
-    std::optional<std::string> name_;
+    std::optional<pal::FileIdentity> file_;
 };
 
-/** A clone owns its bytes and retains the File name, never a picker handle. */
+/** A clone owns its bytes and retains the File's identity, never a picker handle. */
 template <> struct CloneCodec<Blob> {
     static pal::CloneId write(pal::CloneWriter& writer, const Blob& value,
                               const void* identity = nullptr) {
         const auto [id, fresh] = writer.remember(identity ? identity : value.get());
         if (fresh)
-            writer.replace(id, pal::CloneBlob{value.type(), value.bytes(), value.name()});
+            writer.replace(id, pal::CloneBlob{value.type(), value.bytes(), value.file()});
         return id;
     }
     static Blob read(pal::CloneReader& reader, pal::CloneId id) {
         if (const auto* value = reader.recalled<Blob>(id))
             return *value;
         const auto& blob = reader.get<pal::CloneBlob>(id);
-        auto value = Blob::from_bytes(blob.bytes, blob.type, blob.name);
+        auto value = Blob::from_bytes(blob.bytes, blob.type, blob.file);
         reader.remember(id, value);
         return value;
     }

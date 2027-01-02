@@ -45,13 +45,6 @@ export function frameSpriteAtlasCpp(context: LoweringContext): string {
         model.functionDeclaration(packerModule, "createSpriteAtlasFromFrames"),
     ]);
     return `namespace bbl {
-struct PackedAtlasTexture {
-    js::TypedArray<std::uint8_t> pixels;
-    double width;
-    double height;
-    TextureFilter min_filter;
-    TextureFilter mag_filter;
-};
 ${model.structs(records)}
 inline TextureFilter packed_atlas_filter(const std::string& name) {
 ${Object.entries(textureFilterByPin)

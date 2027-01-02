@@ -19,8 +19,6 @@ import {
     readPackedGltfAttribute,
 } from "./gltf-mesh-fixture.js";
 import {
-    cppFunction,
-    cppRecord,
     optionalNativeFixtureTools,
     runGeneratedProgram,
 } from "./native-fixture.js";
@@ -224,25 +222,25 @@ test("glTF CPU transport retains subviews, shared slice backing and private alia
         "gltf-cpu-owner-check",
         `#include <bblite/runtime.hpp>
 #include <bblite/ts_runtime.hpp>
+#include <bblite/units/gltf_cpu_streams.hpp>
 #include <cassert>
 namespace bbl {
-namespace upstream {struct ParsedGlbContainer {std::size_t bin_offset=0,bin_length=0;};}
-${cppFunction(source, "std::optional<ts::JsonValue> optional(")}
-${cppFunction(source, "std::size_t unsigned_value(")}
-${cppRecord(source, "struct BufferViewInfo {")}
-${cppRecord(source, "struct AccessorInfo {")}
+using namespace gltf_detail;
 ${gltfCpuStreamsCpp()}
 }
 int main(){using namespace bbl;
 ts::ArrayBuffer binary(std::vector<std::uint8_t>{${[...binary].join(",")}});
-upstream::ParsedGlbContainer container{0,${binary.length}};
+upstream::ParsedGlbContainer container;container.bin_length=${binary.length};
 std::vector<BufferViewInfo> views{${views}};
 std::vector<AccessorInfo> accessors{${accessors}};
 const auto cpu=ts::json_parse(R"json({"positions":${p},"uvs":${u},"normals":${n},"indices":${i}})json");
 GltfCpuStreamCache cache;
+std::unordered_map<std::size_t,std::vector<std::uint8_t>> stream_views;
+const auto read=[&](GltfCpuStreamCache& into){return hydrate_gltf_cpu_streams(
+    prepare_gltf_cpu_streams(cpu,stream_views,binary,container,views,accessors),stream_views,into,binary,container,views);};
 Engine engine;
-MeshRecord a;a.cpu_streams=read_gltf_cpu_streams(cpu,cache,binary,container,views,accessors);
-MeshRecord b;b.cpu_streams=read_gltf_cpu_streams(cpu,cache,binary,container,views,accessors);
+MeshRecord a;a.cpu_streams=read(cache);
+MeshRecord b;b.cpu_streams=read(cache);
 const auto ah=store_mesh_record(engine,std::move(a)),bh=store_mesh_record(engine,std::move(b));
 auto pa=mesh_cpu_stream_owner(engine,ah,&MeshCpuStreams::positions).value();
 auto pb=mesh_cpu_stream_owner(engine,bh,&MeshCpuStreams::positions).value();
@@ -255,15 +253,15 @@ assert(normal.buffer().byte_length()==12);assert(normal.load(0)==2);
 pa.store(1,77);assert(pb.load(1)==77);assert(uv.load(1)==77);assert(normal.load(0)==2);
 assert(!mesh_cpu_stream_owner(engine,ah,&MeshCpuStreams::tangents).has_value());
 auto index=mesh_cpu_stream_owner(engine,ah,&MeshCpuStreams::indices).value();assert(index.load(1)==1);
-GltfCpuStreamCache independent;auto other=read_gltf_cpu_streams(cpu,independent,binary,container,views,accessors);
+GltfCpuStreamCache independent;auto other=read(independent);
 assert(other->positions->identity()!=pa.identity());assert(other->positions->load(1)==2);
 }
 `,
         { flags: ["/Gy"], timeoutMs: 10000 },
     );
-    assert.match(source, /record.cpu_streams = read_gltf_cpu_streams/);
+    assert.match(source, /record.cpu_streams = hydrate_gltf_cpu_streams/);
     assert.doesNotMatch(
         new GltfLowerer(new LoweringContext()).lowerLoaderAdapter().source,
-        /record.cpu_streams = read_gltf_cpu_streams/,
+        /record.cpu_streams = hydrate_gltf_cpu_streams/,
     );
 });

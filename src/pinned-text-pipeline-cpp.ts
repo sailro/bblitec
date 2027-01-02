@@ -4,6 +4,7 @@ import {
     floatLiteral,
 } from "./cpp-literals.js";
 import { variantBindings } from "./pinned-pbr-variant-cpp.js";
+import { nativeBlendFactor } from "./lowering/pinned-blend-table.js";
 import { nativeDepthCompare } from "./lowering/pinned-depth-state.js";
 import {
     composeTextPipeline,
@@ -29,27 +30,30 @@ export function mergeTextPipelines(
     return rows;
 }
 
-/** The default pass can resize between the pin's supported sample counts. */
+/** Every state a scene's text can take in its passes: the pin's sample counts, with and without depth. */
 export async function composeDefaultTextPipelines(
     weighted = false,
 ): Promise<ComposedTextPipeline[]> {
     const rows: ComposedTextPipeline[] = [];
     const weights = weighted ? [false, true] : [false];
     for (const isWeighted of weights)
-        for (const sampleCount of [1, 4])
-            for (const depthWrite of [false, true])
-                for (const alphaToCoverage of [false, true]) {
-                    rows.push(
-                        await composeTextPipeline({
-                            format: "bgra8unorm",
-                            sampleCount,
-                            depthStencilFormat: "depth24plus-stencil8",
-                            depthWrite,
-                            alphaToCoverage,
-                            ...(isWeighted ? { weighted: true } : {}),
-                        }),
-                    );
-                }
+        for (const depth of [
+            { depthStencilFormat: "depth24plus-stencil8" },
+            {},
+        ])
+            for (const sampleCount of [1, 4])
+                for (const depthWrite of [false, true])
+                    for (const alphaToCoverage of [false, true])
+                        rows.push(
+                            await composeTextPipeline({
+                                format: "bgra8unorm",
+                                sampleCount,
+                                ...depth,
+                                depthWrite,
+                                alphaToCoverage,
+                                ...(isWeighted ? { weighted: true } : {}),
+                            }),
+                        );
     return mergeTextPipelines(rows);
 }
 
@@ -159,11 +163,8 @@ export function textPipelineHeader(
             return name;
         });
         const blend = target[0]!.blend;
-        const factor = (value: string) => {
-            if (!["one", "src-alpha", "one-minus-src-alpha"].includes(value))
-                throw new Error(`Unsupported text blend factor '${value}'.`);
-            return `BlendFactor::${value.replaceAll("-", "_")}`;
-        };
+        const factor = (value: string) =>
+            `BlendFactor::${nativeBlendFactor(value)}`;
         if (
             blend &&
             (blend.color.operation !== "add" || blend.alpha.operation !== "add")

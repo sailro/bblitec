@@ -10,7 +10,7 @@
   ],
   "features": {
     "json": {
-      "description": "nlohmann-json and yyjson for scenes reaching loader:gltf, loader:babylon, environment:env, or data:json.",
+      "description": "nlohmann-json and yyjson: JSON parsing and writing.",
       "dependencies": ["nlohmann-json", "yyjson"]
     },
     "sdl": {
@@ -26,7 +26,7 @@
       "dependencies": [{"name":"curl", "platform":"!windows"}]
     },
     "compression": {
-      "description": "zlib and libdeflate for CompressionStream and DecompressionStream (platform:compression).",
+      "description": "zlib and libdeflate for CompressionStream and DecompressionStream.",
       "dependencies": ["zlib", "libdeflate"]
     },
     "locale": {
@@ -42,8 +42,7 @@
       "$bblite-image": {
         "mimeType": "image/png",
         "extensions": ["png"],
-        "signatures": [{ "offset": 0, "hex": "89504e470d0a1a0a" }],
-        "licenses": { "libpng.txt": "libpng", "zlib.txt": "zlib" }
+        "signatures": [{ "offset": 0, "hex": "89504e470d0a1a0a" }]
       },
       "dependencies": [{ "name": "sdl3-image", "default-features": false, "features": ["png"] }]
     },
@@ -52,8 +51,7 @@
       "$bblite-image": {
         "mimeType": "image/jpeg",
         "extensions": ["jpg", "jpeg"],
-        "signatures": [{ "offset": 0, "hex": "ffd8ff" }],
-        "licenses": { "libjpeg-turbo.txt": "libjpeg-turbo" }
+        "signatures": [{ "offset": 0, "hex": "ffd8ff" }]
       },
       "dependencies": [
         {
@@ -66,29 +64,29 @@
       ]
     },
     "meshopt": {
-      "description": "meshoptimizer's decoder for platform:meshopt, at the version the pinned meshopt_decoder.js is built from (the override below), so a decoded stream matches the browser's bytes. MIT-licensed, linked only where a program decodes meshopt streams at run time.",
+      "description": "meshoptimizer's decoder, at the version the pinned meshopt_decoder.js is built from (the override below), so a decoded stream matches the browser's bytes. MIT-licensed, linked only where a program decodes meshopt streams at run time.",
       "dependencies": ["meshoptimizer"]
     },
     "indexeddb": {
-      "description": "SQLite for storage:indexeddb: one database file per IndexedDB database, as Firefox, WebKit and Chromium's SQLite backing store keep theirs. Public domain, linked only where a program opens an IndexedDB database.",
+      "description": "SQLite for IndexedDB: one database file per IndexedDB database, as Firefox, WebKit and Chromium's SQLite backing store keep theirs. Public domain, linked only where a program opens an IndexedDB database.",
       "dependencies": ["sqlite3"]
     },
     "navigation": {
-      "description": "Recast/Detour navigation for scenes reaching navigation:recast — the overlay port pins isaac-mason's fork at the commit the pinned @recast-navigation/wasm builds, so navmesh, query and crowd behaviour matches the browser reference. Zlib-licensed, linked only where the scene's own source creates a navigation plugin.",
+      "description": "Recast/Detour navigation — the overlay port pins isaac-mason's fork at the commit the pinned @recast-navigation/wasm builds, so navmesh, query and crowd behaviour matches the browser reference. Zlib-licensed, linked only where the scene's own source creates a navigation plugin.",
       "dependencies": [
         "recastnavigation"
       ]
     },
     "navigation-crowd": {
-      "description": "Detour crowds for navigation:crowd",
+      "description": "Detour crowds",
       "dependencies": [{ "name": "recastnavigation", "default-features": false, "features": ["crowd"] }]
     },
     "navigation-tile-cache": {
-      "description": "Detour tile cache and its compressor for navigation:tile-cache",
+      "description": "Detour tile cache and its compressor",
       "dependencies": [{ "name": "recastnavigation", "default-features": false, "features": ["tile-cache"] }]
     },
     "physics": {
-      "description": "Bullet rigid-body solver for scenes reaching physics:world. Zlib-licensed, and linked only where the scene's own source creates a physics world.",
+      "description": "Bullet rigid-body solver. Zlib-licensed, and linked only where the scene's own source creates a physics world.",
       "dependencies": [
         { "name": "bullet3", "features": ["multithreading"] }
       ]
@@ -110,7 +108,7 @@
       ]
     },
     "ui-svg": {
-      "description": "LunaSVG inline icons for ui:inline-svg and the development RmlUi artifact.",
+      "description": "LunaSVG for inline icons and the development RmlUi artifact.",
       "dependencies": [
         "lunasvg"
       ]
@@ -120,8 +118,7 @@
       "$bblite-image": {
         "mimeType": "image/webp",
         "extensions": ["webp"],
-        "signatures": [{ "offset": 0, "hex": "52494646" }, { "offset": 8, "hex": "57454250" }],
-        "licenses": { "libwebp.txt": "libwebp" }
+        "signatures": [{ "offset": 0, "hex": "52494646" }, { "offset": 8, "hex": "57454250" }]
       },
       "dependencies": [
         {

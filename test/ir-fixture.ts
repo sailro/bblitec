@@ -5,7 +5,7 @@ import { createCompilerProgram } from "../src/compiler/program.js";
 import { engineStage, irPrimaryCanvasContext } from "../src/ir/engine.js";
 import { lowerProgram } from "../src/ir/frontend.js";
 import type { IrProgram } from "../src/ir/model.js";
-import { printProgram } from "../src/ir/print.js";
+import { printProgram } from "./ir-print.js";
 
 /** The printed IR the frontend lowers `source` to. */
 export function lowered(source: string, fileName = "ir-frontend.ts"): string {

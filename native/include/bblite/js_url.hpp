@@ -952,19 +952,29 @@ private:
     std::shared_ptr<State> state_;
 };
 
-/**
- * HTMLHyperlinkElementUtils `href`: the href attribute parsed against the
- * document's URL; one that does not parse reads as written, none as empty.
- */
-[[nodiscard]] inline std::string hyperlink_href(const Nullable<std::string>& attribute,
-                                                std::string_view document_url) {
-    if (!attribute.has_value())
-        return {};
-    try {
-        return Url(*attribute, document_url).href();
-    } catch (const NamedError&) {
-        return *attribute;
-    }
+/** What follows the scheme of a `data:` URL; nothing for a location. */
+[[nodiscard]] inline std::optional<std::string_view> data_url_body(std::string_view source) {
+    if (source.size() < 5 || string_lower(std::string(source.substr(0, 5))) != "data:")
+        return std::nullopt;
+    return source.substr(5);
+}
+
+/** A `data:` URL's media type, lowercase and without parameters, and its base64 text. */
+struct Base64DataUrl {
+    std::string type;
+    std::string base64;
+};
+
+/** The parts of a base64 `data:` URL's `data_url_body`; nothing for another encoding. */
+[[nodiscard]] inline std::optional<Base64DataUrl> parse_base64_data_url(std::string_view body) {
+    const auto comma = body.find(',');
+    if (comma == std::string_view::npos)
+        return std::nullopt;
+    const std::string header = string_lower(std::string(body.substr(0, comma)));
+    if (!header.ends_with(";base64"))
+        return std::nullopt;
+    return Base64DataUrl{header.substr(0, header.find(';')),
+                         url_detail::percent_decode(body.substr(comma + 1))};
 }
 
 } // namespace bbl::js

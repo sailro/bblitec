@@ -1,9 +1,12 @@
 #include <bblite/ir_clone.hpp>
 #include <bblite/ir_engine.hpp>
+#include <bblite/ir_local_cubemap.hpp>
 #include <bblite/ir_runtime.hpp>
+#include <bblite/ir_web.hpp>
 #include <bblite/js_generator.hpp>
 #include <bblite/library_runtime.hpp>
 #include <bblite/pal_event_loop.hpp>
+#include <bblite/pinned_records.hpp>
 #include <bblite/runtime.hpp>
 
 #include "ui-let-go.hpp"
@@ -51,6 +54,172 @@ void check_view_properties() {
     }
     static_cast<void>(js::collect_cycles());
     assert(weak.expired());
+}
+
+/** A WeakRef keeps no target alive: an object, a native box, an array or a buffer goes, in a cycle too. */
+void check_weak_references() {
+    const js::RealmScope realm;
+    const auto deref = [](const Value& reference) { return weak_ref_deref(reference); };
+    const auto check = [&](Value target) {
+        const Value reference = make_weak_ref(target);
+        static_cast<void>(js::collect_cycles());
+        assert(deref(reference) == target);
+        const Value other = make_weak_ref(target);
+        target = Value();
+        static_cast<void>(js::collect_cycles());
+        assert(deref(reference).is<Undefined>());
+        assert(deref(other).is<Undefined>());
+    };
+    check(make_literal());
+    check(Value(Array<Value>{Value(1.0)}));
+    check(typed_value_from<float>(Array<double>{2.0}));
+    check(make_array_buffer(8.0));
+    // The native handles made here are gone before the check.
+    const auto boxed = [](const auto& make) { return box_native(make()); };
+    Value numbers = boxed([] { return js::Array<double>{1.0, 2.0}; });
+    check(std::move(numbers));
+    Value lanes = boxed([] { return js::F32Array(3); });
+    static_cast<void>(get(lanes, "buffer"));
+    check(std::move(lanes));
+    const Value cyclic = [] {
+        const Value object = make_literal();
+        PropertyCache cache;
+        set(object, "self", object, cache);
+        return make_weak_ref(object);
+    }();
+    static_cast<void>(js::collect_cycles());
+    assert(deref(cyclic).is<Undefined>());
+    // The reference held by its own target.
+    const Value held = [] {
+        const Value object = make_literal();
+        const Value reference = make_weak_ref(object);
+        PropertyCache cache;
+        set(object, "reference", reference, cache);
+        return reference;
+    }();
+    static_cast<void>(js::collect_cycles());
+    assert(deref(held).is<Undefined>());
+}
+
+/** An ArrayBuffer's weak entry is found through each view of it, apart from a typed array's own, and goes with it. */
+void check_buffer_weak_keys() {
+    const js::RealmScope realm;
+    js::WeakIdentity weak;
+    const Value map = make_weak_map();
+    {
+        const js::F32Array numbers(4);
+        const Value typed = box_native(numbers);
+        const Value buffer = get(typed, "buffer");
+        const Value payload = make_literal();
+        weak = payload.get_if<ObjectRef>()->weak_identity();
+        static_cast<void>(weak_map_set(map, weak_key_identity(buffer), payload));
+        assert(weak_map_get(map, weak_key_identity(typed)).is<Undefined>());
+        assert(weak_map_get(map, weak_key_identity(get(box_native(numbers), "buffer"))) == payload);
+        static_cast<void>(js::collect_cycles());
+        assert(!weak.expired());
+    }
+    static_cast<void>(js::collect_cycles());
+    assert(weak.expired());
+}
+
+/** A weak entry goes with its buffer where its value is a view of it. */
+void check_buffer_view_values() {
+    const js::RealmScope realm;
+    const auto check = [](const js::ArrayBuffer& buffer, const auto& view) {
+        const std::weak_ptr<const void> bytes = buffer.shared_identity();
+        js::WeakMap<std::remove_cvref_t<decltype(view(buffer))>> views;
+        views.set(js::WeakKey(buffer.shared_identity()), view(buffer));
+        return std::pair{bytes, views};
+    };
+    const auto released = [&](const auto& view) {
+        const auto [bytes, views] = check(js::U8Array(8).buffer(), view);
+        static_cast<void>(js::collect_cycles());
+        assert(bytes.expired());
+    };
+    released([](const js::ArrayBuffer& buffer) { return js::DataView(buffer); });
+    released([](const js::ArrayBuffer& buffer) { return js::U8Array(buffer); });
+    released([](const js::ArrayBuffer& buffer) { return js::F32Array(buffer, 4, 1); });
+    // The program's own objects, and a buffer something else keeps.
+    const Value map = make_weak_map();
+    std::weak_ptr<const void> bytes;
+    const Value kept = make_array_buffer(8.0);
+    {
+        const Value buffer = make_array_buffer(8.0);
+        bytes = Collection::weak_key_of(buffer)->weak;
+        static_cast<void>(
+            weak_map_set(map, weak_key_identity(buffer), make_data_view(buffer, Value(), Value())));
+        static_cast<void>(
+            weak_map_set(map, weak_key_identity(kept), make_data_view(kept, Value(), Value())));
+    }
+    static_cast<void>(js::collect_cycles());
+    assert(bytes.expired());
+    assert(get(weak_map_get(map, weak_key_identity(kept)), "buffer") == kept);
+}
+
+/** An element's weak entry goes with the element, which the tree it is in keeps. */
+void check_element_weak_keys() {
+    const js::RealmScope realm;
+    Engine engine;
+    const auto reads = install_engine_object_reads(engine);
+    // As `named_element` answers, whose UI build this check has not.
+    engine_object_reads().named = [](const EngineObject& object) -> std::optional<EngineObject> {
+        if (auto element = bbl::ir::detail::HandleUnion<UiElementRef>::widen(object))
+            return EngineObject(*std::move(element));
+        return std::nullopt;
+    };
+    const auto element = [&] { return store_ui_element_record(engine, UiElementRecord{}); };
+    const Value marks = make_weak_map();
+    const Value seen = make_weak_set();
+    js::WeakMap<double> counts;
+    // What the entry of `key` holds, which holds the element in turn.
+    const auto marked = [&](const Value& key) {
+        const Value payload = make_literal();
+        PropertyCache cache;
+        set(payload, "element", key, cache);
+        static_cast<void>(weak_map_set(marks, weak_key_identity(key), payload));
+        static_cast<void>(weak_set_add(seen, weak_key_identity(key)));
+        counts.set(weak_key_identity(key), 7.0);
+        return payload.get_if<ObjectRef>()->weak_identity();
+    };
+    UiElementRef parent = element();
+    js::WeakIdentity in_tree;
+    js::WeakIdentity alone;
+    UiElementHandle child;
+    {
+        const UiElementRef held = element();
+        child = held;
+        engine.ui_elements[parent.value].children.push_back(held);
+        engine.ui_elements[held.value].parent = parent;
+        in_tree = marked(box_engine(held));
+        const UiElementRef detached = element();
+        alone = marked(box_engine(detached));
+        // The event target naming the element is one key with it, whichever set the entry.
+        const Value target = box_engine(dom_target_value(engine, DomEventTarget::node(detached)));
+        assert(weak_collection_has(marks, weak_key_identity(target)));
+        assert(counts.get(weak_key_identity(target)) == 7.0);
+        assert(!weak_collection_has(marks, weak_key_identity(box_engine(parent))));
+        assert(weak_collection_delete(seen, weak_key_identity(target)));
+        assert(!weak_collection_has(seen, weak_key_identity(box_engine(detached))));
+        static_cast<void>(weak_set_add(seen, weak_key_identity(target)));
+        assert(weak_collection_has(seen, weak_key_identity(box_engine(detached))));
+        static_cast<void>(js::collect_cycles());
+        assert(!alone.expired());
+    }
+    static_cast<void>(js::collect_cycles());
+    reclaim_ui_elements(engine);
+    assert(alone.expired());
+    assert(!in_tree.expired());
+    {
+        const Value found = box_engine(ui_element_ref(engine, child));
+        assert(weak_collection_has(marks, weak_key_identity(found)));
+        assert(weak_collection_has(seen, weak_key_identity(found)));
+        assert(counts.get(weak_key_identity(found)) == 7.0);
+    }
+    parent = {};
+    static_cast<void>(js::collect_cycles());
+    reclaim_ui_elements(engine);
+    assert(in_tree.expired());
+    assert(!ui_element_live(engine, child));
 }
 
 /** Freezing keeps an object on a shape its like share, which no write cache holds. */
@@ -362,6 +531,118 @@ void check_array_property_cycles() {
     assert(js::gc::registry.nodes.empty());
 }
 
+/** A function's own properties go with it, also where they refer back to it. */
+void check_function_property_lifetime() {
+    {
+        const js::RealmScope realm;
+        const auto held = std::make_shared<int>(0);
+        for (int index = 0; index < 100; ++index) {
+            const Value function(Function(
+                js::make_closure(std::tuple{held}, [](auto&, Value, Args) { return Value(); })));
+            PropertyCache cache;
+            set(function, "self", function, cache);
+            assert(get(function, "self") == function);
+        }
+        static_cast<void>(js::collect_cycles());
+        assert(held.use_count() == 1);
+        assert(js::gc::registry.weak_maps == 0);
+    }
+    assert(js::gc::registry.nodes.empty());
+}
+
+/** A loaded environment lives as long as the program holds the load's result. */
+void check_held_environment_lifetime() {
+    const js::RealmScope realm;
+    Engine engine;
+    Scene scene;
+    scene.engine = &engine;
+    std::weak_ptr<const EnvironmentState> dropped;
+    for (int load = 0; load < 3; ++load) {
+        scene.state->environment_identity = next_scene_uniform_object_identity();
+        auto state = std::make_shared<const EnvironmentState>();
+        const std::weak_ptr<const EnvironmentState> loaded = state;
+        const EnvironmentIdentity environment = hold_environment(scene, std::move(state));
+        assert(dropped.expired());
+        assert(held_environment(environment) == loaded.lock());
+        const EnvironmentIdentity named{scene.engine, scene.state,
+                                        scene.state->environment_identity};
+        assert(environment == named);
+        dropped = loaded;
+    }
+    assert(dropped.expired());
+}
+
+/** `map` leaves a hole for an element its callback removed, and visits none it added. */
+void check_map_over_a_shortened_array() {
+    const js::RealmScope realm;
+    const js::Array<double> values{1.0, 2.0, 3.0};
+    const auto shortened = native_map(values, [&](double value, double) {
+        js::Array<double>(values).resize(2);
+        return value;
+    });
+    assert(shortened.size() == 3 && shortened.slot(2) == js::Slot::hole);
+    assert(js::array_holds(shortened, 1.0) && !js::array_holds(shortened, 2.0));
+    const auto grown = native_map(values, [&](double value, double) {
+        js::Array<double>(values).push_back(value);
+        return value;
+    });
+    assert(grown.size() == 2 && values.size() == 4);
+}
+
+/** An event a camera predicate keeps answers no method once the predicate returned. */
+void check_event_kept_by_a_predicate() {
+    struct Event {
+        int prevented = 0;
+    };
+    const js::RealmScope realm;
+    const auto kept = std::make_shared<Value>();
+    const auto convert = [](const Event& event) {
+        return event_method(
+            event, +[](const Event& each) { ++const_cast<Event&>(each).prevented; });
+    };
+    const Value function(
+        Function(js::make_closure(std::tuple{kept}, [](auto& held, Value, Args arguments) {
+            *std::get<0>(held) = arguments[0];
+            static_cast<void>(call(arguments[0], Value(), Args{}));
+            return Value(true);
+        })));
+    const auto dynamic = event_predicate<Event>(function, convert);
+    const auto native =
+        native_event_predicate<Event>(js::Callback<bool(Value)>([kept](const Value& event) {
+                                          *kept = event;
+                                          static_cast<void>(call(event, Value(), Args{}));
+                                          return true;
+                                      }),
+                                      convert);
+    for (const auto& predicate : {dynamic, native}) {
+        Event event;
+        assert(predicate(event) && event.prevented == 1);
+        static_cast<void>(call(*kept, Value(), Args{}));
+        assert(event.prevented == 1);
+    }
+}
+
+struct LateScratch {
+    int uses = 0;
+};
+struct ScratchUser {
+    bool armed = false;
+    ~ScratchUser() {
+        if (armed)
+            ++js::realm_scratch<LateScratch>().uses;
+    }
+};
+/** A value made while a realm clears its own is cleared with it. */
+void check_scratch_made_during_teardown() {
+    {
+        const js::RealmScope realm;
+        js::realm_scratch<ScratchUser>().armed = true;
+    }
+    assert(js::realm_state.clear_scratch.empty());
+    const js::RealmScope realm;
+    assert(js::realm_scratch<LateScratch>().uses == 0);
+}
+
 void check_cpp4_weak_engine_and_traced_dispatcher_cleanup() {
     {
         const js::RealmScope realm;
@@ -504,16 +785,9 @@ void check_cpp6_engine_slot_recycling_and_eviction() {
     }
     assert(stale_buf_threw);
 
-    // MaterialHandle generational recycling + object_properties eviction.
-    auto props = std::make_shared<std::unordered_map<std::uint64_t, int>>();
-    engine.object_properties[props.get()] = Engine::ObjectPropertyTable{
-        props, [](void* table, std::uint64_t key) {
-            static_cast<std::unordered_map<std::uint64_t, int>*>(table)->erase(key);
-        }};
+    // MaterialHandle generational recycling.
     MaterialHandle first_mat = store_material_record(engine, MaterialRecord{});
-    (*props)[engine_object_identity(first_mat)] = 123;
     retire_material_record(engine, first_mat);
-    assert(props->empty());
     for (int i = 0; i < 200; ++i) {
         MaterialHandle h = store_material_record(engine, MaterialRecord{});
         assert(h.value == 0u);
@@ -585,11 +859,9 @@ void check_cpp6_engine_slot_recycling_and_eviction() {
     }
     assert(stale_task_threw);
 
-    // UiElementRecord free-list recycling + property eviction.
+    // UiElementRecord free-list recycling.
     const UiElementRef first_ui = store_ui_element_record(engine, UiElementRecord{});
-    (*props)[engine_object_identity(first_ui)] = 456;
     let_go_of(engine, first_ui);
-    assert(props->empty());
     for (int i = 0; i < 200; ++i) {
         const UiElementRef h = store_ui_element_record(engine, UiElementRecord{});
         assert(h.value == 0u);
@@ -672,6 +944,88 @@ void check_cpp7_generators_and_coroutine_teardown() {
     // RealmScope teardown runs CoroutineFrameList before CollectOnExit, destroying the frame and cycle.
     assert(sync_destroyed);
     assert(js::gc::registry.nodes.empty());
+}
+
+js::AsyncIterator<double> terminating_async_gen(pal::EventLoop& loop, bool* destroyed) {
+    struct Guard {
+        bool* flag;
+        ~Guard() { *flag = true; }
+    } guard{destroyed};
+    static_cast<void>(co_await js::Promise<double>::resolved(1.0));
+    loop.inbox()->terminate();
+}
+
+/** A worker terminated while its async generator runs its last step ends that worker's realm alone. */
+void check_async_generator_ends_in_terminated_realm() {
+    for (const bool observed : {true, false}) {
+        bool destroyed = false;
+        bool reacted = false;
+        {
+            const js::RealmScope realm;
+            pal::EventLoop loop;
+            try {
+                loop.run([&] {
+                    auto generator = terminating_async_gen(loop, &destroyed);
+                    const auto step = generator.next();
+                    if (observed)
+                        static_cast<void>(step.then([&](const auto& result) {
+                            reacted = true;
+                            return result.done;
+                        }));
+                });
+            } catch (const pal::WorkerTerminated&) {
+            }
+        }
+        assert(destroyed && !reacted);
+        assert(js::gc::registry.nodes.empty());
+    }
+}
+
+js::Iterator<Value> finally_gen(int* closed) {
+    try {
+        co_yield Value(1.0);
+        co_yield Value(2.0);
+    } catch (const js::GeneratorClose&) {
+        ++*closed;
+        throw;
+    }
+}
+
+js::Promise<js::PromiseVoid> awaiting_loop(js::Promise<double> pending, int* closed) {
+    Iteration iteration(make_generator(finally_gen(closed)));
+    while (auto value = iteration.next())
+        static_cast<void>(co_await pending);
+    co_return js::PromiseVoid{};
+}
+
+/** An activation dropped with its realm runs no more program code; one that ends closes its iterator. */
+void check_dropped_activation_closes_no_iterator() {
+    for (const bool terminate : {false, true}) {
+        int closed = 0;
+        {
+            const js::RealmScope realm;
+            pal::EventLoop loop;
+            try {
+                loop.run([&] {
+                    static_cast<void>(awaiting_loop(js::Promise<double>(), &closed));
+                    if (terminate)
+                        loop.inbox()->terminate();
+                    else
+                        loop.close();
+                });
+            } catch (const pal::WorkerTerminated&) {
+            }
+        }
+        assert(closed == 0);
+        assert(js::gc::registry.nodes.empty());
+    }
+    int closed = 0;
+    {
+        const js::RealmScope realm;
+        Iteration iteration(make_generator(finally_gen(&closed)));
+        static_cast<void>(iteration.next());
+    }
+    assert(closed == 1);
 }
 
 void check_cpp8_value_variant_lifecycle() {
@@ -953,22 +1307,50 @@ void check_data_of_several_kinds() {
     assert(refused);
 }
 
+/** A comparator that contradicts itself orders the elements somehow, never out of range. */
+void check_inconsistent_comparators() {
+    js::Array<double> values;
+    for (std::size_t index = 0; index < 64; ++index)
+        values.push_back(static_cast<double>(index));
+    std::size_t calls = 0;
+    static_cast<void>(
+        pinned::array_sort(values, [&](double, double) { return calls++ % 60 == 0 ? 1.0 : -1.0; }));
+    double sum = 0.0;
+    for (const double value : values)
+        sum += value;
+    assert(values.size() == 64 && sum == 2016.0);
+    static_cast<void>(pinned::array_sort(values, [](double a, double b) { return a - b; }));
+    assert(values[0] == 0.0 && values[63] == 63.0);
+}
+
 } // namespace
 
 int main() {
+    check_weak_references();
+    check_buffer_weak_keys();
+    check_buffer_view_values();
+    check_element_weak_keys();
     check_cpp1_concurrent_realms_and_restarts();
     check_cpp2_ir_weak_collections();
     check_array_property_cycles();
+    check_function_property_lifetime();
+    check_held_environment_lifetime();
+    check_scratch_made_during_teardown();
+    check_map_over_a_shortened_array();
+    check_event_kept_by_a_predicate();
     check_cpp4_weak_engine_and_traced_dispatcher_cleanup();
     check_cpp5_bounded_shapes_and_dictionary_mode();
     check_cpp6_engine_slot_recycling_and_eviction();
     check_cpp7_generators_and_coroutine_teardown();
+    check_async_generator_ends_in_terminated_realm();
+    check_dropped_activation_closes_no_iterator();
     check_cpp8_value_variant_lifecycle();
     check_cpp9_object_slots_and_tagged_closure_retention();
     check_cpp10_boxed_mesh_lease_and_weak_identity();
     check_mesh_provider_parents();
     check_native_uniform_lists();
     check_data_of_several_kinds();
+    check_inconsistent_comparators();
     std::cout << "ok\n";
     return 0;
 }

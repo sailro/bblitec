@@ -1,4 +1,5 @@
 const lists: FileList[] = [];
+let keptFiles = false;
 function choose(accept: string): Promise<File | null> {
     return new Promise((resolve, reject) => {
         const input = document.createElement("input");
@@ -16,7 +17,10 @@ function choose(accept: string): Promise<File | null> {
         }
         function changed(): void {
             lists.push(input.files!);
-            finish(input.files?.[0] ?? null);
+            const file = input.files?.[0] ?? null;
+            finish(file);
+            // An input the document no longer holds keeps its selection.
+            keptFiles = input.files?.length === 1 && input.files[0] === file;
         }
         function cancelled(): void {
             finish(null);
@@ -34,6 +38,7 @@ async function main(): Promise<void> {
     const selected = await choose(".json");
     if (!selected || selected.name !== "selected.json" || selected.size !== 5)
         throw new Error("owned selection result");
+    if (!keptFiles) throw new Error("removed input's files");
     const files: File[] = [selected];
     const table = new Map<string, File>();
     table.set("selected", selected);

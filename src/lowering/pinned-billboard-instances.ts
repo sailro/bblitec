@@ -3,7 +3,6 @@ import type { LoweringContext } from "./context.js";
 import {
     lowerPinnedBody,
     lowerPinnedStatements,
-    type PinnedBodyScope,
 } from "./pinned-body-lowerer.js";
 import {
     PinnedNumericLowerer,
@@ -35,38 +34,16 @@ export function lowerBillboardInstances(context: LoweringContext): string {
             ["system.count", scalar("system.count")],
             ["system._capacity", scalar("system.capacity")],
         ]);
-    const props = (
-        target: Map<string, PinnedBinding>,
-        source: string,
-    ): void => {
-        for (const [name, binding] of spritePropsBindings(source, "billboard"))
-            target.set(name, binding);
-    };
     const calls: PinnedNumericScope["calls"] = new Map([
         [
             "resolveSpriteFrame",
             (args) => `upstream::resolve_sprite_frame(${args.join(", ")})`,
         ],
-        [
-            "writeInstance",
-            (args) =>
-                `write_billboard_instance(${args[0]}, atlas, ${args[1]}, ${args[2]}, ${args[3] === "nullptr" ? "nullptr" : `&${args[3]}`})`,
-        ],
-        [
-            "growCapacity",
-            (args) => `grow_billboard_capacity(${args.join(", ")})`,
-        ],
-        [
-            "setBillboardCount",
-            (args) => `(${args[0]}.count = gpu_u32(gpu_size(${args[1]})))`,
-        ],
-        // Native uploads use a version stamp rather than the source's dirty range.
-        ["markDirty", (args) => `(${args[0]}.instance_version += 1u)`],
+        ["markDirty", (args) => `mark_billboard_dirty(${args[0]})`],
     ]);
     const lower = (
         name: string,
         inputs: Map<string, PinnedBinding>,
-        options: Partial<Omit<PinnedBodyScope, "bindings" | "calls">> = {},
     ): string => {
         const { file, declaration } = context.functionDeclaration(
             modulePath,
@@ -75,13 +52,11 @@ export function lowerBillboardInstances(context: LoweringContext): string {
         return lowerPinnedBody(file, declaration.body!.statements, {
             bindings: inputs,
             calls,
-            expression: (node) =>
-                node.kind === ts.SyntaxKind.NullKeyword ? "nullptr" : undefined,
-            ...options,
         });
     };
     const writeBindings = bindings();
-    props(writeBindings, "props");
+    for (const [name, binding] of spritePropsBindings("props", "billboard"))
+        writeBindings.set(name, binding);
     writeBindings.set("slotIndex", scalar("index"));
     writeBindings.set("prev", {
         cpp: "(*prev)",
@@ -148,85 +123,23 @@ export function lowerBillboardInstances(context: LoweringContext): string {
     const grow = `${growPrefix}
     (void)gpu_u32(gpu_size(${checkedCapacity}));
 ${lowerPinnedStatements(growthLowerer, capacityStatements.slice(allocation))}`;
-    const addBindings = bindings();
-    props(addBindings, "props");
-    const add = lower("addBillboardSpriteIndex", addBindings, {
-        returnValue: (expression, lowerer) => lowerer.expression(expression!),
-    });
-    const updateBindings = bindings();
-    props(updateBindings, "patch");
-    updateBindings.set("index", scalar("index"));
-    const update = lower("updateBillboardSpriteIndex", updateBindings, {
-        statement: (statement, lowerer, indent) => {
-            if (
-                !ts.isVariableStatement(statement) ||
-                statement.declarationList.declarations.length !== 1
-            )
-                return undefined;
-            const variable = statement.declarationList.declarations[0]!;
-            if (
-                !ts.isIdentifier(variable.name) ||
-                variable.name.text !== "prev"
-            )
-                return undefined;
-            const initializer = variable.initializer;
-            if (
-                !initializer ||
-                !ts.isCallExpression(initializer) ||
-                !ts.isPropertyAccessExpression(initializer.expression) ||
-                initializer.expression.name.text !== "subarray" ||
-                initializer.arguments.length !== 2
-            )
-                return context.contractError(
-                    variable,
-                    "Expected the previous billboard typed-array view.",
-                );
-            const owner = lowerer.expression(initializer.expression.expression);
-            const start = lowerer.expression(initializer.arguments[0]!);
-            const end = lowerer.expression(initializer.arguments[1]!);
-            lowerer.bindLocal(variable.name, { cpp: "prev", type: "f32" });
-            return [
-                `${indent}const auto prev = std::span<const float>(${owner}).subspan(gpu_size(${start}), gpu_size(${end}) - gpu_size(${start}));`,
-            ];
-        },
-    });
     const frameBindings = bindings();
     frameBindings.set("index", scalar("index"));
     frameBindings.set("frame", scalar("frame"));
     const frame = lower("setBillboardSpriteFrameIndex", frameBindings);
-    return `// ${context.provenance(modulePath, "writeInstance, growCapacity, addBillboardSpriteIndex, updateBillboardSpriteIndex, setBillboardSpriteFrameIndex")}
-static void resize_billboard_storage(BillboardSystemRecord& system, double value) {
-    const std::uint32_t capacity = gpu_u32(gpu_size(value));
-    const std::size_t instance_stride = system.instance_floats_per_sprite;
-    constexpr std::size_t anchor_stride = upstream::billboard_anchor_floats_per_sprite;
-    constexpr std::size_t saved_stride = upstream::billboard_saved_size_floats_per_sprite;
-    if (capacity > system.instance_data.max_size() / instance_stride ||
-        capacity > system.anchor.max_size() / anchor_stride ||
-        capacity > system.saved_size.max_size() / saved_stride) {
-        throw std::length_error("Billboard capacity exceeds native storage.");
-    }
-    system.instance_data.resize(static_cast<std::size_t>(capacity) * instance_stride);
-    system.anchor.resize(static_cast<std::size_t>(capacity) * anchor_stride);
-    system.saved_size.resize(static_cast<std::size_t>(capacity) * saved_stride);
-    system.capacity = capacity;
-}
-static void grow_billboard_capacity(BillboardSystemRecord& system, double min_capacity) {
+    return `static void grow_billboard_capacity(BillboardSystemRecord& system, double min_capacity) {
 ${grow}
 }
 static void write_billboard_instance(BillboardSystemRecord& system, const SpriteAtlasRecord& atlas,
-    double index, const BillboardSpriteProps& props, const std::span<const float>* prev) {
+    std::uint32_t index, const BillboardSpriteProps& props, bool is_add) {
+    const auto previous = is_add ? std::span<const float>{}
+        : std::span<const float>(system.instance_data)
+              .subspan(static_cast<std::size_t>(index) * system.instance_floats_per_sprite, system.instance_floats_per_sprite);
+    const auto* const prev = is_add ? nullptr : &previous;
 ${write}
 }
-static double append_billboard_instance(BillboardSystemRecord& system, const SpriteAtlasRecord& atlas,
-    const BillboardSpriteProps& props) {
-${add}
-}
-static void update_billboard_instance(BillboardSystemRecord& system, const SpriteAtlasRecord& atlas,
-    double index, const BillboardSpriteProps& props) {
-${update}
-}
 static void set_billboard_instance_frame(BillboardSystemRecord& system, const SpriteAtlasRecord& atlas,
-    double index, double frame) {
+    std::uint32_t index, double frame) {
 ${frame}
 }
 `;

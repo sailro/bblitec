@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 import test from "node:test";
 import { LoweringContext } from "../src/lowering/context.js";
 import { lowerGltfSkeletonPose } from "../src/lowering/gltf/skeleton-pose.js";
-import { lowerMatrixComposeCpp } from "../src/lowering/gltf/matrix-leaves.js";
+import { pinnedWorldTransformHeader } from "../src/lowering/pinned-world-transform.js";
 import { pinnedMatrixHeader } from "../src/lowering/pinned-matrix.js";
 import {
     transpileCommonJs,
@@ -160,6 +160,10 @@ test("eager skeleton baking follows source scratch, override order, matrix produ
     mkdirSync(directory, { recursive: true });
     writeFileSync(resolve(directory, "cases.json"), JSON.stringify(cases));
     writeFileSync(
+        resolve(directory, "pinned_world_transform.hpp"),
+        pinnedWorldTransformHeader(variants[0]!),
+    );
+    writeFileSync(
         resolve(directory, "pinned_matrix.hpp"),
         pinnedMatrixHeader(variants[0]!),
     );
@@ -173,9 +177,8 @@ test("eager skeleton baking follows source scratch, override order, matrix produ
 #include <bit>
 #include <fstream>
 #include "pinned_matrix.hpp"
-using Json=nlohmann::json;using Floats=std::vector<float>;using Matrix=std::array<float,16>;using bbl::Vec3;using bbl::Vec4;
-Matrix identity_matrix(){return {1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1};}
-${lowerMatrixComposeCpp(variants[0]!.sourceFile("src/math/compose-mat4-into-buffer.ts"))}
+#include "pinned_world_transform.hpp"
+using Json=nlohmann::json;using Floats=std::vector<float>;using Matrix=std::array<float,16>;
 Json bits(const Floats& values){Json result=Json::array();for(float v:values)result.push_back(std::bit_cast<std::uint32_t>(v));return result;}
 struct Node{double parentIdx,tx,ty,tz,rx,ry,rz,rw,sx,sy,sz;std::optional<Floats> matrix;};
 struct Skeleton{double boneCount;std::vector<double> jointNodes;Floats invMeshWorld,inverseBindMatrices;std::shared_ptr<Floats> boneMatrices;bool disposed;int texture;};
@@ -189,7 +192,7 @@ template<class Initialize,class Bake>void check(const Json& row,Initialize initi
     const Floats override_world={1,0,0,0,0,1,0,0,0,0,1,0,8.25f,0,0,1};
     auto world=[&](double node)->const Floats*{return input.at("worldOverride").get<bool>()&&node==2?&override_world:nullptr;};
     auto overrides=[&](Floats& trs,double count,bool hidden){events.push_back({"override",count,hidden});trs[hidden?7:0]=hidden?0:6.75f;};
-    auto compose=[](Floats& out,double offset,double tx,double ty,double tz,double rx,double ry,double rz,double rw,double sx,double sy,double sz){const auto m=trs_matrix({float(tx),float(ty),float(tz)},{float(rx),float(ry),float(rz),float(rw)},{float(sx),float(sy),float(sz)});std::copy(m.begin(),m.end(),out.begin()+static_cast<std::size_t>(offset));};
+    auto compose=[](Floats& out,double offset,double tx,double ty,double tz,double rx,double ry,double rz,double rw,double sx,double sy,double sz){const auto m=bbl::upstream::compose_trs({tx,ty,tz},{rx,ry,rz,rw},{sx,sy,sz});std::copy(m.begin(),m.end(),out.begin()+static_cast<std::size_t>(offset));};
     auto multiply=[](Floats& out,double offset,const Floats& left,double lo,const Floats& right,double ro){Matrix m{};bbl::upstream::mat4_multiply_into(m,0,left,static_cast<std::int64_t>(lo),right,static_cast<std::int64_t>(ro));std::copy(m.begin(),m.end(),out.begin()+static_cast<std::size_t>(offset));};
     auto upload=[&](Skeleton& s,const Floats& values,double width){Json event={"upload",s.texture,width*16,width};for(float value:values)event.push_back(std::bit_cast<std::uint32_t>(value));events.push_back(event);};
     bake(state,input.at("override").get<bool>()?1:0,world,overrides,compose,multiply,upload);

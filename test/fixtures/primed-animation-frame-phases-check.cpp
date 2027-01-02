@@ -3,6 +3,7 @@
 #define main generated_main
 #include "program.hpp"
 #undef main
+#include <bblite/pal_offscreen.hpp>
 #include <bblite/pal_texture_texels.hpp>
 #include <cassert>
 

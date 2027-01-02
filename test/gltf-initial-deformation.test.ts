@@ -17,6 +17,7 @@ import { packageGltfTransmissionPlan } from "../src/pinned-material-arms.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { GltfLowerer } from "../src/lowering/gltf/loader.js";
 import { pinnedMatrixHeader } from "../src/lowering/pinned-matrix.js";
+import { pinnedMorphWeightsHeader } from "../src/lowering/pinned-morph-weights.js";
 import { pinnedWorldTransformHeader } from "../src/lowering/pinned-world-transform.js";
 import {
     importPinnedModule,
@@ -337,6 +338,10 @@ test("native initial deformation carries the source palette and static morph wei
         pinnedMatrixHeader(context),
     );
     writeFileSync(
+        resolve(directory, "pinned_morph_weights.hpp"),
+        pinnedMorphWeightsHeader(context),
+    );
+    writeFileSync(
         resolve(directory, "pinned_world_transform.hpp"),
         pinnedWorldTransformHeader(context),
     );
@@ -361,16 +366,17 @@ test("native initial deformation carries the source palette and static morph wei
         `#define BBLITE_GPU_MORPH_STORAGE 1
 #include <bblite/runtime.hpp>
 #include <bblite/ts_runtime.hpp>
+#include <bblite/units/gltf_loader.hpp>
 #include "pinned_matrix.hpp"
+#include "pinned_morph_weights.hpp"
 #include "pinned_world_transform.hpp"
 #include <bit>
 #include <cassert>
 #include <cstring>
 #include <fstream>
 namespace bbl {
-using Matrix = std::array<float, 16>;
-${["std::size_t unsigned_value(", "ts::JsonValue required(const ts::JsonValue& object,", "std::optional<ts::JsonValue> optional(const ts::JsonValue& object,", "void publish_gltf_deformation("].map((signature) => cppFunction(loader, signature)).join("\n")}
-${cppFunction(loader, "struct PreparedGltfMeshMeta {")};
+using namespace gltf_detail;
+${cppFunction(loader, "void publish_gltf_deformation(")}
 void check(const nlohmann::json& input) {
     const auto planned = ts::JsonValue::from_native(input.at("mesh"));
     const auto planned_skin = optional(planned, "skin"); const auto planned_morph = optional(planned, "morph");
@@ -405,8 +411,6 @@ ${initialize}
     for (std::size_t bone = 0; bone < result.bone_matrices.size(); ++bone) for (std::size_t lane = 0; lane < 16; ++lane)
         assert(std::bit_cast<std::uint32_t>(result.bone_matrices[bone][lane]) == input.at("expected")[bone][lane].get<std::uint32_t>());
     assert(result.morph_storage_weights == morph_default_weights);
-    for (std::size_t target = 0; target < result.morph_weights.size(); ++target)
-        assert(result.morph_weights[target] == (target < morph_default_weights.size() ? morph_default_weights[target] : 0.0f));
     assert(result.transform_version == 1);
     if (planned_skin) {
         // A skinned record keeps the node world its load recorded.

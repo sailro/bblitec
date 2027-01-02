@@ -3,11 +3,14 @@
 #include <bblite/byte_hash.hpp>
 #include <bblite/js_binding.hpp>
 #include <bblite/js_module_namespace.hpp>
+#include <bblite/js_node_pool.hpp>
+#include <bblite/js_slotted_vector.hpp>
 #include <bblite/js_callback.hpp>
 #include <bblite/js_error.hpp>
 #include <bblite/js_accessor.hpp>
 #include <bblite/js_case.hpp>
 #include <bblite/js_realm_state.hpp>
+#include <bblite/teardown.hpp>
 #include <bblite/dom_event_state.hpp>
 
 #if defined(_MSC_VER)
@@ -37,7 +40,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <functional>
 #include <limits>
 #include <list>
@@ -57,9 +59,14 @@
 #include <unordered_map>
 #include <utility>
 #include <variant>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <emmintrin.h>
+#endif
 #include <vector>
 
 namespace bbl::js {
+
+class BigInt;
 
 [[nodiscard]] inline bool object_prototype_has_property(std::string_view key) {
     for (const auto name :
@@ -103,22 +110,6 @@ inline constexpr auto shortest_number_format = number_chars::chars_format::gener
 
 [[nodiscard]] inline bool number_truthy(double value);
 
-template <typename... T> [[nodiscard]] bool union_truthy(const std::variant<T...>& value) {
-    return std::visit(
-        [](const auto& member) {
-            using Member = std::decay_t<decltype(member)>;
-            if constexpr (std::is_same_v<Member, double>)
-                return number_truthy(member);
-            else if constexpr (std::is_same_v<Member, bool>)
-                return member;
-            else if constexpr (std::is_same_v<Member, std::string>)
-                return !member.empty();
-            else
-                return true;
-        },
-        value);
-}
-
 /** ToIntegerOrInfinity: NaN and both zeros read as +0. */
 [[nodiscard]] inline double to_integer_or_infinity(double value) {
     const double integer = std::trunc(value);
@@ -157,25 +148,38 @@ template <typename T> class TypedArray;
 template <typename Values, typename Owner = Values> class TypedArraySlot;
 template <typename T> [[nodiscard]] T numeric_store_value(double value);
 
-/** Converts an in-bounds integer double index to `std::size_t`, or `std::nullopt`. */
+/** A double truncated to an integer; one out of its range, or NaN, is some integer of at least 2^63 as unsigned. */
+[[nodiscard]] inline std::int64_t truncated_integer(double value) {
+#if defined(_M_X64) || defined(__x86_64__)
+    return _mm_cvttsd_si64(_mm_set_sd(value));
+#else
+    constexpr double limit = 9223372036854775808.0; // 2^63
+    return value > -limit && value < limit ? static_cast<std::int64_t>(value)
+                                           : std::numeric_limits<std::int64_t>::min();
+#endif
+}
+
+/** Converts an integer double index below `length`, itself below 2^63, to `std::size_t`, or `std::nullopt`. */
 [[nodiscard]] inline std::optional<std::size_t> try_array_index(std::size_t length, double index) {
-    // Range-check against 2^63 before conversion so NaN, infinities,
-    // negatives and huge values never reach the cast; comparing the cast
-    // back to the source tests integrality without std::trunc/std::floor.
-    constexpr double signed_limit = 9223372036854775808.0; // 2^63
-    if (!(index >= 0.0 && index < signed_limit))
-        return std::nullopt;
-    const auto native = static_cast<std::int64_t>(index);
-    if (static_cast<double>(native) != index)
-        return std::nullopt;
+    // Comparing the integer back to the source tests integrality and NaN;
+    // a negative or unrepresentable one is past every length as unsigned.
+    const auto native = truncated_integer(index);
     const auto position = static_cast<std::size_t>(native);
-    return position < length ? std::optional<std::size_t>(position) : std::nullopt;
+    return position < length && static_cast<double>(native) == index
+               ? std::optional<std::size_t>(position)
+               : std::nullopt;
 }
 
 /** Integer-indexed typed-array stores ignore absent indices, as JavaScript does. */
-template <typename Values> void typed_array_write(Values& values, double index, double value) {
+template <typename Values> void typed_array_write(Values&& values, double index, double value) {
     if (const auto position = try_array_index(values.size(), index)) {
-        values.store(*position, numeric_store_value<typename Values::value_type>(value));
+        const auto element =
+            numeric_store_value<typename std::remove_cvref_t<Values>::value_type>(value);
+        // A native record's lanes are a plain vector or a span.
+        if constexpr (requires { values.store(*position, element); })
+            values.store(*position, element);
+        else
+            values[*position] = element;
     }
 }
 
@@ -378,6 +382,14 @@ public:
         return bytes_ ? std::shared_ptr<const void>(bytes_)
                       : std::shared_ptr<const void>(external_owner_);
     }
+    /**
+     * The weak identity every handle of the buffer shares. Its address is inside the owner's
+     * allocation, not at its start, which names a typed array owning the same storage.
+     */
+    [[nodiscard]] std::shared_ptr<const void> shared_identity() const noexcept {
+        const auto owner = shared_owner();
+        return {owner, static_cast<const char*>(owner.get()) + 1};
+    }
     [[nodiscard]] bool retains_storage() const { return bytes_ || external_owner_; }
     /** Whether the buffer is a SharedArrayBuffer rather than an ArrayBuffer. */
     [[nodiscard]] bool shared() const { return shared_; }
@@ -417,6 +429,10 @@ public:
             throw std::runtime_error("Borrowed ArrayBuffer identity is not represented.");
         }
         return left.identity() == right.identity();
+    }
+    void gc_trace(const TraceVisitor& visitor) const {
+        visitor.storage(bytes_);
+        visitor.storage(external_owner_);
     }
 
 private:
@@ -462,6 +478,11 @@ private:
     bool shared_ = false;
     template <typename T> friend class TypedArray;
 };
+namespace gc {
+template <> struct Traceable<ArrayBuffer> : std::false_type {};
+} // namespace gc
+
+[[nodiscard]] std::string number_to_string(double value);
 
 /** ToIndex: NaN reads 0 and a fraction truncates; a negative or unsafe value is no index. */
 [[nodiscard]] inline std::optional<std::size_t> to_index(double value) {
@@ -476,8 +497,27 @@ private:
 [[nodiscard]] inline std::size_t buffer_view_index(double value) {
     const auto index = to_index(value);
     if (!index)
-        throw NamedError("RangeError", "TypedArray offset or length is outside ToIndex range.");
+        throw NamedError("RangeError", "Invalid typed array length: " + number_to_string(value));
     return *index;
+}
+
+/** The class of a typed array, by its element type. */
+template <typename T>
+inline constexpr const char* typed_array_name =
+    std::is_same_v<T, std::int8_t>     ? "Int8Array"
+    : std::is_same_v<T, std::uint8_t>  ? "Uint8Array"
+    : std::is_same_v<T, ClampedByte>   ? "Uint8ClampedArray"
+    : std::is_same_v<T, std::int16_t>  ? "Int16Array"
+    : std::is_same_v<T, std::uint16_t> ? "Uint16Array"
+    : std::is_same_v<T, std::int32_t>  ? "Int32Array"
+    : std::is_same_v<T, std::uint32_t> ? "Uint32Array"
+    : std::is_same_v<T, float>         ? "Float32Array"
+                                       : "Float64Array";
+
+/** A view that does not start inside its buffer. */
+[[noreturn]] inline void throw_view_start(double offset) {
+    throw NamedError("RangeError", "Start offset " + number_to_string(offset) +
+                                       " is outside the bounds of the buffer");
 }
 
 /** Numeric arrays share object identity when assigned, captured or returned.
@@ -509,20 +549,30 @@ public:
             throw std::runtime_error(
                 "Numeric TypedArray views require retained ArrayBuffer storage.");
         }
-        const std::size_t offset = buffer_view_index(byte_offset);
-        buffer.require_attached();
+        const auto offset = to_index(byte_offset);
+        if (!offset)
+            throw_view_start(byte_offset);
+        const auto require_multiple = [](std::size_t bytes, const char* what) {
+            if (bytes % sizeof(T) != 0)
+                throw NamedError("RangeError", std::string(what) + typed_array_name<T> +
+                                                   " should be a multiple of " +
+                                                   std::to_string(sizeof(T)));
+        };
+        require_multiple(*offset, "start offset of ");
         const std::optional<std::size_t> count =
             length ? std::optional<std::size_t>{buffer_view_index(*length)} : std::nullopt;
-        if (offset % sizeof(T) != 0 || offset > buffer.byte_length()) {
-            throw std::runtime_error("TypedArray byte offset is unaligned or exceeds ArrayBuffer.");
-        }
-        const std::size_t available = buffer.byte_length() - offset;
-        if ((!count && available % sizeof(T) != 0) || (count && *count > available / sizeof(T))) {
-            throw std::runtime_error("TypedArray length is unaligned or exceeds ArrayBuffer.");
-        }
+        buffer.require_attached();
+        if (!count) {
+            require_multiple(buffer.byte_length(), "byte length of ");
+            if (*offset > buffer.byte_length())
+                throw_view_start(byte_offset);
+        } else if (*offset > buffer.byte_length() ||
+                   *count > (buffer.byte_length() - *offset) / sizeof(T))
+            throw NamedError("RangeError",
+                             "Invalid typed array length: " + number_to_string(*length));
         view_ = std::allocate_shared<BufferView>(
-            detail::RecycledBlockAllocator<BufferView, BufferView>{}, buffer, offset,
-            count.value_or(available / sizeof(T)));
+            detail::RecycledBlockAllocator<BufferView, BufferView>{}, buffer, *offset,
+            count ? *count : (buffer.byte_length() - *offset) / sizeof(T));
     }
 
     // Owned elements are reached inline; a buffer view's out-of-line paths
@@ -552,6 +602,10 @@ public:
     }
     [[nodiscard]] std::shared_ptr<void> shared_identity() const {
         return view_ ? std::shared_ptr<void>(view_) : std::shared_ptr<void>(values_);
+    }
+    void gc_trace(const TraceVisitor& visitor) const {
+        visitor.storage(values_);
+        visitor.storage(view_);
     }
     [[nodiscard]] friend bool operator==(const TypedArray& left, const TypedArray& right) {
         return left.identity() == right.identity();
@@ -624,6 +678,7 @@ private:
         ArrayBuffer buffer;
         std::size_t offset = 0;
         std::size_t length = 0;
+        void gc_trace(const TraceVisitor& visitor) const { visitor(buffer); }
     };
     [[nodiscard]] std::vector<T>& owned() const {
         if (view_) {
@@ -653,6 +708,9 @@ private:
     std::shared_ptr<std::vector<T>> values_;
     std::shared_ptr<BufferView> view_;
 };
+namespace gc {
+template <typename T> struct Traceable<TypedArray<T>> : std::false_type {};
+} // namespace gc
 
 /** A typed array's bytes in place: its owned storage, or its view's range of the buffer. */
 template <typename T>
@@ -698,51 +756,12 @@ template <typename T>
     return {*this, index};
 }
 
-/**
- * A source element reference that does not own its view. The compiler
- * selects it for a named owner only when nothing evaluated between the
- * element and its store writes any storage, so the binding can neither be
- * replaced nor release the view before the store.
- */
-template <typename Values> using BorrowedTypedArraySlot = TypedArraySlot<Values, Values&>;
-
 template <typename Values>
 [[nodiscard]] decltype(auto) typed_array_load(const Values& values, std::size_t index) {
     if constexpr (requires { values.load(index); })
         return values.load(index);
     else
         return values[index];
-}
-template <typename Values>
-[[nodiscard]] decltype(auto) typed_array_slot(Values& values, std::size_t index) {
-    if constexpr (requires { values.slot(index); })
-        return values.slot(index);
-    else
-        return values[index];
-}
-/** `typed_array_slot` for a store that cannot replace or release the owner. */
-template <typename Values>
-[[nodiscard]] decltype(auto) typed_array_borrowed_slot(Values& values, std::size_t index) {
-    if constexpr (requires { values.slot(index); })
-        return BorrowedTypedArraySlot<Values>(values, index);
-    else
-        return values[index];
-}
-template <typename Values> [[nodiscard]] std::size_t typed_array_byte_offset(const Values& values) {
-    if constexpr (requires { values.byte_offset(); })
-        return values.byte_offset();
-    else
-        return 0;
-}
-
-/** Retain object identity before an index expression invokes source code. */
-template <typename Values> [[nodiscard]] Values retain_typed_array_owner(const Values& values) {
-    if constexpr (requires(Values& owner) { owner.slot(std::size_t{}); }) {
-        return values;
-    } else {
-        throw std::runtime_error(
-            "An effectful numeric index requires retained typed-array storage, not a borrowed native vector.");
-    }
 }
 
 /** A read through null or undefined: JavaScript's TypeError. */
@@ -1126,75 +1145,6 @@ private:
 };
 
 /**
- * A record type whose records can be an instance's view: the compiler gives
- * its struct the member `bbl_viewed` (`viewedMember`), where an instance's
- * view keeps the instance (`instance_view`).
- */
-template <typename V>
-concept ViewedRecord = requires(V& record) {
-    { record.bbl_viewed } -> std::same_as<ViewedObject&>;
-};
-
-/** The object a record that may be an instance's view is: that instance, or the record itself. */
-template <ViewedRecord V> [[nodiscard]] const void* viewed_object(const Ref<V>& record) {
-    const auto* view = record.get();
-    return view && view->bbl_viewed.get() ? view->bbl_viewed.get() : view;
-}
-
-/** `viewed_object`'s weak-collection key. */
-template <ViewedRecord V>
-[[nodiscard]] std::weak_ptr<const void> viewed_identity(const Ref<V>& record) {
-    const auto* view = record.get();
-    return view && view->bbl_viewed.get() ? view->bbl_viewed.identity() : record.weak_identity();
-}
-
-namespace detail {
-/** Each instance's live view as the record type `V` (`instance_view`), by the instance's identity. */
-template <typename V> struct InstanceViews {
-    std::map<std::weak_ptr<const void>, typename Ref<V>::Weak,
-             std::owner_less<std::weak_ptr<const void>>>
-        entries;
-    typename decltype(entries)::iterator cursor = entries.end();
-    /** Drops a few entries whose view died, as `WeakMap` prunes its keys. */
-    void prune() {
-        for (std::size_t i = 0; i < 2 && !entries.empty(); ++i) {
-            if (cursor == entries.end())
-                cursor = entries.begin();
-            const auto entry = cursor++;
-            if (entry->second.expired())
-                entries.erase(entry);
-        }
-    }
-};
-template <typename V> InstanceViews<V>& instance_views() {
-    thread_local InstanceViews<V> views;
-    return views;
-}
-} // namespace detail
-
-/**
- * The one view of `object` as the record type `V`, whose properties read and
- * write the instance: `make` builds it the first time, and again only after
- * no reference holds the last one, when nothing can tell the two apart.
- */
-template <ViewedRecord V, typename T, typename Make>
-[[nodiscard]] Ref<V> instance_view(const Ref<T>& object, Make&& make) {
-    if (!object)
-        return {};
-    auto& views = detail::instance_views<V>();
-    views.prune();
-    const auto key = object.weak_identity();
-    const auto found = views.entries.find(key);
-    if (found != views.entries.end())
-        if (auto view = found->second.lock())
-            return view;
-    Ref<V> view = std::forward<Make>(make)();
-    view->bbl_viewed = ViewedObject(object);
-    views.entries.insert_or_assign(key, typename Ref<V>::Weak(view));
-    return view;
-}
-
-/**
  * A JavaScript reference to a typed platform event (MouseEvent,
  * KeyboardEvent). It owns a copy of the payload, or shares the payload its
  * owner keeps; either shares the event's identity, dispatch state and
@@ -1285,9 +1235,11 @@ public:
         : U8Array(buffer, byte_offset, buffer.byte_length() - byte_offset) {}
     U8Array(const ArrayBuffer& buffer, std::size_t byte_offset, std::size_t length)
         : view_(std::make_shared<View>(View{buffer, byte_offset})), length_(length) {
-        if (byte_offset > buffer.byte_length() || length > buffer.byte_length() - byte_offset) {
-            throw std::runtime_error("Uint8Array exceeds ArrayBuffer.");
-        }
+        if (byte_offset > buffer.byte_length())
+            throw_view_start(static_cast<double>(byte_offset));
+        if (length > buffer.byte_length() - byte_offset)
+            throw NamedError("RangeError", "Invalid typed array length: " +
+                                               number_to_string(static_cast<double>(length)));
         data_ = view_->buffer.data() + byte_offset;
     }
     U8Array(const U8Array&) = default;
@@ -1342,6 +1294,7 @@ public:
         std::vector<std::uint8_t> copied(view.data(), view.data() + view.size());
         return U8Array(ArrayBuffer(std::move(copied)));
     }
+    void gc_trace(const TraceVisitor& visitor) const { visitor.storage(view_); }
 
 private:
     // One block per JavaScript view object: it retains the buffer and is
@@ -1349,6 +1302,7 @@ private:
     struct View {
         ArrayBuffer buffer;
         std::size_t offset = 0;
+        void gc_trace(const TraceVisitor& visitor) const { visitor(buffer); }
     };
     std::shared_ptr<View> view_;
     std::size_t length_ = 0;
@@ -1357,6 +1311,9 @@ private:
     std::uint8_t* data_ = nullptr;
 };
 inline TypedArraySlot<U8Array> U8Array::slot(std::size_t index) { return {*this, index}; }
+namespace gc {
+template <> struct Traceable<U8Array> : std::false_type {};
+} // namespace gc
 
 [[nodiscard]] inline std::uint32_t to_uint32(double value);
 
@@ -1371,9 +1328,11 @@ public:
                       ? buffer.byte_length() - byte_offset
                       : byte_length) {
         buffer_.require_attached();
-        if (offset_ > buffer.byte_length() || length_ > buffer.byte_length() - offset_) {
-            throw std::runtime_error("DataView exceeds ArrayBuffer.");
-        }
+        if (offset_ > buffer.byte_length())
+            throw_view_start(static_cast<double>(offset_));
+        if (length_ > buffer.byte_length() - offset_)
+            throw NamedError("RangeError", "Invalid DataView length " +
+                                               number_to_string(static_cast<double>(length_)));
     }
 
     [[nodiscard]] ArrayBuffer buffer() const { return buffer_; }
@@ -1464,6 +1423,10 @@ public:
     void set_float64(std::size_t offset, double value, bool little_endian) {
         store_bits(offset, 8, std::bit_cast<std::uint64_t>(value), little_endian);
     }
+    void gc_trace(const TraceVisitor& visitor) const {
+        visitor(buffer_);
+        visitor.storage(identity_);
+    }
 
 private:
     void store_bits(std::size_t offset, std::size_t width, std::uint64_t bits, bool little_endian) {
@@ -1477,7 +1440,7 @@ private:
     void require(std::size_t offset, std::size_t width) const {
         const auto length = byte_length();
         if (offset > length || width > length - offset) {
-            throw std::runtime_error("DataView read exceeds buffer.");
+            throw NamedError("RangeError", "Offset is outside the bounds of the DataView");
         }
     }
 
@@ -1486,6 +1449,9 @@ private:
     std::size_t length_ = 0;
     std::shared_ptr<char> identity_ = std::make_shared<char>();
 };
+namespace gc {
+template <> struct Traceable<DataView> : std::false_type {};
+} // namespace gc
 
 /** The byte-level ArrayBufferView interface retains the original view's identity and storage. */
 class ArrayBufferView {
@@ -1550,26 +1516,68 @@ template <typename Vector, typename Fill>
     Vector* vector = take_recycled<RecycledVectors<Vector>>();
     if (vector == nullptr)
         vector = new Vector();
-    try {
-        std::forward<Fill>(fill)(*vector);
-    } catch (...) {
-        RecycleVector<Vector>{}(vector);
-        throw;
-    }
-    return std::shared_ptr<Vector>(vector, RecycleVector<Vector>{},
-                                   RecycledBlockAllocator<Vector, RecycledVectors<Vector>>{});
+    std::shared_ptr<Vector> made(vector, RecycleVector<Vector>{},
+                                 RecycledBlockAllocator<Vector, RecycledVectors<Vector>>{});
+    std::forward<Fill>(fill)(*vector);
+    return made;
 }
 
 } // namespace detail
 
-/** What an `Array<T>` keeps its elements in; an element type may specialize it. */
-template <typename T> struct ArrayStorage {
-    using type = std::conditional_t<std::is_same_v<T, bool>, std::deque<T>, std::vector<T>>;
+/**
+ * Whether a default `T` is a value of its own (0, false, "", null, an empty
+ * container), not the absence an empty reference, optional or handle is.
+ */
+template <typename T>
+inline constexpr bool default_is_value_v =
+    std::is_arithmetic_v<T> || std::is_same_v<T, BigInt> || std::is_same_v<T, Null> ||
+    requires(T& value) { value.size(); };
+template <typename First, typename Second>
+inline constexpr bool default_is_value_v<std::pair<First, Second>> = true;
+template <typename First, typename... Others>
+inline constexpr bool default_is_value_v<std::variant<First, Others...>> =
+    default_is_value_v<First>;
+
+/** What the holes of an Array become where its elements are appended to another one. */
+enum class Holes : std::uint8_t {
+    /** Holes again (`concat`, `slice`). */
+    kept,
+    /** `undefined`, as an iteration gives them (a spread, `Array.from`). */
+    undefined,
+    /** Nothing (`flat`). */
+    skipped,
 };
+
+[[noreturn]] BBLITE_NOINLINE inline void throw_empty_slot() {
+    throw std::runtime_error("An array element that is undefined (a hole a write past the array's "
+                             "end left) is read as a value of the array's element type.");
+}
+
+/**
+ * What an `Array<T>` keeps its elements in, and what an empty slot keeps in
+ * the place of one; an element type with a value for a hole specializes it.
+ */
+template <typename T> struct ArrayStorage {
+    using type = SlottedVector<T>;
+    /** A number's is NaN, what an operation on numbers takes `undefined` as. */
+    [[nodiscard]] static T empty(Slot) {
+        if constexpr (std::is_floating_point_v<T>)
+            return std::numeric_limits<T>::quiet_NaN();
+        else
+            return T();
+    }
+};
+
+/** What a `number[]` keeps its elements in: a holder that shares them with one names it. */
+using NumberStorage = ArrayStorage<double>::type;
 
 /**
  * JavaScript Array storage. Copying an Array copies the reference, not its
  * elements; explicit array-producing operations construct a fresh wrapper.
+ *
+ * A slot may hold no element (`Slot`). `array_holds` and `array_item` read
+ * one element; `begin` and `data` refuse an Array of such slots where no
+ * element stands for them, and `elements` gives what the slots keep.
  */
 template <typename T> class Array {
 public:
@@ -1593,19 +1601,63 @@ public:
 
     [[nodiscard]] std::size_t size() const { return counted().size(); }
     [[nodiscard]] bool empty() const { return counted().empty(); }
-    [[nodiscard]] T* data()
-        requires(!std::is_same_v<T, bool>)
-    {
-        return current().data();
+    [[nodiscard]] T* data() { return filled().data(); }
+    [[nodiscard]] const T* data() const { return filled().data(); }
+    /** The slots as they are kept, an empty one's `ArrayStorage::empty`. */
+    [[nodiscard]] Storage& elements() const { return current(); }
+    /** Whether a slot holds no element. */
+    [[nodiscard]] bool has_empty_slots() const {
+        if constexpr (slotted)
+            return !values_->all_filled();
+        else
+            return false;
     }
-    [[nodiscard]] const T* data() const
-        requires(!std::is_same_v<T, bool>)
-    {
-        return current().data();
+    /** How many leading slots hold an element: an index below it needs no other test. */
+    [[nodiscard]] std::size_t filled_size() const {
+        if constexpr (slotted)
+            return values_->filled();
+        else
+            return size();
     }
-    [[nodiscard]] iterator begin() { return current().begin(); }
+    [[nodiscard]] Slot slot(std::size_t index) const {
+        if constexpr (slotted)
+            return values_->slot(index);
+        else
+            return Slot::element;
+    }
+    /** `SlottedVector::fill_next`. */
+    [[nodiscard]] bool fill_next() const {
+        if constexpr (slotted)
+            return values_->fill_next();
+        else
+            return false;
+    }
+    /** Says what the slots of `[first, last)` hold, their elements already stored. */
+    void set_slots(std::size_t first, std::size_t last, Slot slot) const {
+        if constexpr (slotted)
+            values_->set_slots(first, last, slot);
+    }
+    /** Grows the Array to `count` slots, the new ones empty. */
+    void grow_empty(std::size_t count, Slot slot = Slot::hole)
+        requires std::default_initializable<T>
+    {
+        if constexpr (slotted)
+            values_->grow_empty(count, ArrayStorage<T>::empty(slot), slot);
+        else if (count > size())
+            changed().resize(count, ArrayStorage<T>::empty(slot));
+    }
+    /** Reverses the elements in place. */
+    void reverse() {
+        if constexpr (slotted)
+            values_->reverse();
+        else {
+            std::ranges::reverse(current());
+            stored(0, size());
+        }
+    }
+    [[nodiscard]] iterator begin() { return filled().begin(); }
     [[nodiscard]] iterator end() { return counted().end(); }
-    [[nodiscard]] const_iterator begin() const { return current().begin(); }
+    [[nodiscard]] const_iterator begin() const { return filled().begin(); }
     [[nodiscard]] const_iterator end() const { return counted().end(); }
     [[nodiscard]] T& operator[](std::size_t index) { return current(index)[index]; }
     [[nodiscard]] const T& operator[](std::size_t index) const { return current(index)[index]; }
@@ -1624,21 +1676,13 @@ public:
         values_->push_back(std::move(value));
     }
     void pop_back() { changed().pop_back(); }
-    void reserve(std::size_t count) {
-        if constexpr (!std::is_same_v<T, bool>) {
-            values_->reserve(count);
-        } else {
-            static_cast<void>(count);
-        }
-    }
-    void append_range(const Array& items) {
+    void reserve(std::size_t count) { values_->reserve(count); }
+    void append_range(const Array& items, Holes holes = Holes::undefined) {
         if (items.empty())
             return;
         static_cast<void>(changed());
-        if (identity() == items.identity()) {
-            const Storage copied(*items.values_);
-            reserve_additional(copied.size());
-            values_->insert(values_->end(), copied.begin(), copied.end());
+        if (items.has_empty_slots() || identity() == items.identity()) [[unlikely]] {
+            append_slots(items, holes);
             return;
         }
         reserve_additional(items.size());
@@ -1667,10 +1711,37 @@ public:
     [[nodiscard]] bool operator==(const Array& other) const { return values_ == other.values_; }
     [[nodiscard]] const void* identity() const { return values_.get(); }
     void gc_trace(const TraceVisitor& visitor) const { visitor(values_); }
+    /** Hands the elements an edit in place left in `[first, last)` to the array this one reads them from (`ArrayMirror`), if any. */
+    void stored(std::size_t first, std::size_t last) const {
+        if constexpr (mirrors)
+            if (values_->mirror) [[unlikely]]
+                for (std::size_t index = first; index < last; ++index)
+                    values_->mirror->write(index, (*values_)[index]);
+    }
     /** Refuses an array that reads its elements from another one (`ArrayMirror`): a store through a reference is lost. */
     void require_owned() const { static_cast<void>(changed()); }
 
 private:
+    static constexpr bool slotted = requires(Storage& storage) { storage.filled(); };
+    /** The slots of `items`, which has empty ones or is this array itself, one by one. */
+    BBLITE_NOINLINE void append_slots(const Array& items, Holes holes) {
+        const std::size_t count = items.size();
+        for (std::size_t index = 0; index < count; ++index) {
+            const Slot slot = items.slot(index);
+            if (slot == Slot::hole && holes == Holes::skipped)
+                continue;
+            values_->push_back(T(items[index]));
+            if (slot != Slot::element)
+                set_slots(size() - 1, size(), holes == Holes::undefined ? Slot::undefined : slot);
+        }
+    }
+    /** The elements, for a reader that takes each slot as one. */
+    Storage& filled() const {
+        if constexpr (default_is_value_v<T>)
+            if (has_empty_slots()) [[unlikely]]
+                throw_empty_slot();
+        return current();
+    }
     // A document's array read as a native one (`ArrayMirror`) reads its
     // elements from it, and is changed through it alone.
     static constexpr bool mirrors = requires(Storage& storage) { storage.mirror; };
@@ -1700,7 +1771,7 @@ private:
         return *values_;
     }
     template <typename... Args> static std::shared_ptr<Storage> make_storage(Args&&... args) {
-        if constexpr (gc_traceable<T> || std::is_same_v<T, bool>) {
+        if constexpr (gc_traceable<T>) {
             return make_gc_shared_if<gc_traceable<T>, Storage>(std::forward<Args>(args)...);
         } else {
             return detail::make_recycled_vector<Storage>(
@@ -1725,29 +1796,24 @@ private:
     // otherwise pay std::vector's 1, 2, 3, 4 growth ladder: one heap
     // allocation per push for the first four pushes. Start at a small
     // fixed capacity instead, so a short-lived list is one allocation.
-    static constexpr std::size_t initial_push_capacity = 8;
+    static constexpr std::size_t initial_push_capacity = SlottedVector<T>::initial_capacity;
     void reserve_additional(std::size_t extra) const {
-        if constexpr (!std::is_same_v<T, bool>) {
-            const std::size_t size = values_->size();
-            const std::size_t max_size = values_->max_size();
-            const std::size_t needed = extra > max_size - size ? max_size : size + extra;
-            const std::size_t cap = values_->capacity();
-            if (needed > cap) {
-                const std::size_t grown =
-                    cap == 0 ? initial_push_capacity : (cap > max_size / 2u ? max_size : cap * 2u);
-                values_->reserve(needed > grown ? needed : grown);
-            }
-        } else {
-            static_cast<void>(extra);
+        const std::size_t size = values_->size();
+        const std::size_t max_size = values_->max_size();
+        const std::size_t needed = extra > max_size - size ? max_size : size + extra;
+        const std::size_t cap = values_->capacity();
+        if (needed > cap) {
+            const std::size_t grown =
+                cap == 0 ? initial_push_capacity : (cap > max_size / 2u ? max_size : cap * 2u);
+            values_->reserve(needed > grown ? needed : grown);
         }
     }
     void reserve_for_push() {
         static_cast<void>(changed());
-        if constexpr (!std::is_same_v<T, bool>) {
-            if (values_->capacity() == 0) {
+        // A SlottedVector grows so by itself.
+        if constexpr (!slotted)
+            if (values_->capacity() == 0)
                 values_->reserve(initial_push_capacity);
-            }
-        }
     }
 
     std::shared_ptr<Storage> values_;
@@ -1778,11 +1844,12 @@ template <typename T, typename Iterable, typename Transform>
     return result;
 }
 
+/** Appends the elements of `values`: a spread's, unless `holes` says what else becomes of its holes. */
 template <typename T, typename Iterable>
-inline void array_append(Array<T>& target, const Iterable& values) {
+inline void array_append(Array<T>& target, const Iterable& values, Holes holes = Holes::undefined) {
     // A spread of itself appends the elements it held before.
     if constexpr (std::is_same_v<Iterable, Array<T>>) {
-        target.append_range(values);
+        target.append_range(values, holes);
         return;
     }
     if constexpr (std::is_same_v<decltype(values.begin()), decltype(values.end())>) {
@@ -1793,10 +1860,96 @@ inline void array_append(Array<T>& target, const Iterable& values) {
     }
 }
 
-/** Materialize JavaScript array storage at a native std::vector sink. */
-template <typename T> [[nodiscard]] inline std::vector<T> array_to_vector(const Array<T>& values) {
-    return std::vector<T>(values.begin(), values.end());
+namespace detail {
+/** The leading slots of an array known to hold an element: every one but an Array's with an empty slot. */
+template <typename Values> [[nodiscard]] inline std::size_t filled_size(const Values& values) {
+    if constexpr (requires { values.filled_size(); })
+        return values.filled_size();
+    else
+        return values.size();
 }
+} // namespace detail
+
+/** Whether an array has an element at `index`: neither past its end nor in an empty slot. */
+template <typename Values>
+[[nodiscard]] inline bool slot_reads(const Values& values, std::size_t index) {
+    if (index < detail::filled_size(values)) [[likely]]
+        return true;
+    if constexpr (requires { values.elements().late_element(index); })
+        return values.has_empty_slots() && values.elements().late_element(index);
+    else
+        return false;
+}
+
+/** Whether the slot `index` within an array holds an element. */
+template <typename Values>
+[[nodiscard]] inline bool slot_holds(const Values& values, std::size_t index) {
+    if constexpr (requires { values.elements().late_element(index); })
+        return !values.has_empty_slots() || values.elements().late_element(index);
+    else
+        return true;
+}
+
+/**
+ * The element of a slot within an Array: an empty one is refused where the
+ * element type's default is a value, or `Refuses` says its absence is null.
+ */
+template <bool Refuses = false, typename T>
+[[nodiscard]] inline const T& array_item(const Array<T>& values, std::size_t index) {
+    if constexpr (Refuses || default_is_value_v<T>)
+        if (!slot_holds(values, index)) [[unlikely]]
+            throw_empty_slot();
+    return values[index];
+}
+
+/** The Array itself, or a copy without its holes where it has some. */
+template <typename T> [[nodiscard]] inline Array<T> array_without_holes(const Array<T>& values) {
+    if (!values.has_empty_slots()) [[likely]]
+        return values;
+    Array<T> dense;
+    dense.append_range(values, Holes::skipped);
+    return dense;
+}
+
+/** Appends `project` of each element of `values`, its empty slots as `holes` says. */
+template <typename T, typename Source, typename Project>
+inline void array_append_projected(Array<T>& target, const Array<Source>& values, Project&& project,
+                                   Holes holes = Holes::undefined) {
+    const std::size_t count = values.size();
+    for (std::size_t index = 0; index < count; ++index) {
+        const Slot slot = values.slot(index);
+        if (slot == Slot::element)
+            target.push_back(project(values[index]));
+        else if (slot == Slot::undefined || holes != Holes::skipped)
+            target.grow_empty(target.size() + 1,
+                              holes == Holes::undefined ? Slot::undefined : slot);
+    }
+}
+
+/**
+ * An array literal with spreads, its items added in the order of the calls:
+ * each call completes before the next one's arguments evaluate.
+ */
+template <typename T> class ArrayLiteral {
+public:
+    ArrayLiteral&& with(T value) && {
+        array_.push_back(std::move(value));
+        return std::move(*this);
+    }
+    template <typename Iterable> ArrayLiteral&& spread(const Iterable& values) && {
+        array_append(array_, values);
+        return std::move(*this);
+    }
+    template <typename Source, typename Project>
+    ArrayLiteral&& spread(const Array<Source>& values, Project&& project) && {
+        array_append_projected(array_, values, std::forward<Project>(project));
+        return std::move(*this);
+    }
+    [[nodiscard]] Array<T> made() && { return std::move(array_); }
+
+private:
+    Array<T> array_;
+};
 
 /**
  * The slot an indexed write fills in an Array whose element type has no
@@ -1822,23 +1975,35 @@ private:
     std::size_t index_;
 };
 
-/** JavaScript indexed writes grow an Array and leave default-valued holes. */
+namespace detail {
+/** The slot of an indexed write that is empty, at the end of an Array or past it, those between left empty: off the path of an overwrite. */
+template <typename T> BBLITE_NOINLINE T& grown_slot(Array<T>& target, std::size_t index) {
+    if (index < target.size()) {
+        target.set_slots(index, index + 1, Slot::element);
+        return target[index];
+    }
+    // The sentinel `array_index` maps every unrepresentable double to.
+    // Without this refusal `index + 1` wraps to 0 and silently truncates
+    // the array.
+    if (index == std::numeric_limits<std::size_t>::max())
+        throw std::runtime_error("Array index write out of range.");
+    if (index > target.size()) [[unlikely]]
+        target.grow_empty(index);
+    target.push_back(T());
+    return target[index];
+}
+} // namespace detail
+
+/** JavaScript indexed writes grow an Array: one past the end leaves holes. */
 template <typename T>
 [[nodiscard]] inline decltype(auto) array_index_write(Array<T>& target, std::size_t index) {
     if constexpr (!std::default_initializable<T>) {
         return ArrayAppendSlot<T>(target, index);
     } else {
         target.require_owned();
-        if (index >= target.size()) {
-            if (index == std::numeric_limits<std::size_t>::max()) {
-                // The sentinel `array_index` maps every unrepresentable double
-                // to. Without this refusal `resize(index + 1)` wraps to
-                // `resize(0)` and silently truncates the array.
-                throw std::runtime_error("Array index write out of range.");
-            }
-            target.resize(index + 1);
-        }
-        return target[index];
+        if (index < target.filled_size()) [[likely]]
+            return target[index];
+        return detail::grown_slot(target, index);
     }
 }
 
@@ -2000,14 +2165,6 @@ private:
 namespace gc {
 template <typename T> struct Traceable<Tagged<T>> : Traceable<T> {};
 } // namespace gc
-
-/** A Map slot of an object reference, as the Nullable an optional object is stored as. */
-template <typename T> [[nodiscard]] Nullable<Ref<T>> nullable_object(const Ref<T>& value) {
-    return Nullable<Ref<T>>(value);
-}
-template <typename T> [[nodiscard]] Nullable<T> nullable_object(const Nullable<T>& value) {
-    return value;
-}
 
 template <typename T> struct IsNullable : std::false_type {};
 template <typename T> struct IsNullable<Nullable<T>> : std::true_type {};
@@ -2235,7 +2392,7 @@ public:
     template <typename Group = std::string>
     [[nodiscard]] Array<Array<Group>> match_all(const std::string& input) const {
         if (!state().global) {
-            throw std::runtime_error("String.matchAll requires a global RegExp.");
+            throw NamedError("TypeError", "String.matchAll requires a global RegExp.");
         }
         Array<Array<Group>> result;
         const auto units = wide(input);
@@ -2278,7 +2435,7 @@ public:
     [[nodiscard]] std::string replace_with(const std::string& input, Callback&& callback,
                                            bool require_global = false) const {
         if (require_global && !state().global)
-            throw std::runtime_error("String.replaceAll requires a global RegExp.");
+            throw NamedError("TypeError", "String.replaceAll requires a global RegExp.");
         // Collect before invoking any callback: callback effects cannot change the match list.
         const auto units = string_code_units(input);
         std::vector<RegExpReplacement> matches;
@@ -2529,7 +2686,7 @@ template <typename T> struct InsertionOrderedSlot {
 
 template <typename T> struct InsertionOrderedStorage {
     using Slot = InsertionOrderedSlot<T>;
-    using Slots = std::list<Slot>;
+    using Slots = std::list<Slot, NodeAllocator<Slot, Slot>>;
 
     void sweep_deleted() {
         for (auto entry = entries.begin(); entry != entries.end();) {
@@ -2537,7 +2694,8 @@ template <typename T> struct InsertionOrderedStorage {
         }
     }
 
-    Slots entries;
+    NodePool<Slot> nodes;
+    Slots entries{NodeAllocator<Slot, Slot>(nodes)};
     std::size_t iterator_count = 0;
     gc::Node* allocation = nullptr;
     void gc_bind_node(gc::Node* node) noexcept { allocation = node; }
@@ -2660,10 +2818,10 @@ template <typename T> inline constexpr bool is_tagged_v<Tagged<T>> = true;
 
 /** A number key's hash under SameValueZero: every NaN is one key and -0 is the +0 key. */
 [[nodiscard]] inline std::size_t number_key_hash(double value) noexcept {
-    if (std::isnan(value))
+    if (std::isnan(value)) [[unlikely]]
         value = std::numeric_limits<double>::quiet_NaN();
-    else if (value == 0.0)
-        value = 0.0;
+    else
+        value += 0.0; // -0 + 0 is +0
     return static_cast<std::size_t>(std::bit_cast<std::uint64_t>(value));
 }
 
@@ -2891,7 +3049,7 @@ public:
     /** The cell filed under `tag` whose entry `matches`, or null. */
     template <typename Matches>
     [[nodiscard]] Cell* find(std::uint64_t tag, Matches&& matches) const {
-        if (count_ == 0)
+        if (!cells_)
             return nullptr;
         for (std::size_t index = home(tag);; index = (index + 1) & mask_) {
             Cell& cell = cells_[index];
@@ -2951,15 +3109,19 @@ public:
     /**
      * Empty the index. A map cleared and refilled every frame keeps its
      * cells, as an erased one does, instead of growing them again; only a
-     * table past `kept_capacity` -- a one-off bulk load -- is released.
+     * table past `kept_capacity` -- a one-off bulk load -- is released, which
+     * the result says.
      */
-    void clear() noexcept {
+    bool clear() noexcept {
         if (capacity() > kept_capacity) {
             reset();
-        } else if (count_ > 0) {
+            return true;
+        }
+        if (count_ > 0) {
             std::fill_n(cells_.get(), capacity(), Cell{});
             count_ = 0;
         }
+        return false;
     }
 
     /** Empty the index and release its table storage immediately. */
@@ -3047,10 +3209,12 @@ public:
         return true;
     }
     void clear() {
-        storage_->index.clear();
+        const bool released = storage_->index.clear();
         if constexpr (dense_keys) {
-            if (storage_->dense.slots)
+            if (storage_->dense.slots) {
                 storage_->dense.slots->clear();
+                storage_->dense.held = 0;
+            }
         }
         if (storage_->iterator_count > 0) {
             for (Slot& entry : storage_->entries) {
@@ -3058,6 +3222,8 @@ public:
             }
         } else {
             storage_->entries.clear();
+            if (released)
+                storage_->nodes.trim();
         }
     }
     [[nodiscard]] Iterator begin() {
@@ -3085,14 +3251,18 @@ protected:
     static constexpr bool dense_keys = std::is_same_v<KeyT, double>;
     /**
      * Number keys that are small non-negative integers -- a table keyed by
-     * block, tile or enum id, read like an array -- are also indexed by
-     * their value once the map has served `dense_after` lookups: position k
-     * holds key k's slot, or null, up to the largest such key present. It is
-     * built from the entries when the map turns hot and kept key by key by
-     * insert and erase; until then a map carries only the null pointer.
+     * block, tile or enum id, or by the ids its owner counts up -- are also
+     * indexed by their value, read like an array, once the map has served
+     * `dense_after` lookups: position k holds key k's slot, or null. It holds
+     * every present key below its size, and is at least as long as the
+     * largest one below `dense_limit`; it is longer than that where the keys
+     * it `held` fill half of it. It is built from the entries when the map
+     * turns hot and kept key by key by insert and erase; until then, and once
+     * few of its keys are left, a map carries only the null pointer.
      */
     struct DenseKeys {
         std::unique_ptr<std::vector<Slot*>> slots;
+        std::size_t held = 0;
         std::uint32_t lookups = 0;
     };
     struct NoDenseKeys {};
@@ -3118,12 +3288,15 @@ protected:
         if constexpr (dense_keys) {
             DenseKeys& dense = storage_->dense;
             if (dense.slots) {
+                const auto& slots = *dense.slots;
                 if (const auto position = dense_position(key)) {
-                    const auto& slots = *dense.slots;
-                    return *position < slots.size() ? slots[*position] : nullptr;
+                    if (*position < slots.size())
+                        return slots[*position];
+                    if (*position < dense_limit)
+                        return nullptr;
                 }
-            } else if (++dense.lookups == dense_after) {
-                index_dense_keys();
+            } else if (++dense.lookups == dense_after) [[unlikely]] {
+                return locate_indexing(key);
             }
         }
         return locate(key, tag_of(key));
@@ -3144,8 +3317,10 @@ protected:
         const auto slot = std::prev(storage.entries.end());
         storage.index.insert(tag, slot);
         if constexpr (dense_keys) {
-            if (position)
+            if (position) {
                 (*storage.dense.slots)[*position] = &*slot;
+                ++storage.dense.held;
+            }
         }
     }
 
@@ -3155,8 +3330,8 @@ protected:
 private:
     // Lookups a number-keyed map serves before it indexes its dense keys.
     static constexpr std::uint32_t dense_after = 64;
-    // Number keys below this are dense keys.
-    static constexpr double dense_limit = 256.0;
+    // A map's dense index holds every number key below this.
+    static constexpr std::size_t dense_limit = 256;
 
     [[nodiscard]] typename Index::Cell* find_cell(const KeyT& key, std::uint64_t tag) const {
         return storage_->index.find(tag, [&](const auto& position) {
@@ -3164,10 +3339,13 @@ private:
         });
     }
 
-    /** The dense position of a small non-negative integer number key. */
+    /**
+     * The position a dense index would give a number key: itself, when it is
+     * an integer. A negative one is past every length, and -0 is the +0 key.
+     */
     [[nodiscard]] static std::optional<std::size_t> dense_position(double key) {
-        // SameValueZero: -0 is the +0 key.
-        if (!(key >= 0.0 && key < dense_limit))
+        constexpr double limit = 4294967296.0;
+        if (!(std::fabs(key) < limit))
             return std::nullopt;
         // Signed: one conversion each way, where an unsigned one branches.
         const auto integer = static_cast<std::int64_t>(key);
@@ -3176,19 +3354,67 @@ private:
         return static_cast<std::size_t>(integer);
     }
 
+    /** The lookup that turns the map hot, out of the way of every other one. */
+    [[nodiscard]] BBLITE_NOINLINE Slot* locate_indexing(const KeyT& key) const {
+        index_dense_keys();
+        return locate(key);
+    }
+
     /** Index every dense key the entries hold: the map has turned hot. */
     void index_dense_keys() const {
-        auto slots = std::make_unique<std::vector<Slot*>>();
+        DenseKeys& dense = storage_->dense;
+        dense.slots = std::make_unique<std::vector<Slot*>>();
+        dense.held = 0;
+        const std::size_t limit = std::bit_floor(2 * this->size());
+        if (limit > dense_limit) {
+            file_dense_keys(0, limit);
+            if (2 * dense.held >= limit)
+                return;
+            dense.slots->clear();
+            dense.held = 0;
+        }
+        file_dense_keys(0, dense_limit);
+        if (few_dense_keys())
+            cool_dense_keys();
+    }
+
+    /** Whether the dense index answers too few lookups, or is too empty, to be worth a test of every key. */
+    [[nodiscard]] bool few_dense_keys() const {
+        const DenseKeys& dense = storage_->dense;
+        const std::size_t length = dense.slots->size();
+        return 8 * dense.held < std::max(this->size(), length > dense_limit ? length : 1);
+    }
+
+    /** File the entries whose keys lie in [`from`, `to`) by their value. */
+    void file_dense_keys(std::size_t from, std::size_t to) const {
+        DenseKeys& dense = storage_->dense;
+        auto& slots = *dense.slots;
         for (Slot& slot : storage_->entries) {
             if (!slot.active)
                 continue;
-            if (const auto position = dense_position(*entry_key(slot.value))) {
-                if (*position >= slots->size())
-                    slots->resize(*position + 1);
-                (*slots)[*position] = &slot;
-            }
+            const auto position = dense_position(*entry_key(slot.value));
+            if (!position || *position < from || *position >= to)
+                continue;
+            if (*position >= slots.size())
+                slots.resize(*position + 1);
+            slots[*position] = &slot;
+            ++dense.held;
         }
-        storage_->dense.slots = std::move(slots);
+    }
+
+    /** Too few keys are dense: look again after so many lookups that filing the entries costs each of them little. */
+    void cool_dense_keys() const {
+        DenseKeys& dense = storage_->dense;
+        dense.slots.reset();
+        dense.lookups = dense_after - dense_after * static_cast<std::uint32_t>(this->size() + 1);
+    }
+
+    /** Lengthen the dense index past `dense_limit`, with the keys filed so far by their hash alone. */
+    BBLITE_NOINLINE void extend_dense_keys(std::size_t length) {
+        auto& slots = *storage_->dense.slots;
+        const std::size_t covered = slots.size();
+        slots.resize(length);
+        file_dense_keys(covered, length);
     }
 
     /** Room in the dense index for `key` about to be inserted: its position, if it has one. */
@@ -3198,8 +3424,19 @@ private:
             if (!slots)
                 return std::nullopt;
             const auto position = dense_position(key);
-            if (position && *position >= slots->size())
+            if (!position || *position < slots->size())
+                return position;
+            if (*position < dense_limit) {
                 slots->resize(*position + 1);
+                return position;
+            }
+            const std::size_t most = 2 * (storage_->dense.held + 1);
+            if (*position >= most)
+                return std::nullopt;
+            const std::size_t length = std::bit_ceil(*position + 1);
+            if (length > most)
+                return std::nullopt;
+            extend_dense_keys(length);
             return position;
         } else {
             static_cast<void>(key);
@@ -3210,11 +3447,16 @@ private:
     /** Forget `key`'s dense position once it is erased. */
     void forget_dense_key(const KeyT& key) {
         if constexpr (dense_keys) {
-            auto& slots = storage_->dense.slots;
-            if (!slots)
+            DenseKeys& dense = storage_->dense;
+            if (!dense.slots)
                 return;
-            if (const auto position = dense_position(key); position && *position < slots->size())
-                (*slots)[*position] = nullptr;
+            const auto position = dense_position(key);
+            if (!position || *position >= dense.slots->size())
+                return;
+            (*dense.slots)[*position] = nullptr;
+            --dense.held;
+            if (few_dense_keys())
+                cool_dense_keys();
         } else {
             static_cast<void>(key);
         }
@@ -3300,6 +3542,19 @@ public:
     Dictionary() = default;
     // NOLINTNEXTLINE(google-explicit-constructor): a Map operation's result stays the dictionary.
     Dictionary(Map<K, V> entries) : Map<K, V>(std::move(entries)) {}
+};
+/** A dictionary literal of `count` fields, set in the order of the calls (`ArrayLiteral`). */
+template <typename K, typename V> class DictionaryLiteral {
+public:
+    explicit DictionaryLiteral(std::size_t count) { entries_.reserve(count); }
+    DictionaryLiteral&& with(const K& key, V value) && {
+        entries_.set(key, std::move(value));
+        return std::move(*this);
+    }
+    [[nodiscard]] Dictionary<K, V> made() && { return std::move(entries_); }
+
+private:
+    Dictionary<K, V> entries_;
 };
 namespace gc {
 template <typename K, typename V> struct Traceable<Dictionary<K, V>> : Traceable<Map<K, V>> {};
@@ -3582,15 +3837,6 @@ namespace gc {
 template <typename V> struct Traceable<WeakMap<V>> : Traceable<V> {};
 } // namespace gc
 
-/** Immediate snapshot of JavaScript Map.prototype.values iteration order. */
-template <typename K, typename V> [[nodiscard]] inline Array<V> map_values(const Map<K, V>& map) {
-    Array<V> values;
-    values.reserve(map.size());
-    for (const auto& entry : map)
-        values.push_back(entry.second);
-    return values;
-}
-
 /**
  * `Date.now()`: milliseconds since the Unix epoch on the system clock. A
  * fixed-delta capture paces the performance clock, not this one, exactly
@@ -3607,6 +3853,8 @@ struct StorageArea {
     Nullable<std::string> (*get_item)(const std::string&) = nullptr;
     void (*set_item)(const std::string&, const std::string&) = nullptr;
     void (*remove_item)(const std::string&) = nullptr;
+    /** Every key it holds, in an order that stays the same while the keys do. */
+    std::vector<std::string> (*keys)() = nullptr;
 };
 using Storage = Ref<StorageArea>;
 using DateTimeFormat = Ref<std::string>;
@@ -3889,7 +4137,7 @@ inline double date_set_utc(const Date& date, DateField first, std::initializer_l
 
 [[nodiscard]] inline std::string date_iso_string(const Date& date) {
     if (!std::isfinite(*date))
-        throw std::runtime_error("Invalid time value");
+        throw NamedError("RangeError", "Invalid time value");
     using namespace date_detail;
     const auto [day, within_day] = day_time(*date);
     const auto civil = civil_from_days(day);
@@ -3908,36 +4156,9 @@ inline double date_set_utc(const Date& date, DateField first, std::initializer_l
            digits(within_day / 1000 % 60, 2) + "." + digits(within_day % 1000, 3) + "Z";
 }
 
-/** A property read of null or undefined, typed as the read's result. */
-template <typename T> [[nodiscard]] T absent_receiver_read(const char* message) {
-    throw_nullish_access(message);
-}
-
-/**
- * Whether a `?` property that also admits null is own: it is while its storage holds a value.
- * Empty storage is either an absent property or a stored null, which nothing records.
- */
-template <typename Slot>
-[[nodiscard]] bool held_own_property(const Slot& slot, std::string_view property) {
-    if (static_cast<bool>(slot))
-        return true;
-    throw std::runtime_error("Own-property presence of '" + std::string(property) +
-                             "' is not represented while it is empty: it may be absent or null.");
-}
-
 /** JavaScript SameValue over numbers: NaN equals NaN and the signed zeros differ. */
 [[nodiscard]] inline bool same_value(double left, double right) {
     return detail::same_value_as<true>(left, right);
-}
-
-/** Immediate snapshot of JavaScript Array.prototype.keys: 0 through length - 1. */
-template <typename Values> [[nodiscard]] inline Array<double> array_keys(const Values& values) {
-    Array<double> keys;
-    keys.reserve(values.size());
-    for (std::size_t index = 0; index < values.size(); ++index) {
-        keys.push_back(static_cast<double>(index));
-    }
-    return keys;
 }
 
 /** Immediate snapshot of JavaScript Map.prototype.keys iteration order. */
@@ -3984,17 +4205,11 @@ template <typename T> struct Traceable<Set<T>> : Traceable<T> {};
 
 template <typename T> struct GeneratorPromise;
 
-inline thread_local bool discarding_generator = false;
-struct GeneratorDisposal {
-    bool previous = std::exchange(discarding_generator, true);
-    ~GeneratorDisposal() { discarding_generator = previous; }
-};
-
 /** Internal completion bypasses source catch handlers while running finally. */
 struct GeneratorClose : AbruptCompletion {};
 
 template <typename Close> void close_iterator(Close&& close, int exceptions) {
-    if (discarding_generator)
+    if (dropping_activations)
         return;
     if (std::uncaught_exceptions() > exceptions) {
         try {
@@ -4006,6 +4221,9 @@ template <typename Close> void close_iterator(Close&& close, int exceptions) {
     } else
         close();
 }
+
+/** How a suspended generator goes on: `next()`, `return(value)` or `throw(error)`. */
+template <typename T> using Resumption = std::variant<std::monostate, T, std::exception_ptr>;
 
 /** A stored JavaScript iterator: aliases share one advancing cursor. */
 template <typename T> class Iterator {
@@ -4020,51 +4238,52 @@ public:
     template <typename Pull>
         requires(!std::is_same_v<std::remove_cvref_t<Pull>, Iterator>)
     explicit Iterator(Pull&& pull) : pull_(std::forward<Pull>(pull)) {}
-    template <typename Pull, typename Close>
-    Iterator(Pull&& pull, Close&& close)
-        : pull_(std::forward<Pull>(pull)), close_(std::forward<Close>(close)) {}
+    /** A generator's: `resume` also runs its `return` and `throw`. */
+    template <typename Pull, typename Resume>
+    Iterator(Pull&& pull, Resume&& resume)
+        : pull_(std::forward<Pull>(pull)), resume_(std::forward<Resume>(resume)) {}
     [[nodiscard]] Result next() const {
+        if (resume_)
+            return resume_(Resumption<T>{});
         auto value = pull_();
         return {!value.has_value(), std::move(value)};
     }
-    Result return_() const {
-        if (!close_)
+    /** A generator's `next`, `return` or `throw`: another iterator has only the first. */
+    [[nodiscard]] Result resumed(const Resumption<T>& resumption) const {
+        if (!resume_)
             throw NamedError("TypeError", "Iterator has no return method.");
-        close();
-        return {true, {}};
+        return resume_(resumption);
     }
     void close() const {
-        if (close_)
-            close_();
+        if (resume_)
+            static_cast<void>(resume_(Resumption<T>(std::in_place_index<1>)));
     }
     class Cursor {
     public:
-        Cursor(Callback<Nullable<T>()> pull, Callback<void()> close)
-            : pull_(std::move(pull)), value_(pull_()), close_(std::move(close)) {}
+        explicit Cursor(Iterator source) : source_(std::move(source)), value_(source_.pull_()) {}
         Cursor(const Cursor&) = delete;
         Cursor& operator=(const Cursor&) = delete;
         Cursor(Cursor&& other) noexcept
-            : pull_(std::move(other.pull_)), value_(std::move(other.value_)),
-              close_(std::exchange(other.close_, {})), exceptions_(other.exceptions_) {}
+            : source_(std::exchange(other.source_, {})), value_(std::move(other.value_)),
+              exceptions_(other.exceptions_) {}
         ~Cursor() noexcept(false) {
-            if (value_ && close_)
-                close_iterator([&] { close_(); }, exceptions_);
+            if (value_ && source_.resume_)
+                close_iterator([&] { source_.close(); }, exceptions_);
         }
         T& operator*() { return *value_; }
         const T& operator*() const { return *value_; }
         Cursor& operator++() {
-            value_ = pull_();
+            value_ = source_.pull_();
             return *this;
         }
         bool operator==(std::default_sentinel_t) const { return !value_.has_value(); }
 
     private:
-        Callback<Nullable<T>()> pull_;
+        Iterator source_;
         Nullable<T> value_;
-        Callback<void()> close_;
         int exceptions_ = std::uncaught_exceptions();
     };
-    [[nodiscard]] Cursor begin() const { return Cursor(pull_, close_); }
+    [[nodiscard]] Cursor begin() const { return Cursor(*this); }
     [[nodiscard]] std::default_sentinel_t end() const { return {}; }
     [[nodiscard]] std::size_t identity() const { return pull_.identity(); }
     friend bool operator==(const Iterator& left, const Iterator& right) {
@@ -4072,53 +4291,72 @@ public:
     }
     void gc_trace(const TraceVisitor& visitor) const {
         visitor(pull_);
-        visitor(close_);
+        visitor(resume_);
     }
 
 private:
     Callback<Nullable<T>()> pull_;
-    Callback<void()> close_;
+    Callback<Result(const Resumption<T>&)> resume_;
 };
 
 /** Shared suspend/yield/close protocol for sync and async generator promises. */
-struct GeneratorPromiseBase {
+template <typename T> struct GeneratorPromiseBase {
     // Not an aggregate: a coroutine's promise is then default-constructed,
     // never initialized from the coroutine's parameters.
     GeneratorPromiseBase() = default;
     std::exception_ptr error;
-    bool closing = false;
+    /** How the pending yield goes on, which it takes when the body resumes. */
+    Resumption<T> resumption;
+    /** The value of the return completion that unwinds the body, or did (`closed`). */
+    Nullable<T> returned;
+    bool closed = false;
     std::suspend_always initial_suspend() const noexcept { return {}; }
-    struct Yield {
-        const bool* closing;
-        bool await_ready() const noexcept { return false; }
-        void await_suspend(std::coroutine_handle<>) const noexcept {}
-        void await_resume() const {
-            if (*closing)
-                throw GeneratorClose{};
-        }
-    };
-    [[nodiscard]] Yield suspend_yield() const noexcept { return {&closing}; }
+    /** What resumes the pending yield: a `return` or a `throw` leaves it by an exception. */
+    void resume_yield() {
+        auto received = std::exchange(resumption, {});
+        if (received.index() == 0) [[likely]]
+            return;
+        if (const auto* thrown = std::get_if<2>(&received))
+            std::rethrow_exception(*thrown);
+        returned = std::move(std::get<1>(received));
+        throw GeneratorClose{};
+    }
     void return_void() const noexcept {}
     void unhandled_exception() noexcept {
         try {
             throw;
         } catch (const GeneratorClose&) {
             // Requested close completes the generator normally.
-            return;
+            closed = true;
         } catch (...) {
             error = std::current_exception();
         }
     }
+    /** The done result of a body that ended without an error. */
+    [[nodiscard]] typename Iterator<T>::Result ended() {
+        return {true, closed ? std::move(returned) : Nullable<T>()};
+    }
+    void trace_completion(const TraceVisitor& visitor) const {
+        if (const auto* value = std::get_if<1>(&resumption))
+            visitor(*value);
+        visitor(returned);
+    }
 };
 
-template <typename T> struct GeneratorPromise : GeneratorPromiseBase {
+template <typename T> struct GeneratorPromise : GeneratorPromiseBase<T> {
     GeneratorPromise() = default;
     Nullable<T> value;
     Iterator<T> get_return_object();
     std::suspend_always final_suspend() const noexcept { return {}; }
+    struct Yield {
+        GeneratorPromise* promise;
+        bool await_ready() const noexcept { return false; }
+        void await_suspend(std::coroutine_handle<>) const noexcept {}
+        void await_resume() const { promise->resume_yield(); }
+    };
     Yield yield_value(T result) {
         value = std::move(result);
-        return suspend_yield();
+        return {this};
     }
 };
 
@@ -4193,7 +4431,7 @@ template <typename T> struct GeneratorFrame {
     }
     void destroy_handle() noexcept {
         if (handle) {
-            const GeneratorDisposal disposing;
+            const ActivationDrop dropping;
             std::exchange(handle, {}).destroy();
         }
     }
@@ -4201,28 +4439,35 @@ template <typename T> struct GeneratorFrame {
         static_cast<GeneratorFrame*>(owner)->destroy_handle();
     }
     void gc_trace(const TraceVisitor& visitor) const {
-        if (handle)
+        if (handle) {
             visitor(handle.promise().value);
+            handle.promise().trace_completion(visitor);
+        }
     }
-    Nullable<T> resume(bool close) {
+    typename Iterator<T>::Result resume(const Resumption<T>& resumption) {
         if (executing)
-            throw NamedError("TypeError", "Generator is already executing.");
-        if (!handle)
-            return {};
-        if (close && !started) {
-            std::exchange(handle, {}).destroy();
-            return {};
+            throw NamedError("TypeError", "Generator is already running");
+        if (handle && resumption.index() != 0 && !started)
+            destroy_handle();
+        if (!handle) {
+            if (const auto* thrown = std::get_if<2>(&resumption))
+                std::rethrow_exception(*thrown);
+            if (const auto* returned = std::get_if<1>(&resumption))
+                return {true, Nullable<T>(*returned)};
+            return {true, {}};
         }
         started = true;
         executing = true;
-        handle.promise().closing = close;
-        handle.promise().value = std::nullopt;
+        auto& promise = handle.promise();
+        promise.resumption = resumption;
+        promise.value = std::nullopt;
         handle.resume();
         executing = false;
-        auto result = std::move(handle.promise().value);
-        const auto error = handle.promise().error;
-        if (handle.done())
-            std::exchange(handle, {}).destroy();
+        if (!handle.done())
+            return {false, std::move(promise.value)};
+        const auto error = promise.error;
+        auto result = promise.ended();
+        std::exchange(handle, {}).destroy();
         if (error)
             std::rethrow_exception(error);
         return result;
@@ -4232,25 +4477,15 @@ template <typename T> struct GeneratorFrame {
 template <typename T> Iterator<T> GeneratorPromise<T>::get_return_object() {
     auto frame = make_gc_shared<GeneratorFrame<T>>(
         std::coroutine_handle<GeneratorPromise<T>>::from_promise(*this));
-    const auto pull = make_closure(frame, [](auto& owner) { return owner->resume(false); });
-    return Iterator<T>(pull,
-                       make_closure(std::move(frame), [](auto& owner) { owner->resume(true); }));
+    const auto pull = make_closure(frame, [](auto& owner) {
+        auto step = owner->resume({});
+        return step.done ? Nullable<T>() : std::move(step.value);
+    });
+    return Iterator<T>(
+        pull, make_closure(std::move(frame), [](auto& owner, const Resumption<T>& resumption) {
+            return owner->resume(resumption);
+        }));
 }
-
-/** IteratorClose preserves an already pending source exception. */
-template <typename T> class IteratorScope {
-public:
-    explicit IteratorScope(Iterator<T> iterator) : iterator_(std::move(iterator)) {}
-    IteratorScope(const IteratorScope&) = delete;
-    IteratorScope& operator=(const IteratorScope&) = delete;
-    ~IteratorScope() noexcept(false) {
-        close_iterator([&] { iterator_.close(); }, exceptions_);
-    }
-
-private:
-    Iterator<T> iterator_;
-    int exceptions_ = std::uncaught_exceptions();
-};
 
 /** Keep the last yielded slot pinned until the next pull. Deleting it or
  * clearing the Set can then append entries before iteration resumes. */
@@ -4351,22 +4586,6 @@ template <typename Yield, MapPart Part, typename K, typename V,
         MapCursor<Yield, K, V, Part, EntryProjector>{values, {}, std::move(project)});
 }
 
-/** A live Array iterator: each pull reads the current length; once done it stays done. */
-template <typename T> struct ArrayCursor {
-    std::optional<Array<T>> values;
-    std::size_t index = 0;
-    Nullable<T> operator()() {
-        if (!values)
-            return {};
-        if (index >= values->size()) {
-            values.reset();
-            return {};
-        }
-        return Nullable<T>::yielded((*values)[index++]);
-    }
-    void gc_trace(const TraceVisitor& visitor) const { visitor(values); }
-};
-
 /**
  * A stored JavaScript iterable: each iteration calls its source's
  * `[Symbol.iterator]()`. An Array, Set or Map opens a fresh live iterator;
@@ -4385,29 +4604,6 @@ private:
     Callback<Iterator<T>()> open_;
 };
 
-template <typename T> [[nodiscard]] Iterable<T> array_iterable(Array<T> values) {
-    return Iterable<T>(make_closure(std::move(values), [](const Array<T>& owner) {
-        return Iterator<T>(ArrayCursor<T>{owner, 0});
-    }));
-}
-
-template <typename Yield, typename T> [[nodiscard]] Iterable<Yield> set_iterable(Set<T> values) {
-    return Iterable<Yield>(make_closure(
-        std::move(values), [](const Set<T>& owner) { return set_iterator<Yield, false>(owner); }));
-}
-
-template <typename Yield, typename K, typename V>
-[[nodiscard]] Iterable<Yield> map_iterable(Map<K, V> values) {
-    return Iterable<Yield>(make_closure(std::move(values), [](const Map<K, V>& owner) {
-        return map_iterator<Yield, MapPart::entries>(owner);
-    }));
-}
-
-template <typename T> [[nodiscard]] Iterable<T> iterator_iterable(Iterator<T> iterator) {
-    return Iterable<T>(
-        make_closure(std::move(iterator), [](const Iterator<T>& self) { return self; }));
-}
-
 template <typename T> using Span = std::span<T>;
 
 /**
@@ -4422,7 +4618,7 @@ template <std::size_t N> class Tuple {
 public:
     using value_type = double;
     using Storage = std::array<double, N>;
-    using RetainedStorage = std::vector<double>;
+    using RetainedStorage = NumberStorage;
     using iterator = typename RetainedStorage::iterator;
     using const_iterator = typename RetainedStorage::const_iterator;
 
@@ -4494,15 +4690,6 @@ private:
 namespace gc {
 template <typename... T> struct Traceable<Product<T...>> : Traceable<std::tuple<T...>> {};
 } // namespace gc
-
-template <std::size_t N> [[nodiscard]] inline Tuple<N> clone_tuple(const Tuple<N>& tuple) {
-    return tuple.clone();
-}
-
-/** A number array asserted as an N-element tuple keeps its identity; its length must be N. */
-template <std::size_t N> [[nodiscard]] inline Tuple<N> array_as_tuple(const Array<double>& values) {
-    return Tuple<N>(values.retained_storage());
-}
 
 /**
  * Primitive number spelling for JavaScript string interpolation, written
@@ -4784,11 +4971,10 @@ private:
 
 // The fraction digits toFixed and toExponential take: ToIntegerOrInfinity of
 // the argument, which must lie in [0, 100].
-[[nodiscard]] inline int number_fraction_digits(double precision, const char* method) {
+[[nodiscard]] inline int number_fraction_digits(double precision, const char* argument) {
     const double integer = std::isnan(precision) ? 0.0 : std::trunc(precision);
     if (integer < 0 || integer > 100)
-        throw std::range_error(std::string("Number.") + method +
-                               " precision must be between 0 and 100");
+        throw NamedError("RangeError", std::string(argument) + " must be between 0 and 100");
     return static_cast<int>(integer);
 }
 
@@ -4825,7 +5011,7 @@ private:
 // back to its ordinary number spelling at 1e21, preserves the exceptional
 // spellings, and prints positive or negative zero without a minus sign.
 [[nodiscard]] inline std::string number_to_fixed(double value, double precision) {
-    const int digits = number_fraction_digits(precision, "toFixed");
+    const int digits = number_fraction_digits(precision, "toFixed() digits argument");
     if (std::isnan(value))
         return "NaN";
     if (value == std::numeric_limits<double>::infinity())
@@ -4853,7 +5039,7 @@ private:
 [[nodiscard]] inline std::string number_to_exponential(double value, double precision) {
     if (!std::isfinite(value))
         return number_to_string(value);
-    const int digits = number_fraction_digits(precision, "toExponential");
+    const int digits = number_fraction_digits(precision, "toExponential() argument");
     std::string result = value < 0.0 ? "-" : "";
     int exponent = 0;
     if (value == 0.0) {
@@ -4894,7 +5080,7 @@ private:
         return number_to_string(value);
     const double integer = std::isnan(precision) ? 0.0 : std::trunc(precision);
     if (integer < 1 || integer > 100)
-        throw std::range_error("Number.toPrecision precision must be between 1 and 100");
+        throw NamedError("RangeError", "toPrecision() argument must be between 1 and 100");
     const int digits = static_cast<int>(integer);
     const std::string exponential = number_to_exponential(value, digits - 1);
     const auto marker = exponential.find('e');
@@ -5165,45 +5351,84 @@ infinity_at(std::string_view value, std::size_t index) {
 
 /**
  * `Number.prototype.toString(radix)`: the radix as an integer (NaN is 0),
- * checked before anything else; the integer part by repeated division and
- * the fraction by repeated multiplication, to the precision a double
- * carries; radix 10 is the ordinary spelling.
+ * checked before anything else; the shortest fraction that names the number,
+ * as browsers spell it; radix 10 is the ordinary spelling.
  */
 [[nodiscard]] inline std::string number_to_string_radix(double value, double radix_value) {
     const double whole = std::isnan(radix_value) ? 0.0 : std::trunc(radix_value);
     if (whole < 2.0 || whole > 36.0)
-        throw NamedError("RangeError", "toString() radix must be between 2 and 36");
+        throw NamedError("RangeError", "toString() radix argument must be between 2 and 36");
     const int radix = static_cast<int>(whole);
     if (radix == 10 || !std::isfinite(value))
         return number_to_string(value);
-    const char* digits = "0123456789abcdefghijklmnopqrstuvwxyz";
-    const bool negative = value < 0.0;
-    double magnitude = std::fabs(value);
-    double integer_part = std::floor(magnitude);
-    double fraction = magnitude - integer_part;
-    std::string result;
-    result.reserve(64);
-    if (negative)
-        result += '-';
-    // The integer digits come out least significant first.
-    const auto integer_begin = static_cast<std::ptrdiff_t>(result.size());
-    if (integer_part == 0.0)
-        result += '0';
-    while (integer_part >= 1.0) {
-        const double remainder = std::fmod(integer_part, static_cast<double>(radix));
-        result += digits[static_cast<int>(remainder)];
-        integer_part = std::floor(integer_part / radix);
-    }
-    std::reverse(result.begin() + integer_begin, result.end());
-    if (fraction > 0.0) {
-        result += '.';
-        for (int count = 0; fraction > 0.0 && count < 52; ++count) {
-            fraction *= radix;
-            const int digit = static_cast<int>(std::floor(fraction));
-            result += digits[digit];
-            fraction -= digit;
+    constexpr std::string_view digits = "0123456789abcdefghijklmnopqrstuvwxyz";
+    const double magnitude = std::fabs(value);
+    double integer = std::floor(magnitude);
+    double fraction = magnitude - integer;
+    // Half the distance to the next double: digits below it name no other number.
+    double delta =
+        fraction == 0.0
+            ? 1.0
+            : std::max(std::numeric_limits<double>::denorm_min(),
+                       0.5 * (std::nextafter(magnitude, std::numeric_limits<double>::infinity()) -
+                              magnitude));
+    std::string fraction_digits;
+    while (fraction >= delta) {
+        fraction *= radix;
+        delta *= radix;
+        const int digit = static_cast<int>(fraction);
+        fraction_digits += digits[static_cast<std::size_t>(digit)];
+        fraction -= digit;
+        if ((fraction > 0.5 || (fraction == 0.5 && (digit & 1) != 0)) && fraction + delta > 1.0) {
+            // Rounded up: a last digit that cannot grow carries to the one before.
+            while (!fraction_digits.empty() &&
+                   fraction_digits.back() == digits[static_cast<std::size_t>(radix - 1)])
+                fraction_digits.pop_back();
+            if (fraction_digits.empty())
+                integer += 1.0;
+            else
+                fraction_digits.back() = digits[digits.find(fraction_digits.back()) + 1];
+            break;
         }
     }
+    // The integer digits come out least significant first; those below a double's precision are 0.
+    constexpr double exact_integers = 9007199254740992.0;
+    std::string low_digits;
+    if (integer >= exact_integers) {
+        while (integer / radix >= exact_integers) {
+            integer /= radix;
+            low_digits += '0';
+        }
+        while (integer >= exact_integers) {
+            const double remainder = std::fmod(integer, static_cast<double>(radix));
+            low_digits += digits[static_cast<std::size_t>(remainder)];
+            integer = (integer - remainder) / radix;
+        }
+        std::reverse(low_digits.begin(), low_digits.end());
+    }
+    // The sign and the 53 bits left, in the smallest radix.
+    std::array<char, 54> high_digits{};
+    std::size_t first = high_digits.size();
+    auto rest = static_cast<std::uint64_t>(integer);
+    const auto base = static_cast<unsigned>(radix);
+    if (std::has_single_bit(base)) {
+        const int width = std::countr_zero(base);
+        do {
+            high_digits[--first] = digits[static_cast<std::size_t>(rest & (base - 1u))];
+            rest >>= width;
+        } while (rest != 0);
+    } else {
+        do {
+            high_digits[--first] = digits[static_cast<std::size_t>(rest % base)];
+            rest /= base;
+        } while (rest != 0);
+    }
+    if (value < 0.0)
+        high_digits[--first] = '-';
+    std::string result(high_digits.data() + first, high_digits.size() - first);
+    result += low_digits;
+    if (!fraction_digits.empty())
+        result += '.' + fraction_digits;
     return result;
 }
 
@@ -5600,15 +5825,16 @@ string_ends_with(const std::string& value, const std::string& suffix,
 }
 
 [[nodiscard]] inline std::string string_repeat(const std::string& value, double count) {
+    const double given = count;
     count = std::isnan(count) ? 0.0 : std::trunc(count);
     if (!std::isfinite(count) || count < 0.0)
-        throw std::runtime_error("String.repeat count out of range.");
+        throw NamedError("RangeError", "Invalid count value: " + number_to_string(given));
     if (value.empty() || count == 0.0)
         return {};
     std::string result;
-    const std::size_t maximum_repetitions = result.max_size() / value.size();
-    if (count >= static_cast<double>(maximum_repetitions))
-        throw std::runtime_error("String.repeat result is too large.");
+    // V8's longest string.
+    if (count * string_length(value) > 536870888.0)
+        throw NamedError("RangeError", "Invalid string length");
     const auto repetitions = static_cast<std::size_t>(count);
     result.reserve(value.size() * repetitions);
     for (std::size_t index = 0; index < repetitions; ++index)
@@ -5639,29 +5865,43 @@ string_ends_with(const std::string& value, const std::string& suffix,
     return string_relative_at(value, index);
 }
 
-/** A function-local UTF-16 index borrowing a proven unchanged string parameter. */
+/**
+ * A function-local view of a string nothing changes: its length, counted
+ * once, and its UTF-16 units, which are its bytes where it is ASCII and are
+ * decoded once, up to the last one read, where it is not.
+ */
 class StringIndex {
 public:
-    explicit StringIndex(const std::string& value) : cursor_(value) {}
+    explicit StringIndex(const std::string& value) : text_(value), cursor_(value) {}
     StringIndex(const StringIndex&) = delete;
     StringIndex& operator=(const StringIndex&) = delete;
 
     [[nodiscard]] std::optional<char16_t> at(double index) {
-        if (!std::isfinite(index) || index < 0.0 || std::trunc(index) != index)
+        if (!(index >= 0.0 && index < length()) || std::trunc(index) != index)
             return {};
-        while (static_cast<double>(units_.size()) <= index) {
-            const auto unit = cursor_.next();
-            if (!unit)
-                return {};
-            units_.push_back(*unit);
-        }
-        return units_[static_cast<std::size_t>(index)];
+        const auto position = static_cast<std::size_t>(index);
+        if (*length_ == text_.size())
+            return static_cast<char16_t>(text_[position]);
+        while (units_.size() <= position)
+            units_.push_back(cursor_.next().value());
+        return units_[position];
+    }
+
+    /** `text.length`. */
+    [[nodiscard]] double length() {
+        if (!length_)
+            length_ = string_unit_count(text_);
+        return static_cast<double>(*length_);
     }
 
 private:
+    const std::string& text_;
     StringCodeUnitCursor cursor_;
     std::u16string units_;
+    std::optional<std::size_t> length_;
 };
+
+[[nodiscard]] inline double string_length(StringIndex& value) { return value.length(); }
 
 [[nodiscard]] inline Nullable<std::string> string_index(StringIndex& value, double index) {
     const auto unit = value.at(index);
@@ -5674,23 +5914,33 @@ private:
     return unit ? static_cast<double>(*unit) : std::numeric_limits<double>::quiet_NaN();
 }
 
+/** The code point `unit` starts: with the unit `next()` gives where the two are a pair. */
+template <typename Next> [[nodiscard]] double code_point_from(char16_t unit, Next&& next) {
+    std::uint32_t point = unit;
+    if (point >= 0xd800u && point <= 0xdbffu) {
+        const std::optional<char16_t> low = next();
+        if (low && *low >= 0xdc00u && *low <= 0xdfffu)
+            point = 0x10000u + ((point - 0xd800u) << 10u) + (*low - 0xdc00u);
+    }
+    return static_cast<double>(point);
+}
+
 [[nodiscard]] inline Nullable<double> string_code_point_at(const std::string& value, double index) {
     index = std::isnan(index) ? 0.0 : std::trunc(index);
     if (!std::isfinite(index) || index < 0.0)
         return {};
     StringCodeUnitCursor cursor(value);
-    for (std::size_t offset = 0; const auto unit = cursor.next(); ++offset) {
-        if (static_cast<double>(offset) != index)
-            continue;
-        std::uint32_t point = *unit;
-        if (point >= 0xd800u && point <= 0xdbffu) {
-            const auto next = cursor.next();
-            if (next && *next >= 0xdc00u && *next <= 0xdfffu)
-                point = 0x10000u + ((point - 0xd800u) << 10u) + (*next - 0xdc00u);
-        }
-        return static_cast<double>(point);
-    }
+    for (std::size_t offset = 0; const auto unit = cursor.next(); ++offset)
+        if (static_cast<double>(offset) == index)
+            return code_point_from(*unit, [&] { return cursor.next(); });
     return {};
+}
+
+[[nodiscard]] inline Nullable<double> string_code_point_at(StringIndex& value, double index) {
+    index = std::isnan(index) ? 0.0 : std::trunc(index);
+    const auto unit = value.at(index);
+    return unit ? Nullable<double>(code_point_from(*unit, [&] { return value.at(index + 1.0); }))
+                : Nullable<double>{};
 }
 
 template <typename Replacement>
@@ -5755,6 +6005,54 @@ template <typename Replacement>
                : std::numeric_limits<double>::quiet_NaN();
 }
 
+/**
+ * How many digits name their number as a 64-bit integer that becomes the
+ * right double: 19 fit in radix 10, which rounds once, and 10 are exact in
+ * every radix (36^10 < 2^53).
+ */
+[[nodiscard]] constexpr std::size_t integer_digits(int radix) { return radix == 10 ? 19 : 10; }
+
+/**
+ * The number more than `integer_digits` digits name. Radix 10 and the powers
+ * of two round once, to even; another radix is accumulated in parts of 32
+ * bits, whose rounding is the one browsers give.
+ */
+[[nodiscard]] inline double long_digits_value(std::string_view digits, int radix) {
+    if (radix == 10)
+        return std::strtod(std::string(digits).c_str(), nullptr);
+    if (std::has_single_bit(static_cast<unsigned>(radix))) {
+        // 54 bits, then one that says whether any later one is set.
+        const int width = std::countr_zero(static_cast<unsigned>(radix));
+        std::uint64_t bits = 0;
+        int dropped = 0;
+        bool sticky = false;
+        for (const char each : digits)
+            for (int bit = width - 1; bit >= 0; --bit) {
+                const bool set = ((radix_digit(each) >> bit) & 1) != 0;
+                if ((bits >> 53u) == 0) {
+                    bits = bits * 2 + (set ? 1u : 0u);
+                } else {
+                    dropped += dropped < 4096 ? 1 : 0;
+                    sticky = sticky || set;
+                }
+            }
+        return std::ldexp(static_cast<double>(bits * 2 + (sticky ? 1u : 0u)), dropped - 1);
+    }
+    constexpr std::uint32_t maximum_multiplier = 0xffffffffu / 36u;
+    const auto base = static_cast<std::uint32_t>(radix);
+    double result = 0.0;
+    for (std::size_t index = 0; index < digits.size();) {
+        std::uint32_t part = 0;
+        std::uint32_t multiplier = 1;
+        for (; index < digits.size() && multiplier * base <= maximum_multiplier; ++index) {
+            part = part * base + static_cast<std::uint32_t>(radix_digit(digits[index]));
+            multiplier *= base;
+        }
+        result = result * multiplier + part;
+    }
+    return result;
+}
+
 /** JavaScript parseInt over a string and a validated literal radix. */
 [[nodiscard]] inline double parse_int(const std::string& value, int radix) {
     std::size_t index = trimmed_begin(value);
@@ -5771,24 +6069,23 @@ template <typename Replacement>
         index += 2;
         radix = 16;
     }
-    double parsed = 0.0;
-    bool found_digit = false;
-    while (index < value.size()) {
+    const std::size_t begin = index;
+    // Wraps past `integer_digits`, where it is not read.
+    std::uint64_t integer = 0;
+    for (; index < value.size(); ++index) {
         const int digit = radix_digit(value[index]);
         if (digit < 0 || digit >= radix)
             break;
-        found_digit = true;
-        parsed = parsed * radix + digit;
-        ++index;
+        integer = integer * static_cast<unsigned>(radix) + static_cast<unsigned>(digit);
     }
-    if (!found_digit) {
+    const std::size_t count = index - begin;
+    if (count == 0)
         return std::numeric_limits<double>::quiet_NaN();
-    }
+    const double parsed =
+        count <= integer_digits(radix)
+            ? static_cast<double>(integer)
+            : long_digits_value(std::string_view(value).substr(begin, count), radix);
     return negative ? -parsed : parsed;
-}
-
-[[nodiscard]] inline double parse_int_decimal(const std::string& value) {
-    return parse_int(value, 10);
 }
 
 [[nodiscard]] inline std::string string_from_char_code(double value) {
@@ -5885,53 +6182,32 @@ string_pad_end(const std::string& value, double target_length_value, const std::
 /** `String.prototype.charAt`: the code unit at the index, or the empty string. */
 [[nodiscard]] inline std::string string_char_at(const std::string& value, double index) {
     // Unlike `at`, a negative index never counts from the end.
-    if (index < 0.0)
+    if (index <= -1.0)
         return {};
     const auto unit = string_relative_at(value, index);
     return unit.has_value() ? *unit : std::string{};
 }
 
-// `Record<Union, T>` — one fixed slot per member of a string-literal
-// union. The compiler lays the slots out in the union's own member
-// order, which is the order its enum tags are numbered in, so a tag
-// indexes its slot directly. Unlike an Array it never grows: the key
-// space is closed at compile time.
-template <typename T, std::size_t N> using EnumMap = std::array<T, N>;
-
-template <typename T, std::size_t N, typename Tag>
-[[nodiscard]] inline const T& enum_map_at(const EnumMap<T, N>& slots, Tag tag) {
-    const auto index = static_cast<std::size_t>(tag);
-    assert(index < N);
-    return slots[index];
+[[nodiscard]] inline std::string string_char_at(StringIndex& value, double index) {
+    const auto unit = value.at(std::isnan(index) ? 0.0 : std::trunc(index));
+    return unit ? string_from_code_units(std::u16string(1, *unit)) : std::string{};
 }
 
-template <typename T, std::size_t N, typename Tag>
-[[nodiscard]] inline T& enum_map_at(EnumMap<T, N>& slots, Tag tag) {
-    const auto index = static_cast<std::size_t>(tag);
-    assert(index < N);
-    return slots[index];
-}
-
-// A projected slot must outlive a temporary map, including a const temporary.
-template <typename T, std::size_t N, typename Tag>
-[[nodiscard]] inline T enum_map_at(EnumMap<T, N>&& slots, Tag tag) {
-    return std::move(enum_map_at(slots, tag));
-}
-
-template <typename T, std::size_t N, typename Tag>
-[[nodiscard]] inline T enum_map_at(const EnumMap<T, N>&& slots, Tag tag) {
-    return enum_map_at(slots, tag);
-}
-
+/** `values.length`: a size is below 2^63, and a signed one is a double in one instruction. */
 template <typename Values> [[nodiscard]] inline double array_length(const Values& values) {
-    return static_cast<double>(values.size());
+    return static_cast<double>(static_cast<std::int64_t>(values.size()));
 }
 
 template <typename T>
 [[nodiscard]] inline Array<T> array_slice(const Array<T>& values, double begin_value,
                                           double end_value) {
     const auto [begin, end] = relative_slice_bounds(values.size(), begin_value, end_value);
-    return Array<T>(values.begin() + begin, values.begin() + end);
+    const auto first = values.elements().begin();
+    Array<T> sliced(first + begin, first + end);
+    if (values.has_empty_slots()) [[unlikely]]
+        for (std::size_t index = begin; index < end; ++index)
+            sliced.set_slots(index - begin, index - begin + 1, values.slot(index));
+    return sliced;
 }
 
 /** A slice of a readonly view is a new array the caller owns. */
@@ -5947,6 +6223,17 @@ template <typename Range, typename Projection>
 [[nodiscard]] inline std::string array_join(const Range& values, const std::string& separator,
                                             Projection projection) {
     std::string result;
+    // An empty slot of an Array is an empty text.
+    if constexpr (requires { values.has_empty_slots(); })
+        if (values.has_empty_slots()) [[unlikely]] {
+            for (std::size_t index = 0; index < values.size(); ++index) {
+                if (index > 0)
+                    concat_append(result, separator);
+                if (values.slot(index) == Slot::element)
+                    concat_append(result, projection(values[index]));
+            }
+            return result;
+        }
     bool first = true;
     for (const auto& value : values) {
         if (!first) {
@@ -5961,6 +6248,29 @@ template <typename Range, typename Projection>
 template <typename Range>
 [[nodiscard]] inline std::string array_join(const Range& values, const std::string& separator) {
     return array_join(values, separator, [](const auto& value) -> const auto& { return value; });
+}
+
+/**
+ * A stable merge sort asking only whether `b` goes before `a`: a
+ * comparator need not be consistent (std::stable_sort's would be undefined).
+ */
+template <typename T, typename Before> void merge_sort(std::vector<T>& values, Before before) {
+    std::vector<T> merged(values.size());
+    for (std::size_t width = 1; width < values.size(); width *= 2) {
+        for (std::size_t low = 0; low < values.size(); low += 2 * width) {
+            const std::size_t middle = std::min(low + width, values.size());
+            const std::size_t high = std::min(low + 2 * width, values.size());
+            std::size_t left = low, right = middle, out = low;
+            while (left < middle && right < high)
+                merged[out++] =
+                    before(values[right], values[left]) ? values[right++] : values[left++];
+            while (left < middle)
+                merged[out++] = values[left++];
+            while (right < high)
+                merged[out++] = values[right++];
+        }
+        std::swap(values, merged);
+    }
 }
 
 /** `Array.prototype.sort()` with no comparator over strings: stable, ascending UTF-16
@@ -6038,60 +6348,60 @@ template <typename Values> inline Values typed_array_reverse(Values values) {
 // body's std::vector, a constant std::array, a typed array's numbers). The
 // needle takes the container's element type, so a literal argument converts
 // to it instead of deducing a second, conflicting type.
+// The search starts at the relative index `from`.
 template <typename Values>
-[[nodiscard]] inline double array_index_of(const Values& values,
-                                           const typename Values::value_type& value) {
-    for (std::size_t index = 0; index < values.size(); ++index) {
-        if (values[index] == value) {
+[[nodiscard]] inline double
+array_index_of(const Values& values, const typename Values::value_type& value, double from = 0.0) {
+    for (std::size_t index = relative_index(values.size(), from); index < values.size(); ++index) {
+        if (values[index] == value && slot_holds(values, index))
             return static_cast<double>(index);
-        }
     }
     return -1.0;
 }
 
-/** `includes`: SameValueZero, so a NaN needle finds a NaN element. */
+/** `includes(value, fromIndex)`: SameValueZero, so a NaN needle finds a NaN element. */
 template <typename Values>
-[[nodiscard]] inline bool array_includes(const Values& values,
-                                         const typename Values::value_type& value) {
-    for (std::size_t index = 0; index < values.size(); ++index) {
-        if (detail::same_value_zero(static_cast<typename Values::value_type>(values[index]), value))
+[[nodiscard]] inline bool
+array_includes(const Values& values, const typename Values::value_type& value, double from = 0.0) {
+    for (std::size_t index = relative_index(values.size(), from); index < values.size(); ++index) {
+        if (detail::same_value_zero(static_cast<typename Values::value_type>(values[index]),
+                                    value) &&
+            slot_holds(values, index))
             return true;
     }
     return false;
 }
 
-template <typename Values, typename T>
-    requires std::is_enum_v<T>
-[[nodiscard]] inline double array_index_of(const Values& values, const Nullable<T>& value) {
-    return value ? array_index_of(values, *value) : -1.0;
-}
-
-/** `indexOf(value, fromIndex)`: the search starts at the relative index. */
-template <typename Values>
-[[nodiscard]] inline double array_index_of(const Values& values,
-                                           const typename Values::value_type& value, double from) {
-    for (std::size_t index = relative_index(values.size(), from); index < values.size(); ++index) {
-        if (values[index] == value)
+/** `array_index_of` a value that may be undefined, which an undefined slot is and a hole is not. */
+template <typename T>
+[[nodiscard]] inline double array_index_of(const Array<T>& values, const std::optional<T>& value,
+                                           double from = 0.0) {
+    if (value)
+        return array_index_of(values, *value, from);
+    for (std::size_t index = relative_index(values.size(), from);
+         values.has_empty_slots() && index < values.size(); ++index)
+        if (values.slot(index) == Slot::undefined)
             return static_cast<double>(index);
-    }
     return -1.0;
 }
 
-/** `includes(value, fromIndex)`: SameValueZero from the relative index. */
-template <typename Values>
-[[nodiscard]] inline bool array_includes(const Values& values,
-                                         const typename Values::value_type& value, double from) {
-    for (std::size_t index = relative_index(values.size(), from); index < values.size(); ++index) {
-        if (detail::same_value_zero(static_cast<typename Values::value_type>(values[index]), value))
+/** `array_includes` of a value that may be undefined, as every empty slot is to it. */
+template <typename T>
+[[nodiscard]] inline bool array_includes(const Array<T>& values, const std::optional<T>& value,
+                                         double from = 0.0) {
+    if (value)
+        return array_includes(values, *value, from);
+    for (std::size_t index = relative_index(values.size(), from);
+         values.has_empty_slots() && index < values.size(); ++index)
+        if (values.slot(index) != Slot::element)
             return true;
-    }
     return false;
 }
 
 template <typename Values, typename T>
     requires std::is_enum_v<T>
 [[nodiscard]] inline double array_index_of(const Values& values, const Nullable<T>& value,
-                                           double from) {
+                                           double from = 0.0) {
     return value ? array_index_of(values, *value, from) : -1.0;
 }
 
@@ -6106,7 +6416,7 @@ template <typename T> inline T array_pop(Array<T>& values) {
         else
             throw std::runtime_error("Array pop on an empty array.");
     }
-    T last = values.back();
+    T last = array_item(values, values.size() - 1);
     values.pop_back();
     return last;
 }
@@ -6123,8 +6433,8 @@ template <typename T> inline T array_shift(Array<T>& values) {
         else
             throw std::runtime_error("Array shift on an empty array.");
     }
-    T first = values.front();
-    values.erase(values.begin());
+    T first = array_item(values, 0);
+    values.erase(values.elements().begin());
     return first;
 }
 
@@ -6150,9 +6460,11 @@ template <typename T>
 inline typename ArrayRemovalResult<T>::Type array_pop_or_absent(Array<T>& values) {
     if (values.empty())
         return {};
+    const bool held = slot_holds(values, values.size() - 1);
     T last = values.back();
     values.pop_back();
-    return last;
+    return held ? typename ArrayRemovalResult<T>::Type(std::move(last))
+                : typename ArrayRemovalResult<T>::Type();
 }
 
 template <typename T>
@@ -6164,9 +6476,11 @@ template <typename T>
 inline typename ArrayRemovalResult<T>::Type array_shift_or_absent(Array<T>& values) {
     if (values.empty())
         return {};
+    const bool held = slot_holds(values, 0);
     T first = std::move(values.front());
-    values.erase(values.begin());
-    return first;
+    values.erase(values.elements().begin());
+    return held ? typename ArrayRemovalResult<T>::Type(std::move(first))
+                : typename ArrayRemovalResult<T>::Type();
 }
 
 template <typename T>
@@ -6178,13 +6492,13 @@ inline typename ArrayRemovalResult<T>::Type array_shift_or_absent(Array<T>&& val
 // order and returns the new JavaScript length.
 template <typename T>
 inline double array_unshift(Array<T>& values, std::initializer_list<T> inserted) {
-    values.insert(values.begin(), inserted.begin(), inserted.end());
+    values.insert(values.elements().begin(), inserted.begin(), inserted.end());
     return static_cast<double>(values.size());
 }
 
 // `array.reverse()` mutates and returns the same JavaScript array object.
 template <typename T> inline Array<T>& array_reverse(Array<T>& values) {
-    std::reverse(values.begin(), values.end());
+    values.reverse();
     return values;
 }
 
@@ -6193,35 +6507,240 @@ template <typename T> inline Array<T> array_reverse(Array<T>&& values) {
     return std::move(values);
 }
 
-/** `array.toReversed()`: a fresh array of the receiver's elements in reverse order. */
-template <typename Values>
-[[nodiscard]] inline Array<std::remove_cv_t<typename Values::value_type>>
-array_to_reversed(const Values& values) {
-    Array<std::remove_cv_t<typename Values::value_type>> result;
-    result.reserve(values.size());
-    for (std::size_t index = values.size(); index > 0; --index)
-        result.push_back(values[index - 1]);
-    return result;
+// The callback methods: `callback(element, index)` over the length the call
+// starts with, skipping an index the callback removed. Each element is copied
+// before the call, which may rewrite its slot or resize the array, and the
+// array itself is held, as the callback may reassign what it was read from.
+// `Values` is an array or a typed array, both handles on shared elements.
+
+/** Grows an Array to `count` slots, the new ones empty. */
+template <typename T>
+inline void array_leave_empty(Array<T>& values, std::size_t count, Slot slot = Slot::hole) {
+    if (count <= values.size()) [[likely]]
+        return;
+    if constexpr (std::default_initializable<T>)
+        values.grow_empty(count, slot);
+    else
+        throw std::runtime_error("This Array cannot hold holes: write its elements in order.");
 }
 
-/** `array.with(index, value)`: a fresh copy with one relative index replaced. */
-template <typename Values, typename T>
-[[nodiscard]] inline Array<std::remove_cv_t<typename Values::value_type>>
-array_with(const Values& values, double index, const T& value) {
-    const double length = static_cast<double>(values.size());
-    double relative = std::isnan(index) ? 0.0 : std::trunc(index);
-    if (relative < 0.0)
-        relative += length;
-    if (!(relative >= 0.0 && relative < length))
-        throw NamedError("RangeError", "Invalid index : " + number_to_string(index));
-    Array<std::remove_cv_t<typename Values::value_type>> result(values.begin(), values.end());
-    result[static_cast<std::size_t>(relative)] = value;
-    return result;
+/** `delete values[index]`, of a slot within an Array: it holds no element, and no value. */
+template <typename T> void array_empty_slot(Array<T>& values, std::size_t index) {
+    if constexpr (std::default_initializable<T>) {
+        if (index >= values.size())
+            return;
+        values.require_owned();
+        values[index] = ArrayStorage<T>::empty(Slot::hole);
+        values.set_slots(index, index + 1, Slot::hole);
+    } else
+        throw std::runtime_error("This Array cannot hold holes: write its elements in order.");
 }
 
-/** `reduce`/`reduceRight` without an initial value over an empty array. */
-[[noreturn]] inline void throw_empty_reduce() {
-    throw NamedError("TypeError", "Reduce of empty array with no initial value");
+/** An Array's slot as a callback that takes `undefined` is given it: its element, none where it is empty. */
+template <typename T> struct ElementSlot {
+    const T* element = nullptr;
+    [[nodiscard]] std::optional<T> optional() const {
+        return element ? std::optional<T>(*element) : std::nullopt;
+    }
+    /** The element, where the callback takes no undefined. */
+    [[nodiscard]] const T& present() const {
+        if (!element) [[unlikely]]
+            throw_empty_slot();
+        return *element;
+    }
+    /** The number an operation takes it as: NaN for undefined. */
+    [[nodiscard]] double number() const {
+        return element ? static_cast<double>(*element) : std::numeric_limits<double>::quiet_NaN();
+    }
+};
+/** What a callback of an array's elements is given for each: the element, or its `ElementSlot` where it takes that. */
+template <typename F, typename T>
+using GivenElement =
+    std::conditional_t<std::is_invocable_v<F&, const T&, double>, const T&, ElementSlot<T>>;
+template <typename F, typename T>
+using ElementResult = std::remove_cvref_t<std::invoke_result_t<F&, GivenElement<F, T>, double>>;
+/**
+ * The callback's call for an element, or for none (`undefined`: an empty
+ * slot, one the array has no more), which one taking an element is given as
+ * its type's own absence, and refuses where the type has none.
+ */
+template <typename F, typename T>
+decltype(auto) call_for_element(F& callback, const T* element, double index) {
+    if constexpr (std::is_invocable_v<F&, const T&, double>) {
+        if (!element) [[unlikely]] {
+            if constexpr (std::default_initializable<T> && !default_is_value_v<T>) {
+                const T none = ArrayStorage<T>::empty(Slot::undefined);
+                return callback(none, index);
+            } else
+                throw_empty_slot();
+        }
+        return callback(*element, index);
+    } else
+        return callback(ElementSlot<T>{element}, index);
+}
+
+/**
+ * Calls `visit(element, index)` from `first` on until one answers true;
+ * whether one did. The element is null where the slot holds none: a hole, or
+ * one the array has no more, is visited only where `VisitsHoles` (`find`,
+ * `findIndex`), and passed over elsewhere. `Searches` where `visit` mostly
+ * only reads: its loop then keeps one bound.
+ */
+template <bool VisitsHoles = false, bool Searches = VisitsHoles, typename Values, typename Visit>
+bool array_visit(const Values& values, Visit&& visit, std::size_t first = 0) {
+    using T = typename Values::value_type;
+    const std::size_t length = values.size();
+    for (std::size_t index = first;; ++index) {
+        if (!Searches || index >= std::min(length, detail::filled_size(values))) {
+            if (index >= length)
+                return false;
+            if (!slot_reads(values, index)) [[unlikely]] {
+                if constexpr (!VisitsHoles) {
+                    if (index >= values.size())
+                        return false;
+                    if constexpr (requires { values.slot(index); })
+                        if (values.slot(index) == Slot::hole)
+                            continue;
+                }
+                if (visit(static_cast<T*>(nullptr), static_cast<double>(index)))
+                    return true;
+                continue;
+            }
+        }
+        // NOLINTNEXTLINE(performance-unnecessary-copy-initialization): what `visit` calls may change the array.
+        T element = values[index];
+        if (visit(std::addressof(element), static_cast<double>(index)))
+            return true;
+    }
+}
+
+template <typename Values, typename F> void array_for_each(Values values, F&& callback) {
+    array_visit(values, [&](const auto* element, double index) {
+        call_for_element(callback, element, index);
+        return false;
+    });
+}
+
+template <typename Values, typename F> [[nodiscard]] bool array_some(Values values, F&& callback) {
+    return array_visit<false, true>(values, [&](const auto* element, double index) {
+        return static_cast<bool>(call_for_element(callback, element, index));
+    });
+}
+
+template <typename Values, typename F> [[nodiscard]] bool array_every(Values values, F&& callback) {
+    return !array_visit<false, true>(values, [&](const auto* element, double index) {
+        return !static_cast<bool>(call_for_element(callback, element, index));
+    });
+}
+
+/** `find`: the first element the callback accepts, as `R`, whose default is none. */
+template <typename R, typename T, typename F>
+[[nodiscard]] R array_find(Array<T> values, F&& callback) {
+    R found{};
+    array_visit<true>(values, [&](T* element, double index) {
+        if (!call_for_element(callback, static_cast<const T*>(element), index))
+            return false;
+        if (element)
+            found = R(std::move(*element));
+        return true;
+    });
+    return found;
+}
+
+template <typename T, typename F>
+[[nodiscard]] double array_find_index(Array<T> values, F&& callback) {
+    double found = -1.0;
+    array_visit<true>(values, [&](const T* element, double index) {
+        if (!call_for_element(callback, element, index))
+            return false;
+        found = index;
+        return true;
+    });
+    return found;
+}
+
+/** `filter`, as an `Out` of what `project` makes of each element kept. */
+template <typename Out, typename T, typename Project, typename F>
+[[nodiscard]] Out array_filter(Array<T> values, Project&& project, F&& callback) {
+    Out kept;
+    array_visit(values, [&](T* element, double index) {
+        if (!call_for_element(callback, static_cast<const T*>(element), index))
+            return false;
+        if (element)
+            kept.push_back(project(std::move(*element)));
+        else
+            array_leave_empty(kept, kept.size() + 1, Slot::undefined);
+        return false;
+    });
+    return kept;
+}
+
+/** `map`, of `R` elements, or of what the callback returns: a slot it passes over is a hole of the result. */
+template <typename R = void, typename T, typename F>
+[[nodiscard]] auto array_map(Array<T> values, F&& callback) {
+    using Item =
+        typename std::conditional_t<std::is_void_v<R>, std::type_identity<ElementResult<F, T>>,
+                                    std::type_identity<R>>::type;
+    const std::size_t length = values.size();
+    Array<Item> mapped;
+    mapped.reserve(length);
+    array_visit(values, [&](const T* element, double index) {
+        array_leave_empty(mapped, static_cast<std::size_t>(index));
+        mapped.push_back(call_for_element(callback, element, index));
+        return false;
+    });
+    array_leave_empty(mapped, length);
+    return mapped;
+}
+
+namespace detail {
+/** What a `reduce`'s callback makes of `accumulator` and an element (`call_for_element`). */
+template <typename A, typename T, typename F>
+A accumulated(F& callback, A& accumulator, const T* element, double index) {
+    auto given = [&]<typename Element>(const Element& present, double at)
+        requires std::is_invocable_v<F&, A&&, const Element&, double>
+    { return callback(std::move(accumulator), present, at); };
+    return call_for_element(given, element, index);
+}
+} // namespace detail
+
+/** `reduce(callback, initial)`, from the element at `first`. */
+template <typename A, typename T, typename F>
+[[nodiscard]] A array_reduce(Array<T> values, F&& callback, A accumulator, std::size_t first = 0) {
+    array_visit(
+        values,
+        [&](const T* element, double index) {
+            accumulator = detail::accumulated(callback, accumulator, element, index);
+            return false;
+        },
+        first);
+    return accumulator;
+}
+
+/** `reduce(callback)`: the first element seeds it; an empty array is a TypeError. */
+template <typename A, typename T, typename F>
+[[nodiscard]] A array_reduce_first(Array<T> values, F&& callback) {
+    std::size_t first = 0;
+    while (first < values.size() && values.slot(first) == Slot::hole)
+        ++first;
+    if (first == values.size())
+        throw NamedError("TypeError", "Reduce of empty array with no initial value");
+    return array_reduce(values, std::forward<F>(callback), A(array_item(values, first)), first + 1);
+}
+
+/** `reduceRight(callback, initial)`. */
+template <typename A, typename T, typename F>
+[[nodiscard]] A array_reduce_right(Array<T> values, F&& callback, A accumulator) {
+    for (std::size_t index = values.size(); index-- > 0;) {
+        if (index >= values.size() || values.slot(index) == Slot::hole)
+            continue;
+        const bool held = slot_holds(values, index);
+        const T element = values[index];
+        accumulator =
+            detail::accumulated(callback, accumulator, held ? std::addressof(element) : nullptr,
+                                static_cast<double>(index));
+    }
+    return accumulator;
 }
 
 /**
@@ -6236,6 +6755,12 @@ inline Values& array_fill_range(Values& values, const T& value, double start, do
     if constexpr (requires { values.store(0, value); }) {
         for (std::size_t index = from; index < to; ++index)
             values.store(index, value);
+    } else if constexpr (requires { values.has_empty_slots(); }) {
+        const auto first = values.elements().begin();
+        std::fill(first + static_cast<std::ptrdiff_t>(from),
+                  first + static_cast<std::ptrdiff_t>(to), value);
+        values.set_slots(from, to, Slot::element);
+        values.stored(from, to);
     } else
         std::fill(values.begin() + static_cast<std::ptrdiff_t>(from),
                   values.begin() + static_cast<std::ptrdiff_t>(to), value);
@@ -6264,6 +6789,21 @@ inline Values& array_copy_within(Values& values, double target, double start, do
     const auto count = std::min(final - from, values.size() - to);
     if (count == 0 || from == to)
         return values;
+    if constexpr (requires { values.has_empty_slots(); })
+        if (values.has_empty_slots()) [[unlikely]] {
+            const auto copied =
+                array_slice(values, static_cast<double>(from), static_cast<double>(from + count));
+            for (std::size_t index = 0; index < count; ++index) {
+                const Slot slot = copied.slot(index);
+                if (slot == Slot::hole) {
+                    array_empty_slot(values, to + index);
+                    continue;
+                }
+                values[to + index] = copied[index];
+                values.set_slots(to + index, to + index + 1, slot);
+            }
+            return values;
+        }
     if constexpr (requires {
                       values.byte_offset();
                       values.load(0);
@@ -6276,12 +6816,13 @@ inline Values& array_copy_within(Values& values, double target, double start, do
     } else {
         const auto begin = values.begin();
         const auto offset = [](std::size_t index) { return static_cast<std::ptrdiff_t>(index); };
-        if (to < from) {
+        if (to < from)
             std::copy(begin + offset(from), begin + offset(from + count), begin + offset(to));
-            return values;
-        }
-        std::copy_backward(begin + offset(from), begin + offset(from + count),
-                           begin + offset(to + count));
+        else
+            std::copy_backward(begin + offset(from), begin + offset(from + count),
+                               begin + offset(to + count));
+        if constexpr (requires { values.stored(to, to + count); })
+            values.stored(to, to + count);
     }
     return values;
 }
@@ -6291,27 +6832,52 @@ template <typename Result, typename Values>
     index = std::isnan(index) ? 0.0 : std::trunc(index);
     if (index < 0.0)
         index += static_cast<double>(values.size());
-    if (index < 0.0 || index >= static_cast<double>(values.size()))
+    if (index < 0.0 || index >= static_cast<double>(values.size()) ||
+        !slot_holds(values, static_cast<std::size_t>(index)))
         return {};
     return values[static_cast<std::size_t>(index)];
 }
 
-template <typename Values, typename T>
-[[nodiscard]] inline double array_last_index_of(const Values& values, const T& value, double from) {
-    if (values.empty())
+namespace detail {
+/** The index of the last slot of the first `from + 1` `holds` accepts, or -1. */
+template <typename Holds>
+[[nodiscard]] inline double last_index(std::size_t size, double from, Holds&& holds) {
+    if (size == 0)
         return -1.0;
     from = std::isnan(from) ? 0.0 : std::trunc(from);
     if (from < 0.0)
-        from += static_cast<double>(values.size());
+        from += static_cast<double>(size);
     if (from < 0.0)
         return -1.0;
-    const auto start =
-        static_cast<std::size_t>(std::min(from, static_cast<double>(values.size() - 1)));
-    for (auto remaining = start + 1; remaining > 0; --remaining) {
-        if (values[remaining - 1] == value)
+    const auto start = static_cast<std::size_t>(std::min(from, static_cast<double>(size - 1)));
+    for (auto remaining = start + 1; remaining > 0; --remaining)
+        if (holds(remaining - 1))
             return static_cast<double>(remaining - 1);
-    }
     return -1.0;
+}
+} // namespace detail
+
+template <typename Values>
+[[nodiscard]] inline double
+array_last_index_of(const Values& values, const typename Values::value_type& value,
+                    double from = std::numeric_limits<double>::infinity()) {
+    return detail::last_index(values.size(), from, [&](std::size_t index) {
+        return values[index] == value && slot_holds(values, index);
+    });
+}
+
+/** `array_last_index_of` a value that may be undefined, which an undefined slot is and a hole is not. */
+template <typename T>
+[[nodiscard]] inline double
+array_last_index_of(const Array<T>& values, const std::optional<T>& value,
+                    double from = std::numeric_limits<double>::infinity()) {
+    if (value)
+        return array_last_index_of(values, *value, from);
+    if (!values.has_empty_slots())
+        return -1.0;
+    return detail::last_index(values.size(), from, [&](std::size_t index) {
+        return values.slot(index) == Slot::undefined;
+    });
 }
 
 template <typename Values, typename T>
@@ -6328,12 +6894,19 @@ inline Array<T> array_splice_insertions(Array<T>& values, double start, double c
     count = std::isnan(count) ? 0.0 : std::max(0.0, std::trunc(count));
     const auto removed =
         static_cast<std::size_t>(std::min(count, static_cast<double>(values.size() - first)));
-    const auto begin = values.begin() + static_cast<std::ptrdiff_t>(first);
-    const auto end = begin + static_cast<std::ptrdiff_t>(removed);
-    Array<T> result(begin, end);
-    values.erase(begin, end);
-    values.insert(values.begin() + static_cast<std::ptrdiff_t>(first), inserted.begin(),
-                  inserted.end());
+    auto result =
+        array_slice(values, static_cast<double>(first), static_cast<double>(first + removed));
+    const auto begin = values.elements().begin() + static_cast<std::ptrdiff_t>(first);
+    values.erase(begin, begin + static_cast<std::ptrdiff_t>(removed));
+    const auto place = values.elements().begin() + static_cast<std::ptrdiff_t>(first);
+    if constexpr (requires { inserted.has_empty_slots(); }) {
+        const auto& items = inserted.elements();
+        values.insert(place, items.begin(), items.end());
+        if (inserted.has_empty_slots()) [[unlikely]]
+            for (std::size_t index = 0; index < items.size(); ++index)
+                values.set_slots(first + index, first + index + 1, inserted.slot(index));
+    } else
+        values.insert(place, inserted.begin(), inserted.end());
     return result;
 }
 
@@ -6348,24 +6921,21 @@ inline Array<T> array_splice(Array<T>& values, double start, double count,
                              const Array<T>& inserted) {
     // Expanded arguments have their values before the receiver is modified.
     if (values == inserted) {
-        const Array<T> copy(inserted.begin(), inserted.end());
+        Array<T> copy;
+        copy.append_range(inserted);
         return array_splice_insertions(values, start, count, copy);
     }
     return array_splice_insertions(values, start, count, inserted);
 }
 
-// `new Array<T>(count).fill(value)`.
+/** The length of `Array.from({ length })`: ToLength of `count`, a RangeError past an array's. */
 [[nodiscard]] inline std::size_t array_from_length(double count) {
     if (std::isnan(count) || count <= 0.0)
         return 0;
     count = std::trunc(count);
     if (count > 4294967295.0)
-        throw std::runtime_error("Array.from length out of range.");
+        throw NamedError("RangeError", "Invalid array length");
     return static_cast<std::size_t>(count);
-}
-
-template <typename T> [[nodiscard]] inline Array<T> array_filled(double count, const T& value) {
-    return Array<T>(static_cast<std::size_t>(count), value);
 }
 
 [[nodiscard]] inline std::size_t array_index(double index) {
@@ -6376,6 +6946,41 @@ template <typename T> [[nodiscard]] inline Array<T> array_filled(double count, c
     // SIZE_MAX sentinel, which every internal range check rejects.
     return index >= 0.0 && index < 18446744073709551616.0 ? static_cast<std::size_t>(index)
                                                           : std::numeric_limits<std::size_t>::max();
+}
+
+namespace detail {
+/** `array_element_write` past the filled slots: off the path of an overwrite. */
+template <typename T>
+BBLITE_NOINLINE decltype(auto) late_element_write(Array<T>& target, double index) {
+    if (const auto position = try_array_index(4294967295u, index)) {
+        if constexpr (std::default_initializable<T>)
+            if (*position == target.size() && !target.has_empty_slots()) [[likely]] {
+                target.push_back(T());
+                return target.back();
+            }
+        return array_index_write(target, *position);
+    }
+    throw std::runtime_error("Array index write out of range: " + number_to_string(index) + ".");
+}
+} // namespace detail
+
+/**
+ * The slot `array[index] = value` writes (`array_index_write`), of an index nothing proved. A
+ * key that is no array index names a property, which an array of native elements has no place
+ * for: it throws.
+ */
+template <typename T>
+[[nodiscard]] inline decltype(auto) array_element_write(Array<T>& target, double index) {
+    if constexpr (std::default_initializable<T>) {
+        target.require_owned();
+        if (const auto position = try_array_index(target.filled_size(), index)) [[likely]]
+            return target[*position];
+        // The next one, of an array filled in order.
+        if (const std::size_t next = target.filled_size();
+            index == static_cast<double>(next) && target.fill_next())
+            return target[next];
+    }
+    return detail::late_element_write(target, index);
 }
 
 // `array.splice(index, 1)` — remove one element and shift the tail down,
@@ -6400,7 +7005,14 @@ template <typename Values> inline void array_splice_one(Values& values, double i
     return array_index(count);
 }
 
-// Length writes keep the dense-array contract; sparse growth needs slot presence.
+/** `new Array(count)` as `Values`, whose every slot is a hole. */
+template <typename Values> [[nodiscard]] inline Values array_of_holes(double count) {
+    Values made;
+    made.grow_empty(array_length_value(count));
+    return made;
+}
+
+// A length write in place of removals: one that grows the array is refused.
 template <typename T> inline void array_truncate(Array<T>& values, double count) {
     const auto size = array_length_value(count);
     if (size > values.size()) [[unlikely]] {
@@ -6409,23 +7021,13 @@ template <typename T> inline void array_truncate(Array<T>& values, double count)
     values.resize(size);
 }
 
-// A length write to an array whose element can never be absent: growth
-// fills the new slots with the element's default, which no read can tell
-// from a hole because the element type has no way to name one.
+/** A length write: growth leaves holes. */
 template <typename T> inline void array_set_length(Array<T>& values, double count) {
-    values.resize(array_length_value(count));
-}
-
-// A length write the following fill loop makes unobservable: the loop
-// writes every slot from `start` before anything reads one, so the new
-// slots only need a value to hold. Slots between the old end and a later
-// `start` would stay holes, which this storage cannot represent.
-template <typename T> inline void array_grow_filled(Array<T>& values, double count, double start) {
     const auto size = array_length_value(count);
-    if (size > values.size() && !(start <= static_cast<double>(values.size()))) [[unlikely]] {
-        throw std::runtime_error("Array length growth leaves holes before its fill loop.");
-    }
-    values.resize(size);
+    if (size > values.size())
+        array_leave_empty(values, size);
+    else
+        values.resize(size);
 }
 
 // An accessor's getter returns the array by handle: the copy shares the
@@ -6435,9 +7037,6 @@ template <typename T> inline void array_truncate(Array<T>&& values, double count
 }
 template <typename T> inline void array_set_length(Array<T>&& values, double count) {
     array_set_length(values, count);
-}
-template <typename T> inline void array_grow_filled(Array<T>&& values, double count, double start) {
-    array_grow_filled(values, count, start);
 }
 
 template <typename T> [[nodiscard]] inline bool array_has_index(const T& values, double index) {
@@ -6452,6 +7051,19 @@ template <typename T> [[nodiscard]] inline bool array_has_index(const T& values,
  */
 [[nodiscard]] inline std::size_t accepted_index(double index) {
     return static_cast<std::size_t>(static_cast<std::int64_t>(index));
+}
+
+/** Whether `values[index]` is an element: `array_has_index`, of a slot that holds one. */
+template <typename T> [[nodiscard]] inline bool array_holds(const T& values, double index) {
+    if (try_array_index(detail::filled_size(values), index)) [[likely]]
+        return true;
+    if constexpr (requires { values.elements().late_element(0); }) {
+        if (values.has_empty_slots()) [[unlikely]] {
+            const auto position = try_array_index(values.size(), index);
+            return position && values.elements().late_element(*position);
+        }
+    }
+    return false;
 }
 
 /** A numeric array read: an absent element is `undefined`, NaN as a number. */
@@ -6514,6 +7126,11 @@ template <typename T, std::size_t N>
                              number_to_string(index) + " is out of bounds for length " +
                              number_to_string(static_cast<double>(size)) + ".");
 }
+[[noreturn]] BBLITE_NOINLINE inline void throw_slot_error(const char* site, double index) {
+    throw std::runtime_error(std::string(site) + ": array read index " + number_to_string(index) +
+                             " is a hole: it is undefined, which the array's element type does "
+                             "not hold.");
+}
 
 /**
  * A runtime index read the compiler could not prove in bounds.
@@ -6529,7 +7146,9 @@ template <typename T, std::size_t N>
  */
 template <typename Values>
 [[nodiscard]] inline auto& array_index_checked(Values& values, double index, const char* site) {
-    if (!array_has_index(values, index)) [[unlikely]] {
+    if (!array_holds(values, index)) [[unlikely]] {
+        if (array_has_index(values, index))
+            throw_slot_error(site, index);
         throw_index_error(site, "read", index, values.size());
     }
     return values[accepted_index(index)];
@@ -6548,13 +7167,25 @@ template <typename T>
 }
 template <typename T>
 [[nodiscard]] inline T array_index_checked(Array<T>&& values, double index, const char* site) {
-    if (!array_has_index(values, index))
-        throw_index_error(site, "read", index, values.size());
-    return values[accepted_index(index)];
+    return array_index_checked(values, index, site);
 }
 template <typename T>
 [[nodiscard]] inline T array_index_checked(TypedArray<T>& values, double index, const char* site) {
     return array_index_checked(std::as_const(values), index, site);
+}
+
+/** `values[index] = next(values[index])` of an array of numbers, `next` changing no array: its slot found once. */
+template <typename Next>
+inline void array_element_update(Array<double>& values, double index, Next&& next) {
+    if (const auto position = try_array_index(values.filled_size(), index)) [[likely]] {
+        double& number = values[*position];
+        number = next(number);
+    } else {
+        // An empty slot holds NaN, what the undefined of one past the end is to an operator too.
+        const auto late = try_array_index(values.size(), index);
+        const double number = late ? values[*late] : std::numeric_limits<double>::quiet_NaN();
+        detail::late_element_write(values, index) = next(number);
+    }
 }
 
 /** `array_index_checked` of the array or typed array of numbers a variant holds. */
@@ -6585,7 +7216,7 @@ inline void number_index_write(std::variant<Containers...>& values, double index
             if constexpr (requires { held.store(std::size_t{}, {}); })
                 typed_array_write(held, index, value);
             else
-                array_index_write(held, array_index(index)) = value;
+                array_element_write(held, index) = value;
         },
         values);
 }
@@ -6616,41 +7247,6 @@ array_store_checked(TypedArray<T>& values, double index, const char* site) {
         throw_index_error(site, "write", index, values.size());
     return values.slot(accepted_index(index));
 }
-/** `array_store_checked` for a store that cannot replace or release the owner. */
-template <typename Values>
-[[nodiscard]] inline BorrowedTypedArraySlot<Values>
-array_store_borrowed(Values& values, double index, const char* site) {
-    if (!array_has_index(values, index))
-        throw_index_error(site, "write", index, values.size());
-    return {values, accepted_index(index)};
-}
-
-/**
- * The growing store for an unproven Array index: a write past the end
- * extends the array with default-valued holes exactly as
- * `array_index_write` does, so only an index no JavaScript array could
- * hold (negative, fractional, non-finite, or 2^32-1 and up — where
- * JavaScript stores a plain property instead of an element) refuses.
- */
-template <typename T>
-[[nodiscard]] inline decltype(auto) array_index_write_checked(Array<T>& values, double index,
-                                                              const char* site) {
-    if (!(index >= 0.0 && std::floor(index) == index && index < 4294967295.0)) [[unlikely]] {
-        throw_index_error(site, "write", index, values.size());
-    }
-    return array_index_write(values, static_cast<std::size_t>(index));
-}
-// An accessor's array handle shares the storage the element write changes.
-template <typename T>
-[[nodiscard]] inline decltype(auto) array_index_write_checked(Array<T>&& values, double index,
-                                                              const char* site) {
-    return array_index_write_checked(values, index, site);
-}
-
-// JavaScript `%` (remainder keeps the dividend sign, like std::fmod).
-[[nodiscard]] inline double remainder_js(double left, double right) {
-    return std::fmod(left, right);
-}
 
 // JavaScript `**`: a NaN exponent, or a base of magnitude 1 under an infinite
 // exponent, is NaN where C pow answers 1.
@@ -6660,23 +7256,11 @@ template <typename T>
     return std::pow(base, exponent);
 }
 
-// Numeric `a || b`: 0 and NaN fall through to the fallback.
-[[nodiscard]] inline double or_number(double value, double fallback) {
-    return (value != 0.0 && !std::isnan(value)) ? value : fallback;
-}
-
 [[nodiscard]] inline bool number_truthy(double value) { return value != 0.0 && !std::isnan(value); }
 
-// Test the contained value without evaluating an optional-producing call twice.
-template <typename T> [[nodiscard]] bool nullable_truthy(const Nullable<T>& value) {
-    if (!value.has_value())
-        return false;
-    if constexpr (std::is_same_v<T, std::string>)
-        return !value.value().empty();
-    else if constexpr (std::is_arithmetic_v<T>) {
-        return number_truthy(static_cast<double>(value.value()));
-    } else
-        return true; // Present JavaScript objects are truthy, including empty containers.
+/** Numeric `value || other`: 0 and NaN give `other`. */
+[[nodiscard]] inline double number_or(double value, double other) {
+    return number_truthy(value) ? value : other;
 }
 
 // JavaScript typed arrays reached by the compiled subset.
@@ -7055,36 +7639,12 @@ double atomics_compare_exchange(Values values, double index, double expected, do
     return *length;
 }
 
-[[nodiscard]] inline U8Array u8_array_sized(double count) {
-    return U8Array(typed_array_length(count));
-}
-
 [[nodiscard]] inline F32Array f32_array_sized(double count) {
     return F32Array(typed_array_length(count), 0.0f);
 }
 
-[[nodiscard]] inline F64Array f64_array_sized(double count) {
-    return F64Array(typed_array_length(count), 0.0);
-}
-
-[[nodiscard]] inline U16Array u16_array_sized(double count) {
-    return U16Array(typed_array_length(count), 0u);
-}
-
-[[nodiscard]] inline I16Array i16_array_sized(double count) {
-    return I16Array(typed_array_length(count), 0);
-}
-
-[[nodiscard]] inline I8Array i8_array_sized(double count) {
-    return I8Array(typed_array_length(count), 0);
-}
-
 [[nodiscard]] inline U32Array u32_array_sized(double count) {
     return U32Array(typed_array_length(count), 0u);
-}
-
-[[nodiscard]] inline I32Array i32_array_sized(double count) {
-    return I32Array(typed_array_length(count), 0);
 }
 
 [[nodiscard]] inline U8CArray u8c_array_sized(double count) {
@@ -7109,29 +7669,9 @@ template <typename Output, typename Values, typename Convert>
     }
 }
 
-template <typename Values> [[nodiscard]] inline U8Array u8_array_from(const Values& values) {
-    return typed_array_from_values<U8Array>(values, to_uint8);
-}
-
-template <typename Values> [[nodiscard]] inline U16Array u16_array_from(const Values& values) {
-    return typed_array_from_values<U16Array>(values, to_uint16);
-}
-
-template <typename Values> [[nodiscard]] inline I16Array i16_array_from(const Values& values) {
-    return typed_array_from_values<I16Array>(values, to_int16);
-}
-
-template <typename Values> [[nodiscard]] inline I8Array i8_array_from(const Values& values) {
-    return typed_array_from_values<I8Array>(values, to_int8);
-}
-
 template <typename Values> [[nodiscard]] inline F32Array f32_array_from(const Values& values) {
     return typed_array_from_values<F32Array>(
         values, [](double value) { return static_cast<float>(value); });
-}
-
-template <typename Values> [[nodiscard]] inline F64Array f64_array_from(const Values& values) {
-    return typed_array_from_values<F64Array>(values, [](double value) { return value; });
 }
 
 template <typename Values> [[nodiscard]] inline U32Array u32_array_from(const Values& values) {
@@ -7140,10 +7680,6 @@ template <typename Values> [[nodiscard]] inline U32Array u32_array_from(const Va
 
 template <typename Values> [[nodiscard]] inline I32Array i32_array_from(const Values& values) {
     return typed_array_from_values<I32Array>(values, to_int32);
-}
-
-template <typename Values> [[nodiscard]] inline U8CArray u8c_array_from(const Values& values) {
-    return typed_array_from_values<U8CArray>(values, to_uint8_clamp);
 }
 
 /**
@@ -7202,32 +7738,14 @@ template <typename Values>
     return TypedArrayNumbers<Values>(values);
 }
 
-/**
- * The typed array a `map`, `filter` or `from(source, mapper)` builds: each
- * `push_back` stores the next number as an element store converts it, into
- * storage reserved at the final length when the walk knows it.
- */
-template <typename Values> class TypedArrayFill {
-public:
-    using value_type = double;
-    void reserve(std::size_t count) { elements_.reserve(count); }
-    void push_back(double value) { elements_.push_back(numeric_store_value<Element>(value)); }
-    [[nodiscard]] Values take() {
-        if constexpr (std::is_same_v<Values, U8Array>)
-            return U8Array(ArrayBuffer(std::move(elements_)));
-        else
-            return Values(std::move(elements_));
-    }
-
-private:
-    using Element = typename Values::value_type;
-    std::vector<Element> elements_;
-};
-
 /** The elements as an owned list of numbers: the list a comparator sort orders. */
 template <typename Values>
-[[nodiscard]] inline Array<double> typed_array_number_list(const Values& values) {
-    return array_from_iterable<double>(typed_array_numbers(values));
+[[nodiscard]] inline std::vector<double> typed_array_number_list(const Values& values) {
+    std::vector<double> numbers;
+    numbers.reserve(values.size());
+    for (const double number : typed_array_numbers(values))
+        numbers.push_back(number);
+    return numbers;
 }
 
 /** Writes back a list read from the same array, so every number converts exactly. */
@@ -7295,8 +7813,9 @@ inline void typed_array_set(U8Array target, const U8Array& source, double offset
 }
 
 /** The same `set`, over the owned storage a lowered pinned body keeps a typed array in. */
-template <typename T>
-inline void typed_array_set(std::vector<T>& target, const std::vector<T>& source, double offset) {
+template <typename Storage>
+    requires(!requires(const Storage& view) { view.buffer(); })
+inline void typed_array_set(Storage& target, const Storage& source, double offset) {
     const auto start = typed_array_set_start(target.size(), source.size(), offset);
     std::copy(source.begin(), source.end(), target.begin() + static_cast<std::ptrdiff_t>(start));
 }

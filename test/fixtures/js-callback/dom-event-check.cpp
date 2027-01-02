@@ -154,14 +154,24 @@ void cancellation() {
         require(!event.dom->passive_listener, "passive state restored after exception");
         ++later;
     });
-    failures.dispatch(pointer(), [&](Registry::Callback& callback, const Event& event) {
-        try {
-            callback(event);
-        } catch (const std::runtime_error&) {
-            ++reported;
-        }
+#if BBLITE_WORKERS
+    bbl::pal::EventLoop loop;
+    loop.on_error([&](std::exception_ptr) { ++reported; });
+    loop.run([&] {
+        failures.dispatch(pointer());
+        loop.close();
     });
     require(reported == 1 && later == 1, "owning realm reports individual callback errors");
+#else
+    try {
+        failures.dispatch(pointer());
+    } catch (const std::runtime_error&) {
+        ++reported;
+    }
+    failures.remove(child, "pointermove", 1);
+    failures.dispatch(pointer());
+    require(reported == 1 && later == 1, "a callback error ends its dispatch");
+#endif
 }
 
 void keyboard() {

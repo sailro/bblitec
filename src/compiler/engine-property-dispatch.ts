@@ -9,15 +9,26 @@
  */
 import { stringLiteral } from "../cpp-literals.js";
 import {
+    CLUSTERED_CONTAINER_FIELDS,
+    CLUSTERED_LIGHT_FIELDS,
+    CLUSTERED_LIGHT_LISTS,
+    lightProperties,
+    lightSetter,
     materialRecordField,
-    materialRecordProperties,
     materialSourceStoreCpp,
+    type MaterialRecordField,
 } from "./assignments.js";
+import { recordFieldRow, RENDER_TARGET_READS } from "./properties.js";
+import { lightKindFacts, lightKinds, type LightKind } from "./types.js";
 import {
     UI_CHILD_COLLECTIONS,
+    UI_LAYOUT_EXTENTS,
+    UI_LINK_TAGS,
     UI_REFLECTED_ATTRIBUTES,
     UI_TREE_READS,
     uiInputModeCpp,
+    uiLayoutExtentCpp,
+    uiTreeReadCpp,
 } from "./ui-operations.js";
 
 /** The generated C++20 detail header carrying dynamic property dispatchers. */
@@ -72,168 +83,248 @@ const UI_STRING_REFLECTED_KEYS: readonly string[] = [
     "className",
     "title",
     "placeholder",
-    "src",
-    "href",
     "alt",
     "name",
 ];
 
-/** Dynamic views share the material writer's source double and render lane. */
-function materialSourceProperties(): DynamicPropertyEntry[] {
-    const properties: DynamicPropertyEntry[] = [];
-    for (const name of materialRecordProperties()) {
-        const field = materialRecordField(name);
-        if (
-            !field?.source ||
-            field.value !== "number" ||
-            typeof field.field !== "string"
-        )
-            continue;
-        const source = `rec.${field.source}`;
-        const present = { when: `${source}.has_value()` };
-        properties.push({
-            keys: [name],
-            get: `${source} ? Value(*${source}) : Value()`,
-            set: [
-                materialSourceStoreCpp(
-                    "rec",
-                    field.field,
-                    field.source,
-                    "unbox<double>(value)",
-                ),
-                "++rec.ubo_version;",
-            ],
-            has: present,
-            inKeys: present,
-        });
-    }
-    return properties;
+/**
+ * The URL attributes, each with the elements whose member resolves it against the document's URL
+ * (`element_url`): another element has no such member.
+ */
+const UI_URL_KEYS: readonly (readonly [
+    property: string,
+    tags: readonly string[],
+])[] = [
+    ["href", UI_LINK_TAGS],
+    [
+        "src",
+        [
+            "img",
+            "video",
+            "audio",
+            "source",
+            "track",
+            "script",
+            "iframe",
+            "embed",
+            "input",
+        ],
+    ],
+];
+
+/** The C++ test of a record being of `family`, whose members alone it has. */
+function materialFamilyCpp(family: MaterialRecordField["family"]): string {
+    if (family === "any") return "true";
+    return (family === "standard-or-pbr" ? ["standard", "pbr"] : [family])
+        .map((name) => `material_family_name(rec) == ${stringLiteral(name)}`)
+        .join(" || ");
 }
 
+/**
+ * A family's member: another family's material has no such property, so it
+ * reads `undefined` and its write refuses.
+ */
+function familyProperty(
+    family: MaterialRecordField["family"],
+    entry: DynamicPropertyEntry & { readonly get: string },
+): DynamicPropertyEntry {
+    return family === "any"
+        ? entry
+        : memberWhen(materialFamilyCpp(family), entry);
+}
+
+/**
+ * A member only the records `held` (a C++ test) have: another reads
+ * `undefined`. Its write refuses on the ones `stored` leaves out.
+ */
+function memberWhen(
+    held: string,
+    entry: DynamicPropertyEntry & { readonly get: string },
+    stored = held,
+): DynamicPropertyEntry {
+    const gate = (
+        when: DynamicPropertyEntry["has"] | DynamicPropertyEntry["inKeys"],
+    ): { readonly when: string } => ({
+        when: typeof when === "object" ? `(${held}) && ${when.when}` : held,
+    });
+    return {
+        ...entry,
+        get: `(${held}) ? ${entry.get} : Value()`,
+        ...(entry.set
+            ? { set: [`if (!(${stored}))`, "    return false;", ...entry.set] }
+            : {}),
+        has: gate(entry.has),
+        inKeys: gate(entry.inKeys),
+    };
+}
+
+/** The record fields a typed store writes (`materialRecordField`) that a value held dynamically reaches too. */
+const MATERIAL_RECORD_PROPERTIES: readonly string[] = [
+    "name",
+    "alpha",
+    "environmentIntensity",
+];
+
+/** Each of `MATERIAL_RECORD_PROPERTIES`, of the family and in the field its typed store writes. */
+function materialRecordFieldProperties(): DynamicPropertyEntry[] {
+    return MATERIAL_RECORD_PROPERTIES.map((name) => {
+        const found = materialRecordField(name);
+        if (
+            !found ||
+            typeof found.field !== "string" ||
+            (found.value !== "number" && found.value !== "string")
+        )
+            throw new Error(
+                `The material property ${name} has no number or string record field.`,
+            );
+        const field = `rec.${found.field}`;
+        if (found.value === "string")
+            return familyProperty(found.family, {
+                keys: [name],
+                get: `Value(${field})`,
+                set: [`${field} = to_string(value);`],
+                has: "always",
+                inKeys: "always",
+            });
+        if (found.source) {
+            const source = `rec.${found.source}`;
+            const present = { when: `${source}.has_value()` };
+            return familyProperty(found.family, {
+                keys: [name],
+                get: `${source} ? Value(*${source}) : Value()`,
+                set: [
+                    materialSourceStoreCpp(
+                        "rec",
+                        found.field,
+                        found.source,
+                        "unbox<double>(value)",
+                    ),
+                    "++rec.ubo_version;",
+                ],
+                has: present,
+                inKeys: present,
+            });
+        }
+        return familyProperty(found.family, {
+            keys: [name],
+            get: `Value(${field})`,
+            set: [
+                found.precision === "float"
+                    ? `${field} = static_cast<float>(to_number(value));`
+                    : `${field} = to_number(value);`,
+                "++rec.ubo_version;",
+            ],
+            has: "always",
+            inKeys: "always",
+        });
+    });
+}
+
+const ALPHA_CUTOFF_HELD = `${materialFamilyCpp("standard")} || rec.undrawn_alpha_cutoff.has_value()`;
+
 const MATERIAL_PROPERTIES: readonly DynamicPropertyEntry[] = [
-    ...materialSourceProperties(),
-    {
-        keys: ["name"],
-        get: "Value(rec.name)",
-        set: ["rec.name = to_string(value);"],
-        has: "always",
-        inKeys: "always",
-    },
-    {
+    ...materialRecordFieldProperties(),
+    familyProperty("pbr", {
         keys: ["baseColorFactor"],
-        getBody: [
-            "if (rec.source_base_color_factor && rec.source_base_color_factor->size() >= 4) {",
-            "    const auto& f = *rec.source_base_color_factor;",
-            "    return make_array({Value(f[0]), Value(f[1]), Value(f[2]), Value(f[3])});",
-            "}",
-            "return make_array({Value(static_cast<double>(rec.base_color_factor.r)),",
-            "                   Value(static_cast<double>(rec.base_color_factor.g)),",
-            "                   Value(static_cast<double>(rec.base_color_factor.b)),",
-            "                   Value(static_cast<double>(rec.base_color_factor.a))});",
-        ],
+        get: "material_base_color_factor_value(rec)",
         set: [
-            "if (!is_nullish(value)) {",
-            "    const auto lanes = tuple_numbers(value, 4);",
-            "    rec.base_color_factor =",
-            "        Color4{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),",
-            "               static_cast<float>(lanes[2]), static_cast<float>(lanes[3])};",
-            "    rec.source_base_color_factor = std::make_shared<std::vector<double>>(",
-            "        std::initializer_list<double>{lanes[0], lanes[1], lanes[2], lanes[3]});",
-            "    rec.base_color_factor_written = true;",
-            "    ++rec.ubo_version;",
-            "}",
-        ],
-        has: "always",
-        inKeys: "always",
-    },
-    {
-        keys: ["alphaBlend"],
-        get: "Value(rec.alpha_mode == MaterialAlphaMode::blend)",
-        set: [
-            "rec.alpha_mode = truthy(value)          ? MaterialAlphaMode::blend",
-            "                 : rec.has_alpha_cutoff ? MaterialAlphaMode::mask",
-            "                                        : MaterialAlphaMode::opaque;",
-        ],
-        has: "always",
-        inKeys: "always",
-    },
-    {
-        keys: ["alpha"],
-        get: "Value(static_cast<double>(rec.alpha))",
-        set: [
-            "rec.alpha = static_cast<float>(to_number(value));",
+            "if (is_nullish(value))",
+            "    return false;",
+            "const auto lanes = tuple_numbers(value, 4);",
+            "rec.base_color_factor =",
+            "    Color4{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),",
+            "           static_cast<float>(lanes[2]), static_cast<float>(lanes[3])};",
+            "rec.source_base_color_factor = std::make_shared<bbl::js::NumberStorage>(",
+            "    std::initializer_list<double>{lanes[0], lanes[1], lanes[2], lanes[3]});",
+            "rec.base_color_factor_written = true;",
             "++rec.ubo_version;",
         ],
         has: "always",
         inKeys: "always",
-    },
-    {
+    }),
+    familyProperty("pbr", {
+        keys: ["alphaBlend"],
+        get: "Value(rec.alpha_mode == MaterialAlphaMode::blend)",
+        set: ["set_pbr_alpha_blend(engine, handle, truthy(value));"],
+        has: "always",
+        inKeys: "always",
+    }),
+    familyProperty("pbr", {
         keys: ["doubleSided"],
-        get: "Value(rec.double_sided)",
+        get: "rec.source_double_sided ? Value(*rec.source_double_sided) : Value()",
         set: [
             "rec.double_sided = truthy(value);",
             "rec.source_double_sided = rec.double_sided;",
         ],
-        has: "always",
-        inKeys: "always",
-    },
+        has: { when: "rec.source_double_sided.has_value()" },
+        inKeys: { when: "rec.source_double_sided.has_value()" },
+    }),
+    // Standard's own field. No other family's shader reads an
+    // `alphaCutOff`, a property of the object alone there.
     {
-        keys: ["type"],
-        get: 'Value(std::string(rec.shader_material ? "shader" : rec.standard_material ? "standard" : "pbr"))',
-        has: "always",
-    },
-    {
-        keys: ["baseColorTexture"],
-        get: "rec.source_albedo_texture ? box_engine(*rec.source_albedo_texture) : Value()",
+        keys: ["alphaCutOff"],
+        get:
+            `${materialFamilyCpp("standard")} ? Value(static_cast<double>(rec.alpha_cutoff)) : ` +
+            "rec.undrawn_alpha_cutoff ? Value(*rec.undrawn_alpha_cutoff) : Value()",
         set: [
-            "if (is_nullish(value)) {",
-            "    rec.source_albedo_texture.reset();",
-            "    rec.has_public_base_color_texture = false;",
-            "} else if (const auto tex = engine_handle_if<StoredTexture>(value)) {",
-            "    rec.source_albedo_texture = *tex;",
-            "    rec.has_public_base_color_texture = true;",
+            'if (type_of(value) != "number")',
+            "    return false;",
+            `if (${materialFamilyCpp("standard")}) {`,
+            "    rec.alpha_cutoff = static_cast<float>(to_number(value));",
+            "    ++rec.ubo_version;",
+            "} else {",
+            "    rec.undrawn_alpha_cutoff = to_number(value);",
             "}",
         ],
-        has: { when: "rec.source_albedo_texture.has_value()" },
-        inKeys: { when: "rec.source_albedo_texture.has_value()" },
+        has: { when: ALPHA_CUTOFF_HELD },
+        inKeys: { when: ALPHA_CUTOFF_HELD },
     },
-    {
+    // The slot the typed store fills. Clearing one a material draws has no
+    // typed form.
+    familyProperty("pbr", {
+        keys: ["baseColorTexture"],
+        get: "rec.has_public_base_color_texture ? box_engine(material_source_texture(engine, handle, MaterialTextureSlot::base_color)) : Value()",
+        set: [
+            "if (is_nullish(value))",
+            "    return !rec.has_public_base_color_texture;",
+            "const auto texture = engine_handle_if<StoredTexture>(value);",
+            "if (!texture)",
+            "    return false;",
+            "set_pbr_texture(engine, handle, MaterialTextureSlot::base_color, *texture);",
+        ],
+        has: { when: "rec.has_public_base_color_texture" },
+        inKeys: { when: "rec.has_public_base_color_texture" },
+    }),
+    // Its presence composes the variant generation built: only the texture
+    // it already holds is stored.
+    familyProperty("pbr", {
         keys: ["emissiveTexture"],
         get: "rec.source_emissive_texture ? box_engine(*rec.source_emissive_texture) : Value()",
         set: [
-            "if (is_nullish(value)) {",
-            "    rec.source_emissive_texture.reset();",
-            "} else if (const auto tex = engine_handle_if<StoredTexture>(value)) {",
-            "    rec.source_emissive_texture = *tex;",
-            "}",
+            "if (is_nullish(value))",
+            "    return !rec.source_emissive_texture.has_value();",
+            "const auto texture = engine_handle_if<StoredTexture>(value);",
+            "if (!texture || rec.source_emissive_texture != *texture)",
+            "    return false;",
         ],
         has: { when: "rec.source_emissive_texture.has_value()" },
         inKeys: { when: "rec.source_emissive_texture.has_value()" },
-    },
-    {
-        keys: ["alphaCutOff"],
-        get: "rec.has_alpha_cutoff ? Value(static_cast<double>(rec.alpha_cutoff)) : Value()",
-        set: [
-            "if (is_nullish(value)) {",
-            "    rec.has_alpha_cutoff = false;",
-            "    if (rec.alpha_mode == MaterialAlphaMode::mask)",
-            "        rec.alpha_mode = MaterialAlphaMode::opaque;",
-            "} else {",
-            "    rec.has_alpha_cutoff = true;",
-            "    rec.alpha_cutoff = static_cast<float>(to_number(value));",
-            "    if (rec.alpha_mode == MaterialAlphaMode::opaque)",
-            "        rec.alpha_mode = MaterialAlphaMode::mask;",
-            "}",
-            "++rec.ubo_version;",
-        ],
-        has: { when: "rec.has_alpha_cutoff" },
-        inKeys: { when: "rec.has_alpha_cutoff" },
-    },
+    }),
+    // A plugin's WGSL is composed at generation: a list stored here is the
+    // material's to read, and its draw refuses (`require_composed_plugins`).
     {
         keys: ["plugins"],
-        get: "Value()",
-        set: [],
-        has: "never",
+        get: "material_plugins_value(engine, handle)",
+        set: [
+            "if (rec.plugin_signature_index != 0)",
+            "    return false;",
+            "rec.uncomposed_plugins = is_nullish(value) ? nullptr : std::make_shared<const Value>(value);",
+        ],
+        has: {
+            when: "rec.plugin_signature_index != 0 || rec.uncomposed_plugins != nullptr",
+        },
+        // A copy of the material (`{ ...material }`) keeps its composed list.
+        inKeys: { when: "rec.uncomposed_plugins != nullptr" },
     },
 ];
 
@@ -254,9 +345,96 @@ const THIN_INSTANCE_POOL_PROPERTIES: readonly DynamicPropertyEntry[] = [
     },
     { keys: ["count"], get: "Value(pool.count)", has: "always" },
     { keys: ["_capacity"], get: "Value(pool.capacity)", has: "always" },
+    ...(
+        [
+            ["_version", "version"],
+            ["_dirtyMin", "dirty_min"],
+            ["_dirtyMax", "dirty_max"],
+        ] as const
+    ).map(([key, field]): DynamicPropertyEntry => ({
+        keys: [key],
+        get: `Value(pool.${field})`,
+        set: [`pool.${field} = to_number(value);`],
+        has: "always",
+    })),
+    // Null until the renderer makes the buffer; `GPUQueue.writeBuffer` takes it.
+    ...(
+        [
+            ["_gpuBuffer", "gpu_buffer"],
+            ["_colorGpuBuffer", "color_gpu_buffer"],
+        ] as const
+    ).map(([key, field]): DynamicPropertyEntry => ({
+        keys: [key],
+        get: `pool.${field} ? box_engine(pool.${field}) : Value(Null{})`,
+        has: "always",
+    })),
+];
+
+/** The body reading a method of a GPU buffer, which keeps the buffer it was read from: `body` answers a call. */
+function bufferMethod(
+    body: readonly string[],
+    parameters = "Args args",
+): readonly string[] {
+    return [
+        `return native_function(std::tuple{gpu}, [](auto& held, ${parameters}) -> Value {`,
+        "    const GpuHandle& self = std::get<0>(held);",
+        ...body.map((line) => `    ${line}`),
+        "});",
+    ];
+}
+
+/** `GPUBuffer`'s members. */
+const GPU_BUFFER_PROPERTIES: readonly DynamicPropertyEntry[] = [
+    { keys: ["size"], get: "Value(gpu->size)", has: "always" },
     {
-        keys: ["_gpuBuffer", "_colorGpuBuffer"],
-        get: "Value()",
+        keys: ["usage"],
+        get: "Value(static_cast<double>(gpu->usage))",
+        has: "always",
+    },
+    // A buffer without mapping members is never mapped.
+    {
+        keys: ["mapState"],
+        getBody: [
+            "const auto* mapping = dynamic_cast<const GpuBufferMapping*>(gpu.get());",
+            'return Value(mapping ? mapping->map_state() : std::string("unmapped"));',
+        ],
+        has: "always",
+    },
+    {
+        keys: ["destroy"],
+        getBody: bufferMethod(["self->destroy();", "return Value();"], "Args"),
+        has: "always",
+    },
+    {
+        keys: ["unmap"],
+        getBody: bufferMethod(
+            [
+                "if (auto* mapping = dynamic_cast<GpuBufferMapping*>(self.get()))",
+                "    mapping->unmap();",
+                "return Value();",
+            ],
+            "Args",
+        ),
+        has: "always",
+    },
+    {
+        keys: ["getMappedRange"],
+        getBody: bufferMethod([
+            "return array_buffer_value(gpu_buffer_mapping(self).get_mapped_range(",
+            "    present_number(args, 0), present_number(args, 1)));",
+        ]),
+        has: "always",
+    },
+    {
+        keys: ["mapAsync"],
+        getBody: bufferMethod([
+            "try {",
+            "    return promise_void(gpu_buffer_mapping(self).map_async(",
+            "        to_number(argument(args, 0)), present_number(args, 1), present_number(args, 2)));",
+            "} catch (...) {",
+            "    return promise_reject(caught(std::current_exception()));",
+            "}",
+        ]),
         has: "always",
     },
 ];
@@ -321,149 +499,144 @@ const PICKING_INFO_PROPERTIES: readonly DynamicPropertyEntry[] = [
     },
 ];
 
+/** The C++ test of the record `rec` being of one of `kinds` (enumerators of `type`). */
+function recordKindCpp(type: string, kinds: readonly string[]): string {
+    return kinds.map((kind) => `rec.kind == ${type}::${kind}`).join(" || ");
+}
+
+/** A primitive property's record field (`recordFieldRow`), stored too when `stored`. */
+function recordFieldProperty(
+    owner: "camera" | "task",
+    name: string,
+    stored = false,
+): DynamicPropertyEntry & { readonly get: string } {
+    const row = recordFieldRow(owner, name);
+    if (!row)
+        throw new Error(
+            `The ${owner} property ${name} has no primitive record field.`,
+        );
+    const field = `rec.${row.field}`;
+    const taken = {
+        number: "to_number(value)",
+        boolean: "truthy(value)",
+        string: "to_string(value)",
+    }[row.value];
+    return {
+        keys: [name],
+        get: row.optional
+            ? `${field} ? Value(*${field}) : Value()`
+            : `Value(${field})`,
+        ...(stored
+            ? {
+                  set: row.optional
+                      ? [
+                            "if (is_nullish(value))",
+                            `    ${field}.reset();`,
+                            "else",
+                            `    ${field} = ${taken};`,
+                        ]
+                      : [`${field} = ${taken};`],
+              }
+            : {}),
+        has: "always",
+    };
+}
+
 const CAMERA_PROPERTIES: readonly DynamicPropertyEntry[] = [
     {
         keys: ["target", "position"],
         getBody: [
-            'const auto& v = key == "target" ? rec.target : rec.position;',
-            'static const Shape& v3_shape = Shape::literal({"x", "y", "z", "0", "1", "2"});',
-            "return make_object(v3_shape, {Value(v.x), Value(v.y), Value(v.z), Value(v.x),",
-            "                              Value(v.y), Value(v.z)});",
+            "LiveVec3 live{WeakEngine{engine}, {}, LiveVec3::Kind::camera_position, handle};",
+            'if (key == "target") {',
+            "    if (rec.target_object)",
+            "        return stored_camera_target(rec);",
+            "    live.kind = LiveVec3::Kind::camera_target;",
+            "}",
+            "return box_engine(live);",
         ],
         has: "always",
     },
-    { keys: ["alpha"], get: "Value(rec.alpha)", has: "always" },
-    { keys: ["beta"], get: "Value(rec.beta)", has: "always" },
-    { keys: ["radius"], get: "Value(rec.radius)", has: "always" },
-    { keys: ["fov"], get: "Value(rec.fov)", has: "always" },
-    { keys: ["minZ", "near"], get: "Value(rec.near_plane)", has: "always" },
-    { keys: ["maxZ", "far"], get: "Value(rec.far_plane)", has: "always" },
-    { keys: ["inertia"], get: "Value(rec.inertia)", has: "always" },
+    ...(
+        [
+            ["alpha", "arc_rotate"],
+            ["beta", "arc_rotate"],
+            ["radius", "arc_rotate", "geospatial"],
+            ["fov"],
+            ["nearPlane"],
+            ["farPlane"],
+            ["inertia", "arc_rotate", "free"],
+        ] as const
+    ).map(([name, ...kinds]): DynamicPropertyEntry => {
+        const entry = recordFieldProperty("camera", name);
+        return kinds.length === 0
+            ? entry
+            : memberWhen(recordKindCpp("CameraKind", kinds), entry);
+    }),
 ];
 
 const TASK_PROPERTIES: readonly DynamicPropertyEntry[] = [
-    {
-        keys: ["executionEnabled"],
-        get: "rec.execution_enabled.has_value() ? Value(*rec.execution_enabled) : Value()",
-        set: [
-            "rec.execution_enabled =",
-            "    is_nullish(value) ? std::nullopt : std::optional<bool>(truthy(value));",
-        ],
-        has: "always",
-    },
-    {
-        keys: ["enabled"],
-        get: "Value(rec.render_enabled)",
-        set: ["rec.render_enabled = truthy(value);"],
-        has: "always",
-    },
+    recordFieldProperty("task", "executionEnabled", true),
+    recordFieldProperty("task", "enabled", true),
 ];
 
-const CLUSTERED_LIGHT_PROPERTIES: readonly DynamicPropertyEntry[] = [
+/** A clustered light's fields (`CLUSTERED_LIGHT_FIELDS`); only a spot has a cone. */
+const CLUSTERED_LIGHT_PROPERTIES: readonly DynamicPropertyEntry[] =
+    Object.entries(CLUSTERED_LIGHT_FIELDS).map(
+        ([name, { kind, spot }]): DynamicPropertyEntry => {
+            const field = `rec.${name}`;
+            const entry =
+                kind === "number"
+                    ? {
+                          get: `Value(${field})`,
+                          set: [`${field} = to_number(value);`],
+                      }
+                    : {
+                          get: `clustered_vector_value(${field})`,
+                          set: [`${field} = clustered_vector(value);`],
+                      };
+            return spot
+                ? memberWhen("handle.spot", { keys: [name], ...entry })
+                : { keys: [name], ...entry, has: "always" };
+        },
+    );
+
+/** A clustered container's tiling and its light lists. */
+const CLUSTERED_CONTAINER_PROPERTIES: readonly DynamicPropertyEntry[] = [
     {
-        keys: ["range"],
-        get: "Value(rec.range)",
-        set: ["rec.range = to_number(value);"],
+        keys: ["kind"],
+        get: 'Value(std::string("clusteredLightContainer"))',
         has: "always",
     },
-    {
-        keys: ["intensity"],
-        get: "Value(rec.intensity)",
-        set: ["rec.intensity = to_number(value);"],
-        has: "always",
-    },
-    {
-        keys: ["angle"],
-        get: "Value(rec.angle)",
-        set: ["rec.angle = to_number(value);"],
-        has: "always",
-    },
-    {
-        keys: ["position", "diffuse", "direction"],
-        getBody: [
-            "const LiveVec3::Kind kind =",
-            '    key == "position"',
-            "        ? LiveVec3::Kind::clustered_position",
-            '        : (key == "diffuse" ? LiveVec3::Kind::clustered_diffuse',
-            "                            : LiveVec3::Kind::clustered_direction);",
-            "return box_engine(LiveVec3{WeakEngine{engine}, LightHandle{}, handle, kind});",
-        ],
-        set: [
-            "const auto lanes = tuple_numbers(value, 3);",
-            "const js::Tuple<3> v3{lanes[0], lanes[1], lanes[2]};",
-            'if (key == "position")',
-            "    rec.position = v3;",
-            'else if (key == "diffuse")',
-            "    rec.diffuse = v3;",
-            "else",
-            "    rec.direction = v3;",
-        ],
-        has: "always",
-    },
+    ...Object.entries(CLUSTERED_CONTAINER_FIELDS).map(
+        ([name, field]): DynamicPropertyEntry => ({
+            keys: [name],
+            get: `Value(rec.${field})`,
+            set: [`rec.${field} = to_number(value);`],
+            has: "always",
+        }),
+    ),
+    ...Object.entries(CLUSTERED_LIGHT_LISTS).map(
+        ([name, spot]): DynamicPropertyEntry => ({
+            keys: [name],
+            get: `clustered_lights_value(engine, handle, ${spot})`,
+            has: "always",
+        }),
+    ),
 ];
 
-const RENDER_TARGET_PROPERTIES: readonly DynamicPropertyEntry[] = [
-    {
-        keys: ["_colorTexture"],
-        getBody: [
-            "if (!rec.has_color || rec.retired)",
-            "    return Value(Null{});",
-            "if (rec.allocation == TargetAllocation::record)",
-            "    return nullable_engine(render_target_color_texture(engine, handle));",
-            "return box_engine(published_attachment(",
-            "    engine, rec.eager_color,",
-            "    rec.allocation == TargetAllocation::surface ? rec.attachment_allocation : 0));",
-        ],
-        has: "always",
-    },
-    {
-        keys: ["_depthTexture"],
-        getBody: [
-            "if (!rec.has_depth || rec.retired)",
-            "    return Value(Null{});",
-            "return box_engine(published_attachment(",
-            "    engine, rec.eager_depth,",
-            "    rec.allocation == TargetAllocation::surface ? rec.attachment_allocation : 0));",
-        ],
-        has: "always",
-    },
-    {
-        keys: ["_colorView"],
-        getBody: [
-            "if (!rec.has_color || rec.retired)",
-            "    return Value(Null{});",
-            "if (rec.allocation == TargetAllocation::record)",
-            "    return nullable_engine(render_target_color_view_object(engine, handle));",
-            "const auto tex = published_attachment(",
-            "    engine, rec.eager_color,",
-            "    rec.allocation == TargetAllocation::surface ? rec.attachment_allocation : 0);",
-            "return box_engine(GpuTextureView{tex, tex.object});",
-        ],
-        has: "always",
-    },
-    {
-        keys: ["_depthView"],
-        getBody: [
-            "if (!rec.has_depth || rec.retired)",
-            "    return Value(Null{});",
-            "const auto tex = published_attachment(",
-            "    engine, rec.eager_depth,",
-            "    rec.allocation == TargetAllocation::surface ? rec.attachment_allocation : 0);",
-            "return box_engine(GpuTextureView{tex, tex.object});",
-        ],
-        has: "always",
-    },
-    {
-        keys: ["_width"],
-        get: "Value(rec.swapchain || !rec.width ? canvas_backing_width(engine) : static_cast<double>(rec.width))",
-        has: "always",
-    },
-    {
-        keys: ["_height"],
-        get: "Value(rec.swapchain || !rec.height ? canvas_backing_height(engine) : static_cast<double>(rec.height))",
-        has: "always",
-    },
-];
+/** A render target's reads, through the helpers its typed ones call (`RENDER_TARGET_READS`). */
+const RENDER_TARGET_PROPERTIES: readonly DynamicPropertyEntry[] =
+    Object.entries(RENDER_TARGET_READS).map(
+        ([name, { helper, argument, handle }]): DynamicPropertyEntry => {
+            const read = `${helper}(engine, handle, ${argument})`;
+            return {
+                keys: [name],
+                get: handle ? `nullable_engine(${read})` : `Value(${read})`,
+                has: "always",
+                ...(handle ? {} : { guard: "BBLITE_HAS_FRAME_GRAPH_RENDERER" }),
+            };
+        },
+    );
 
 const STORED_ENGINE_PROPERTIES: readonly DynamicPropertyEntry[] = [
     { keys: ["surface"], get: "Value(true)", has: "always" },
@@ -488,11 +661,6 @@ const STORED_ENGINE_PROPERTIES: readonly DynamicPropertyEntry[] = [
     {
         keys: ["height"],
         get: "Value(canvas_backing_height(e))",
-        has: "always",
-    },
-    {
-        keys: ["format"],
-        get: 'Value(std::string("bgra8unorm"))',
         has: "always",
     },
     {
@@ -521,82 +689,128 @@ const STORED_ENGINE_PROPERTIES: readonly DynamicPropertyEntry[] = [
     },
 ];
 
+/** The C++ test of the light `rec` being of one of `kinds`. */
+function lightKindCpp(kinds: readonly LightKind[]): string {
+    return recordKindCpp(
+        "LightKind",
+        kinds.map((kind) => lightKindFacts[kind].native),
+    );
+}
+
+/**
+ * Each scalar and colour of a light, of the kinds that have it, stored as
+ * the typed stores do (`lightProperties`). An accessor's store goes through
+ * the setter the light's factory installed (`LightRecord::accessors`), which
+ * checks or derives from the value.
+ */
+function lightRecordFieldProperties(): DynamicPropertyEntry[] {
+    const accessor = (kind: LightKind, name: string): boolean =>
+        lightSetter({ lightKind: kind }, name, "scalar") !== undefined;
+    const names = new Set(
+        lightKinds.flatMap((kind) => [
+            ...Object.keys(lightProperties[kind]),
+            ...lightKindFacts[kind].accessors,
+        ]),
+    );
+    return [...names].map((name): DynamicPropertyEntry => {
+        const plain = lightKinds.filter(
+            (kind) => name in lightProperties[kind] && !accessor(kind, name),
+        );
+        const derived = lightKinds.filter((kind) => accessor(kind, name));
+        const store = plain[0] && lightProperties[plain[0]][name];
+        const field = `rec.${store?.nativeProperty ?? name}`;
+        const setter = `rec.accessors->${name}`;
+        const entry =
+            store?.valueKind === "color3"
+                ? {
+                      get: `make_array({Value(${field}.r), Value(${field}.g), Value(${field}.b)})`,
+                      set: [
+                          "const auto lanes = tuple_numbers(value, 3);",
+                          `${field} = {lanes[0], lanes[1], lanes[2]};`,
+                      ],
+                  }
+                : {
+                      get: `Value(${field})`,
+                      set: [
+                          ...(derived.length === 0
+                              ? []
+                              : store
+                                ? [
+                                      `if (rec.accessors && ${setter}) {`,
+                                      `    ${setter}(rec, to_number(value));`,
+                                      "    return true;",
+                                      "}",
+                                  ]
+                                : [
+                                      `if (!rec.accessors || !${setter})`,
+                                      "    return false;",
+                                      `${setter}(rec, to_number(value));`,
+                                  ]),
+                          ...(store ? [`${field} = to_number(value);`] : []),
+                      ],
+                  };
+        return memberWhen(lightKindCpp([...plain, ...derived]), {
+            keys: [name],
+            ...entry,
+        });
+    });
+}
+
+/** A light vector replaced whole, which moves the light's version as a lane's store does. */
+function lightVectorSet(field: "position" | "direction"): string[] {
+    return [
+        "const auto lanes = tuple_numbers(value, 3);",
+        `rec.${field} = Vec3d{lanes[0], lanes[1], lanes[2]};`,
+        field === "position"
+            ? "light_moved(engine, rec);"
+            : "rec.parameter_version += 1.0;",
+    ];
+}
+
 const LIGHT_PROPERTIES: readonly DynamicPropertyEntry[] = [
-    {
-        keys: ["range"],
-        get: "Value(static_cast<double>(rec.range))",
-        set: [
-            "rec.range = static_cast<float>(to_number(value));",
-            "rec.parameter_version += 1.0;",
-        ],
-        has: "always",
-    },
-    {
-        keys: ["intensity"],
-        get: "Value(rec.intensity)",
-        set: [
-            "rec.intensity = to_number(value);",
-            "rec.parameter_version += 1.0;",
-        ],
-        has: "always",
-    },
+    ...lightRecordFieldProperties(),
     {
         keys: ["position"],
         getBody: [
-            "return box_engine(LiveVec3{WeakEngine{engine}, handle, ClusteredLightHandle{},",
+            "return box_engine(LiveVec3{WeakEngine{engine}, handle,",
             "                           LiveVec3::Kind::light_position});",
         ],
-        set: [
-            "const auto lanes = tuple_numbers(value, 3);",
-            "rec.position = Vec3{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),",
-            "                    static_cast<float>(lanes[2])};",
-            "rec.parameter_version += 1.0;",
-        ],
+        set: lightVectorSet("position"),
         has: "always",
     },
     {
-        keys: ["direction"],
-        set: [
-            "const auto lanes = tuple_numbers(value, 3);",
-            "rec.direction = Vec3{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),",
-            "                     static_cast<float>(lanes[2])};",
-            "rec.parameter_version += 1.0;",
-        ],
+        ...memberWhen(
+            lightKindCpp(
+                lightKinds.filter((kind) => lightKindFacts[kind].direction),
+            ),
+            {
+                keys: ["direction"],
+                get: "box_engine(LiveVec3{WeakEngine{engine}, handle, LiveVec3::Kind::light_direction})",
+                set: lightVectorSet("direction"),
+            },
+        ),
     },
     {
-        keys: ["diffuse"],
-        get: "make_array({Value(rec.diffuse_color.r), Value(rec.diffuse_color.g), Value(rec.diffuse_color.b)})",
-        set: [
-            "const auto lanes = tuple_numbers(value, 3);",
-            "rec.diffuse_color = Color3d{lanes[0], lanes[1], lanes[2]};",
-            "rec.parameter_version += 1.0;",
-        ],
-        has: "always",
-    },
-    {
-        keys: ["specular"],
-        set: [
-            "const auto lanes = tuple_numbers(value, 3);",
-            "rec.specular_color = Color3{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),",
-            "                            static_cast<float>(lanes[2])};",
-            "rec.parameter_version += 1.0;",
+        keys: ["children"],
+        getBody: [
+            "#if BBLITE_SCENE_NODE_TRANSFORMS",
+            "return scene_node_children_value(engine, SceneNodeHandle(handle));",
+            "#else",
+            "if (rec.parented_meshes.empty())",
+            "    return Value(Array<Value>{});",
+            "#endif",
         ],
     },
-    {
-        keys: ["groundColor"],
-        set: [
-            "const auto lanes = tuple_numbers(value, 3);",
-            "rec.ground_color = Color3{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]),",
-            "                          static_cast<float>(lanes[2])};",
-            "rec.parameter_version += 1.0;",
-        ],
-    },
-    { keys: ["children"], get: "Value(Array<Value>{})" },
     {
         keys: ["_gpu", "material", "skeleton", "thinInstances", "metadata"],
         get: "Value()",
     },
-    { keys: ["name"], get: "Value(std::string())" },
+    {
+        keys: ["name"],
+        get: "Value(rec.name)",
+        set: ["rec.name = to_string(value);"],
+        has: "always",
+    },
 ];
 
 const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
@@ -610,6 +824,18 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
                 "                 is_nullish(value) ? std::string{} : to_string(value));",
             ],
             has: "always",
+        };
+    }),
+    ...UI_URL_KEYS.map(([name, tags]): DynamicPropertyEntry => {
+        const declared = `element_has_tag(ui_engine, ui, {${tags.map((tag) => stringLiteral(tag)).join(", ")}})`;
+        return {
+            keys: [name],
+            get: `${declared} ? Value(element_url(ui_engine, ui, ${stringLiteral(name)})) : Value()`,
+            set: [
+                `ui_set_attribute(ui_engine, ui, ${stringLiteral(name)},`,
+                "                 is_nullish(value) ? std::string{} : to_string(value));",
+            ],
+            has: { when: declared },
         };
     }),
     {
@@ -715,17 +941,6 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         has: "always",
     },
     {
-        keys: ["parentElement", "parentNode"],
-        getBody: [
-            "const auto* rec = handle_find(ui_engine.ui_elements, ui);",
-            "if (!rec)",
-            "    return Value(Null{});",
-            "const UiElementRef parent = ui_element_ref(ui_engine, ui_tree_parent(*rec));",
-            "return parent.value != invalid_handle ? box_engine(parent) : Value(Null{});",
-        ],
-        has: "always",
-    },
-    {
         keys: UI_CHILD_COLLECTIONS,
         getBody: [
             "if (!handle_find(ui_engine.ui_elements, ui))",
@@ -734,18 +949,16 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         ],
         has: "always",
     },
-    ...[...UI_TREE_READS]
-        .filter(([, read]) => read !== "Parent")
-        .map(([name, read]): DynamicPropertyEntry => ({
-            keys: [name],
-            getBody: [
-                "if (!handle_find(ui_engine.ui_elements, ui))",
-                "    return Value(Null{});",
-                `const auto found = ui_tree_element(ui_engine, ui, UiTreeRead::${read});`,
-                "return found ? box_engine(*found) : Value(Null{});",
-            ],
-            has: "always",
-        })),
+    ...[...UI_TREE_READS.keys()].map((name): DynamicPropertyEntry => ({
+        keys: [name],
+        getBody: [
+            "if (!handle_find(ui_engine.ui_elements, ui))",
+            "    return Value(Null{});",
+            `const auto found = ${uiTreeReadCpp("ui_engine", "ui", name)};`,
+            "return found ? box_engine(*found) : Value(Null{});",
+        ],
+        has: "always",
+    })),
     {
         keys: ["nodeType"],
         getBody: [
@@ -877,14 +1090,11 @@ const UI_ELEMENT_PROPERTIES: readonly DynamicPropertyEntry[] = [
         ],
         has: "always",
     },
-    {
-        keys: ["clientWidth", "clientHeight"],
-        getBody: [
-            "const auto r = ui_get_client_rect(ui_engine, ui);",
-            'return Value(key == "clientWidth" ? r.width : r.height);',
-        ],
+    ...[...UI_LAYOUT_EXTENTS].map(([name, field]): DynamicPropertyEntry => ({
+        keys: [name],
+        get: `Value(${uiLayoutExtentCpp("ui_engine", "ui", field)})`,
         has: "always",
-    },
+    })),
     {
         keys: ["getBoundingClientRect"],
         getBody: elementMethod(
@@ -972,11 +1182,19 @@ function renderSetBranches(entries: readonly DynamicPropertyEntry[]): string[] {
     return out;
 }
 
+/** The properties every build with their guard has. */
+function guardedKeys(
+    entries: readonly DynamicPropertyEntry[],
+): DynamicPropertyEntry[] {
+    return entries.filter(({ guard, has }) => guard && has === "always");
+}
+
+/** The names every build has. */
 function alwaysHasKeys(entries: readonly DynamicPropertyEntry[]): string[] {
     const seen = new Set<string>();
     const out: string[] = [];
     for (const entry of entries) {
-        if (entry.has !== "always") continue;
+        if (entry.has !== "always" || entry.guard) continue;
         for (const k of entry.keys) {
             if (!seen.has(k)) {
                 seen.add(k);
@@ -985,6 +1203,42 @@ function alwaysHasKeys(entries: readonly DynamicPropertyEntry[]): string[] {
         }
     }
     return out;
+}
+
+/**
+ * Whether the object `parameters` names has `key`: a table's names, and those a predicate over
+ * what `record` declares, or without one over the parameters, gates.
+ */
+function renderRecordHasFn(
+    name: string,
+    parameters: string,
+    record: string | undefined,
+    entries: readonly DynamicPropertyEntry[],
+    names: readonly string[] = [],
+): string {
+    return [
+        renderKeyLookupFn(
+            `${name}_always`,
+            [...names, ...alwaysHasKeys(entries)],
+            guardedKeys(entries),
+        ),
+        "",
+        `[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool ${name}(${parameters},`,
+        "    std::string_view key) {",
+        `    if (${name}_always(key))`,
+        "        return true;",
+        ...(record === undefined ? [] : [`    ${record}`]),
+        ...entries.flatMap((entry) =>
+            typeof entry.has === "object"
+                ? [
+                      `    if (${keyCondition(entry.keys)})`,
+                      `        return ${entry.has.when};`,
+                  ]
+                : [],
+        ),
+        "    return false;",
+        "}",
+    ].join("\n");
 }
 
 /**
@@ -1001,14 +1255,6 @@ export function renderEnginePropertyDispatch(): string {
         ): p is DynamicPropertyEntry & {
             readonly inKeys: { readonly when: string };
         } => typeof p.inKeys === "object",
-    );
-    const materialAlwaysHas = alwaysHasKeys(MATERIAL_PROPERTIES);
-    const materialCondHas = MATERIAL_PROPERTIES.filter(
-        (
-            p,
-        ): p is DynamicPropertyEntry & {
-            readonly has: { readonly when: string };
-        } => typeof p.has === "object",
     );
 
     const sections: string[] = [
@@ -1034,10 +1280,13 @@ export function renderEnginePropertyDispatch(): string {
         "    return false;",
         "}",
         "",
-        renderKeyLookupFn("loaded_light_has_own", [
-            "lightType",
-            ...alwaysHasKeys(LIGHT_PROPERTIES),
-        ]),
+        renderRecordHasFn(
+            "loaded_light_has_own",
+            "const Engine& engine, LightHandle handle",
+            "const auto& rec = handle_at(engine.lights, handle);",
+            LIGHT_PROPERTIES,
+            ["lightType"],
+        ),
         "",
         // ThinInstancePoolData
         "[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>",
@@ -1046,10 +1295,37 @@ export function renderEnginePropertyDispatch(): string {
         "    return std::nullopt;",
         "}",
         "",
+        "BBLITE_IR_ENGINE_INLINE bool thin_instance_pool_set(ThinInstancePoolData& pool,",
+        "                                                    std::string_view key, const Value& value) {",
+        ...renderSetBranches(THIN_INSTANCE_POOL_PROPERTIES),
+        "    return false;",
+        "}",
+        "",
         renderKeyLookupFn(
             "thin_instance_pool_has",
             alwaysHasKeys(THIN_INSTANCE_POOL_PROPERTIES),
         ),
+        "",
+        // A GPU object: its label, and a buffer's members.
+        "[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>",
+        "gpu_object_get(const GpuHandle& gpu, std::string_view key) {",
+        '    if (key == "label")',
+        "        return Value(gpu->label);",
+        "    if (!gpu->buffer_capacity())",
+        "        return std::nullopt;",
+        ...renderGetBranches(GPU_BUFFER_PROPERTIES),
+        "    return std::nullopt;",
+        "}",
+        "",
+        renderKeyLookupFn(
+            "gpu_buffer_has",
+            alwaysHasKeys(GPU_BUFFER_PROPERTIES),
+        ),
+        "",
+        "[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool gpu_object_has(const GpuHandle& gpu,",
+        "                                                          std::string_view key) {",
+        '    return key == "label" || (gpu->buffer_capacity() && gpu_buffer_has(key));',
+        "}",
         "",
         // PickingInfo
         "[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>",
@@ -1070,13 +1346,18 @@ export function renderEnginePropertyDispatch(): string {
         "",
         // Camera
         "[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>",
-        "camera_get(const Engine& engine, CameraHandle handle, std::string_view key) {",
+        "camera_get(Engine& engine, CameraHandle handle, std::string_view key) {",
         "    const auto& rec = handle_at(engine.cameras, handle);",
         ...renderGetBranches(CAMERA_PROPERTIES),
         "    return std::nullopt;",
         "}",
         "",
-        renderKeyLookupFn("camera_has", alwaysHasKeys(CAMERA_PROPERTIES)),
+        renderRecordHasFn(
+            "camera_has",
+            "const Engine& engine, CameraHandle handle",
+            "const auto& rec = handle_at(engine.cameras, handle);",
+            CAMERA_PROPERTIES,
+        ),
         "",
         // Task
         "[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>",
@@ -1098,7 +1379,7 @@ export function renderEnginePropertyDispatch(): string {
         // ClusteredLight
         "[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>",
         "clustered_light_get(Engine& engine, ClusteredLightHandle handle, std::string_view key) {",
-        "    const auto& rec = clustered_light_at(engine, handle);",
+        "    auto& rec = clustered_light_at(engine, handle);",
         ...renderGetBranches(CLUSTERED_LIGHT_PROPERTIES),
         "    return std::nullopt;",
         "}",
@@ -1110,15 +1391,36 @@ export function renderEnginePropertyDispatch(): string {
         "    return false;",
         "}",
         "",
-        renderKeyLookupFn(
+        renderRecordHasFn(
             "clustered_light_has",
-            alwaysHasKeys(CLUSTERED_LIGHT_PROPERTIES),
+            "ClusteredLightHandle handle",
+            undefined,
+            CLUSTERED_LIGHT_PROPERTIES,
+        ),
+        "",
+        // ClusteredLightContainer
+        "[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>",
+        "clustered_container_get(Engine& engine, ClusteredLightContainerHandle handle, std::string_view key) {",
+        "    const auto& rec = handle_at(engine.clustered_light_containers, handle);",
+        ...renderGetBranches(CLUSTERED_CONTAINER_PROPERTIES),
+        "    return std::nullopt;",
+        "}",
+        "",
+        "BBLITE_IR_ENGINE_INLINE bool clustered_container_set(Engine& engine, ClusteredLightContainerHandle handle,",
+        "                                                     std::string_view key, const Value& value) {",
+        "    auto& rec = handle_at(engine.clustered_light_containers, handle);",
+        ...renderSetBranches(CLUSTERED_CONTAINER_PROPERTIES),
+        "    return false;",
+        "}",
+        "",
+        renderKeyLookupFn(
+            "clustered_container_has",
+            alwaysHasKeys(CLUSTERED_CONTAINER_PROPERTIES),
         ),
         "",
         // RenderTarget
         "[[nodiscard]] BBLITE_IR_ENGINE_INLINE std::optional<Value>",
         "render_target_get(Engine& engine, RenderTargetHandle handle, std::string_view key) {",
-        "    auto& rec = handle_at(engine.render_targets, handle);",
         ...renderGetBranches(RENDER_TARGET_PROPERTIES),
         "    return std::nullopt;",
         "}",
@@ -1126,6 +1428,7 @@ export function renderEnginePropertyDispatch(): string {
         renderKeyLookupFn(
             "render_target_has",
             alwaysHasKeys(RENDER_TARGET_PROPERTIES),
+            guardedKeys(RENDER_TARGET_PROPERTIES),
         ),
         "",
         // StoredEngine
@@ -1169,19 +1472,12 @@ export function renderEnginePropertyDispatch(): string {
         "    return std::nullopt;",
         "}",
         "",
-        renderKeyLookupFn("material_has_always", materialAlwaysHas),
-        "",
-        "[[nodiscard]] BBLITE_IR_ENGINE_INLINE bool material_has(const Engine& engine, MaterialHandle handle,",
-        "                                                        std::string_view key) {",
-        "    if (material_has_always(key))",
-        "        return true;",
-        "    const MaterialRecord& rec = handle_at(engine.materials, handle);",
-        ...materialCondHas.flatMap((entry) => [
-            `    if (${keyCondition(entry.keys)})`,
-            `        return ${entry.has.when};`,
-        ]),
-        "    return false;",
-        "}",
+        renderRecordHasFn(
+            "material_has",
+            "const Engine& engine, MaterialHandle handle",
+            "const auto& rec = handle_at(engine.materials, handle);",
+            MATERIAL_PROPERTIES,
+        ),
         "",
         "BBLITE_IR_ENGINE_INLINE bool material_set(Engine& engine, MaterialHandle handle,",
         "                                          std::string_view key, const Value& value) {",
@@ -1199,12 +1495,11 @@ export function renderEnginePropertyDispatch(): string {
         "    return std::nullopt;",
         "}",
         "",
-        renderKeyLookupFn(
+        renderRecordHasFn(
             "ui_element_has",
-            alwaysHasKeys(UI_ELEMENT_PROPERTIES.filter(({ guard }) => !guard)),
-            UI_ELEMENT_PROPERTIES.filter(
-                ({ guard, has }) => guard && has === "always",
-            ),
+            "Engine& engine, UiElementHandle ui",
+            "Engine& ui_engine = ui_document_engine(engine);",
+            UI_ELEMENT_PROPERTIES,
         ),
         "",
         "BBLITE_IR_ENGINE_INLINE bool ui_element_set(Engine& engine, UiElementHandle ui,",

@@ -68,6 +68,7 @@ file(
         "${SOURCE_PATH}/RecastDemo/Source/ChunkyTriMesh.cpp"
         "${SOURCE_PATH}/RecastDemo/Contrib/fastlz/fastlz.h"
         "${SOURCE_PATH}/RecastDemo/Contrib/fastlz/fastlz.c"
+        "${SOURCE_PATH}/Recast/Include/RecastSort.h"
     DESTINATION "${TILE_CACHE_SOURCE}"
 )
 file(
@@ -90,4 +91,4 @@ include(\"\${CMAKE_CURRENT_LIST_DIR}/recastnavigation-tile-cache-targets.cmake\"
 )
 endif()
 
-vcpkg_install_copyright(FILE_LIST "${SOURCE_PATH}/License.txt")
+vcpkg_install_copyright(FILE_LIST "${SOURCE_PATH}/License.txt" "${SOURCE_PATH}/Recast/Include/RecastSort.h")

@@ -19,6 +19,7 @@ Source pin: [upstream/babylon-lite.json](../upstream/babylon-lite.json). `upstre
 | Pinned execution | `pinned-*.ts`, `executed-module-assets.ts` | Source producers and recording adapters |
 | Lowerers | `src/lowering/` | Pinned AST translation |
 | Runtime | `native/include/bblite/` | Handles, JS identities, scene state, scheduling |
+| Unit support | `native/include/bblite/{units,detail}/` | The program-independent C++ of generated units: helpers and types in `units/<unit>.hpp`, in an unnamed namespace and without `inline` when one unit includes them, external definitions in `detail/<unit>_impl.inl`, included by the unit that reaches them |
 | Shared PAL | `native/src/pal*.{hpp,cpp}` | Platform services and transport |
 | GPU PALs | `pal_sdl_gpu*`, `pal_dawn*` | [Backends](backends.md) |
 | Subsystem PALs | `pal_ui_rml*`, `pal_audio_labsound*`, `pal_physics_bullet*`, navigation | Library adaptation |
@@ -51,17 +52,16 @@ Paths are relative to `generated/<id>/`.
 
 ## Compiler (`src/ir/`)
 
-| Module | Responsibility |
+Stages, in order. Each file states its rule in its header.
+
+| Stage | Modules |
 | --- | --- |
-| `model.ts` | Typed IR: functions, blocks, typed expressions, `IrRepresentation` |
-| `frontend.ts` | Checked TypeScript program to IR |
-| `engine.ts` | Generation folds: helper inlining, generation-time values, the browser host |
-| `engine-reach.ts`, `engine-reach-*.ts`, `engine-dispatch.ts` | Engine reach (features, scene records, assets) across state (`engine-reach-state.ts`), walkers (`engine-reach-walk.ts`), UI/DOM (`engine-reach-ui.ts`), materials/targets (`engine-reach-materials.ts`), member stores (`engine-reach-members.ts`), and render/scene operations (`engine-reach-ops-{render,scene}.ts`), plus typed reach/emission dispatch keys |
-| `specialize.ts`, `copied-rows.ts`, `rest-tuples.ts`, `response-documents.ts`, `iterated-entries.ts`, `dictionary-literals.ts`, `direct-callbacks.ts`, `literal-proxies.ts`, `defined-properties.ts`, `literal-accessors.ts`, `settled-promises.ts` | IR rewrites before storage, in this order: each spells one construct as another storage already knows (its header says which). `created-functions.ts` makes their functions, `tested-reads.ts` types what a test proves |
-| `storage.ts`, `storage-*.ts` | Whole-program storage: flow (`storage-flow.ts`), representations (`storage-representations.ts`), the kinds a value may be of beside its type's (`storage-kinds.ts`), native allocation/field/use analysis (`storage-natives.ts`, `storage-native-fields.ts`, `storage-native-uses.ts`), places holding dynamic values (`storage-opaque.ts`), enumeration order (`storage-key-order.ts`), shared types (`storage-types.ts`) |
-| `emit-cpp.ts`, `emit-engine.ts`, `emit-engine-*.ts`, `emit-dom.ts`, `intrinsics.ts` | C++ emission; coordinated engine args/calls/reads/writes (`emit-engine-{args,calls,reads,writes}.ts`), document, and library operations |
-| `refusal.ts` | Refusals at a construct's site |
-| `compile.ts` | Entry (`compileIrSource`) and compile result |
+| Typed IR | `frontend.ts` builds the model of `model.ts` from the checked program |
+| Engine reach and folds | `engine.ts` (helper inlining, generation-time values, browser host), `engine-reach*.ts` (features, scene records, assets), `scene-environments.ts` (what scenes without an environment draw, the changes that may reach a registered scene, the tone-mapping curves), `built-materials.ts` (options set once a function registered their material's scene), `program-runs.ts` (what the program certainly runs, waits for, and may run before or after), `engine-dispatch.ts` (dispatch keys shared with emission) |
+| Rewrites | Passes that spell one construct as another storage already knows, run in the order of `compile.ts` |
+| Storage | `storage.ts`, `storage-*.ts` (whole program) |
+| Emission | `emit-cpp.ts` (its state), `emit-*.ts` (its methods, one module per kind of construct), `emit-engine*.ts` (engine), `emit-dom.ts` (document), `intrinsics.ts` (library) |
+| Entry and refusals | `compile.ts` (`compileIrSource`), `refusal.ts` |
 
 ## Compiler invariants
 
@@ -92,7 +92,8 @@ Paths are relative to `generated/<id>/`.
 
 - `main.cpp` holds the program and its entry; a worker's program lives under `sources/workers/<module>/`. Units are
   listed in `manifest.json` `sourceUnits`.
-- Lowered library modules share declarations in `upstream/include/bblite/upstream/units/`; parts are in `generatedSources`.
+- The parts of a split lowered library module share declarations in `upstream/include/bblite/upstream/units/` and are in
+  `generatedSources`. A module that includes unit support is one unit.
 
 ## Scene orchestration
 
@@ -102,8 +103,10 @@ Executables start with authored live defaults; parity and checks apply the regis
 ## Runtime and memory
 
 - Handles reach engine records only through `bbl::handle_at` (bound and generation checked) or `bbl::handle_find`
-  (null when missing); dynamically churned handle tables (`ui_elements`, `storage_buffers`, `materials`, `render_targets`,
-  `frame_tasks`) recycle generational slots. Resolve again after storage growth.
+  (null when missing). `ui_elements`, `storage_buffers`, `render_targets`, `meshes`, `transform_nodes`, `geometries` and
+  `object_urls` reuse their slots, all but `geometries` under the next generation. `materials` and `frame_tasks` keep
+  every record until the engine ends: the pin disposes neither, and no lease follows their holders. Resolve again after
+  storage growth.
 - RAII owns locals; shared containers and `bbl::js::Ref<T>` keep JS identity.
 - Payloads that can own a traced edge join cycle collection at frame boundaries and teardown; others are reference
   counted. Past 2,048 nodes a frame surveys the heap for 0.25 ms at most (`gc::CycleGraph`); only the nodes the

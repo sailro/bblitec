@@ -5,11 +5,13 @@ import { lowerBabylonCamera } from "./babylon-camera.js";
 import { lowerBabylonMaterialProperties } from "./babylon-material.js";
 import { lowerBabylonTextureSlots } from "./babylon-textures.js";
 import { lowerBabylonCubeTexture } from "./babylon-cube-texture.js";
+import { defaultCubeFaceExtension } from "./cube-face-extension.js";
 import { lowerBabylonSubmeshDefaults } from "./babylon-submesh-indices.js";
 import { lowerBabylonHierarchy } from "./babylon-hierarchy.js";
 import { lowerBabylonMeshConstruction } from "./babylon-mesh-construction.js";
 import { lowerBabylonSceneData } from "./babylon-scene-data.js";
 import { lowerBabylonMaterialMaps } from "./babylon-material-maps.js";
+import { lowerComputeAabb } from "./pinned-compute-aabb.js";
 
 import { loadTexture2DUploadCpp } from "../pinned-address-modes.js";
 import { babylonLoaderCpp } from "./templates/babylon-loader-cpp.js";
@@ -23,10 +25,7 @@ export class BabylonLowerer {
      * that loads every file with `loadCamera: false` compiles no parser and
      * no camera selection.
      */
-    public lowerLoaderAdapter(
-        lightMeshLists = false,
-        cameras = true,
-    ): LoweredSource {
+    public lowerLoaderAdapter(cameras = true): LoweredSource {
         const modulePath = "src/loader-babylon/load-babylon.ts";
         const symbolName = "loadBabylon";
         const { declaration } = this.context.functionDeclaration(
@@ -99,20 +98,21 @@ export class BabylonLowerer {
                     ),
                     textureSlots: lowerBabylonTextureSlots(this.context),
                     cubeTexture: lowerBabylonCubeTexture(this.context),
+                    cubeFaceExtension: defaultCubeFaceExtension(this.context),
                     submeshDefaults: lowerBabylonSubmeshDefaults(this.context),
                     hierarchy: lowerBabylonHierarchy(this.context),
+                    computeAabb: lowerComputeAabb(this.context, {
+                        arm: "local",
+                        cppName: "babylon_compute_aabb",
+                        positionsType: "std::vector<float>",
+                    }),
                     meshConstruction: lowerBabylonMeshConstruction(
                         this.context,
                     ),
-                    sceneData: lowerBabylonSceneData(
-                        this.context,
-                        lightMeshLists,
-                        cameras,
-                    ),
+                    sceneData: lowerBabylonSceneData(this.context, cameras),
                     materialMaps: lowerBabylonMaterialMaps(this.context),
                     fileTextureLoad: `load_file_texture(engine, path, ${upload.sampler}, ${upload.invertY}, ${upload.srgb}, ${upload.premultiplyAlpha})`,
                 },
-                lightMeshLists,
             ),
         };
     }

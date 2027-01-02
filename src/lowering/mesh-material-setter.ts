@@ -3,7 +3,7 @@ import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import { absentBinding, type PinnedBinding } from "./pinned-numeric-lowerer.js";
 import { recordAt } from "../compiler/record-access.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../compiler/syntax.js";
 
 /**
  * Native handles use an engine-local map; weak owners follow SceneState lifetime.
@@ -71,6 +71,20 @@ export function lowerMeshMaterialSetter(
         ...(meshOpacity
             ? []
             : ([["_materialValidator", absentBinding("null")]] as const)),
+        [
+            "mesh._disposed",
+            {
+                cpp: `${recordAt("engine.meshes", "mesh")}.retired`,
+                type: "bool",
+            },
+        ],
+        [
+            "mesh.name",
+            {
+                cpp: `${recordAt("engine.meshes", "mesh")}.name`,
+                type: "string",
+            },
+        ],
         ["v", { cpp: "material.value", type: "scalar" }],
         [
             "_mat",
@@ -151,11 +165,8 @@ export function lowerMeshMaterialSetter(
                 return undefined;
             },
             statement(statement, lowerer, indent) {
-                if (
-                    ts.isVariableStatement(statement) &&
-                    statement.declarationList.declarations.length === 1
-                ) {
-                    const variable = statement.declarationList.declarations[0]!;
+                const variable = soleDeclaration(statement);
+                if (variable) {
                     if (
                         !ts.isIdentifier(variable.name) ||
                         !variable.initializer
@@ -193,14 +204,8 @@ export function lowerMeshMaterialSetter(
                         "scenes",
                         "Material setter subscribers",
                     );
-                    if (
-                        !ts.isVariableDeclarationList(statement.initializer) ||
-                        statement.initializer.declarations.length !== 1 ||
-                        !sameSource(
-                            statement.initializer.declarations[0]!.name,
-                            "scene",
-                        )
-                    )
+                    const declared = soleDeclaration(statement.initializer);
+                    if (!declared || !sameSource(declared.name, "scene"))
                         context.contractError(
                             statement,
                             "Expected a scene subscriber binding.",
@@ -247,17 +252,6 @@ export function lowerMeshMaterialSetter(
         module,
         "registerMeshScene",
     ).declaration;
-    const guard = register.body!.statements[0];
-    if (!guard || !ts.isIfStatement(guard))
-        context.contractError(
-            register,
-            "Expected disposed mesh validation before subscription.",
-        );
-    context.assertExpressionShape(
-        guard.expression,
-        "mesh._disposed",
-        "Mesh registration disposal guard",
-    );
     const unregister = context.functionDeclaration(
         module,
         "unregisterMeshScene",
@@ -266,17 +260,10 @@ export function lowerMeshMaterialSetter(
         module,
         "markMeshRenderableDirty",
     ).declaration;
-    return `void insert_mesh_material_scene(MeshMaterialSceneOwners& owners, const std::shared_ptr<SceneState>& scene) {
-    if (std::none_of(owners.begin(), owners.end(), [&](const auto& owner) { return owner.lock() == scene; })) owners.push_back(scene);
-}
-void erase_mesh_material_scene(MeshMaterialSceneOwners& owners, const std::shared_ptr<SceneState>& scene) {
-    std::erase_if(owners, [&](const auto& owner) { const auto live = owner.lock(); return !live || live == scene; });
-}
-// ${context.provenance(module, "registerMeshScene")}
+    return `// ${context.provenance(module, "registerMeshScene")}
 void register_mesh_material_scene(Scene& scene, MeshHandle mesh) {
-    // add_to_scene has validated the native handle and disposed state.
     Engine& engine = *scene.engine;
-${body(register, register.body!.statements.slice(1))}
+${body(register, register.body!.statements)}
 }
 // ${context.provenance(module, "unregisterMeshScene")}
 bool unregister_mesh_material_scene(Scene& scene, MeshHandle mesh) {

@@ -7,10 +7,7 @@ import { recordAt } from "../compiler/record-access.js";
 export const physicsHeightfieldModule = "src/physics/havok-heightfield.ts";
 
 /** Grid extraction and Havok buffer order belong to the pinned source. */
-export function lowerPhysicsHeightfield(context: LoweringContext): {
-    header: string;
-    source: string;
-} {
+export function lowerPhysicsHeightfield(context: LoweringContext): string {
     const { file, declaration } = context.functionDeclaration(
         physicsHeightfieldModule,
         "optionsFromGroundMesh",
@@ -158,11 +155,8 @@ export function lowerPhysicsHeightfield(context: LoweringContext): {
         ]),
         calls: new Map(),
     });
-    return {
-        header: "PhysicsShape create_physics_heightfield_from_ground(PhysicsWorldHandle world, MeshHandle mesh);\n",
-        source: `
+    return `
 namespace {
-struct HeightfieldInputs { double numX, numZ, sizeX, sizeZ; std::vector<float> data; };
 // ${context.provenance(physicsHeightfieldModule, "optionsFromGroundMesh", "world-space bounds and Float32 square-grid extraction")}
 template <class Positions>
 HeightfieldInputs pinned_ground_heightfield(const Positions& positions, const std::array<float, 16>& world_matrix) {
@@ -179,6 +173,5 @@ PhysicsShape create_physics_heightfield_from_ground(PhysicsWorldHandle world, Me
 ${remap}
     return PhysicsShape{pal::physics_shape_create_heightfield(static_cast<std::uint32_t>(resolved.numX), static_cast<std::uint32_t>(resolved.numZ), {scaleX, 1, scaleZ}, heights)};
 }
-`,
-    };
+`;
 }

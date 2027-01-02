@@ -14,7 +14,10 @@ import {
     cppFunction,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
+    pinnedTransformHeadersFlag,
 } from "./native-fixture.js";
+import { babylonLoaderCpp } from "../src/lowering/templates/babylon-loader-cpp.js";
+import { CUBE_FACE_SUFFIXES } from "../src/cube-face-suffixes.js";
 
 test("unknown texture descriptor and side effects refuse at their source", () => {
     assert.throws(
@@ -288,13 +291,14 @@ test("Babylon texture slots preserve pinned defaults, guards, assignments and fa
     writeFileSync(
         source,
         `#include <bblite/runtime.hpp>
+#include <bblite/units/babylon_loader.hpp>
 #include <bblite/pal_texture_texels.hpp>
 #include <nlohmann/json.hpp>
 #include <cassert>
 #include <fstream>
 #include <cstdio>
 namespace bbl {
-using Json = nlohmann::json;
+using namespace babylon_detail;
 namespace pal {
 std::vector<std::string> loaded;
 bool fail_read=false;
@@ -365,10 +369,40 @@ int main() {
 }`,
     );
     runNativeFixtureCompiler(native, [
+        pinnedTransformHeadersFlag(),
         "/O2",
         `/Fo:${directory}/`,
         `/Fe:${executable}`,
         source,
     ]);
     execFileSync(executable, [], { cwd: directory, stdio: "pipe" });
+});
+
+test("babylonLoaderCpp emits cubemap face suffixes from CUBE_FACE_SUFFIXES", () => {
+    const source = babylonLoaderCpp("test provenance", undefined, {
+        bakeLocalMatrix: "",
+        materialProperties: "",
+        textureSlots: "",
+        cubeTexture: "",
+        cubeFaceExtension: ".face",
+        fileTextureLoad: "",
+        submeshDefaults: "",
+        hierarchy: "",
+        computeAabb: "",
+        meshConstruction: "",
+        sceneData: "",
+        materialMaps: "",
+    });
+    assert.match(
+        source,
+        new RegExp(
+            `constexpr std::array<const char\\*, ${CUBE_FACE_SUFFIXES.length}> suffixes\\{`,
+        ),
+    );
+    for (const suffix of CUBE_FACE_SUFFIXES) {
+        assert.ok(
+            source.includes(`"${suffix}.face"`),
+            `expected babylonLoaderCpp to emit cubemap face suffix "${suffix}.face"`,
+        );
+    }
 });

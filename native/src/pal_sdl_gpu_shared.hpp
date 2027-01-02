@@ -8,6 +8,7 @@
 #include "pal_sdl_gpu_error.hpp"
 #include "pal_sdl_gpu_resources.hpp"
 #include "pal_owned_gpu_record.hpp"
+#include "pal_pass_target.hpp"
 #include "pal_device_options.hpp"
 #include "pal_gpu_common.hpp"
 #include "pal_gpu_shader_path.hpp"
@@ -54,6 +55,8 @@
 #endif
 
 namespace bbl::pal {
+
+using SdlPassTarget = PassTarget<SDL_GPUTextureFormat, SDL_GPUSampleCount>;
 
 /** A texture's rows, copied by a copy pass recorded into a command buffer. */
 struct SdlTextureDownload {
@@ -763,12 +766,12 @@ inline void bind_stage_storage(SDL_GPURenderPass* pass, const PinnedStageSlots& 
     SDL_BindGPUVertexStorageBuffers(pass, 0, scratch.data(), static_cast<Uint32>(scratch.size()));
 }
 
-// Translate shared scene and UI blend tuples; the operation is always add.
+// Translate shared scene and UI blend states.
 inline SDL_GPUColorTargetBlendState blend_state_from(const BlendFactors& factors) {
     SDL_GPUColorTargetBlendState blend{};
     blend.enable_blend = true;
-    blend.color_blend_op = SDL_GPU_BLENDOP_ADD;
-    blend.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+    blend.color_blend_op = gpu_blend_operation(factors.color_operation);
+    blend.alpha_blend_op = gpu_blend_operation(factors.alpha_operation);
     blend.src_color_blendfactor = gpu_blend_factor(factors.src_color);
     blend.dst_color_blendfactor = gpu_blend_factor(factors.dst_color);
     blend.src_alpha_blendfactor = gpu_blend_factor(factors.src_alpha);

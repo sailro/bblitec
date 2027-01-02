@@ -109,6 +109,22 @@ inline WGPUBlendFactor dawn_blend_factor(BlendFactor factor) {
     return WGPUBlendFactor_One;
 }
 
+inline WGPUBlendOperation dawn_blend_operation(BlendOperation operation) {
+    switch (operation) {
+    case BlendOperation::add:
+        return WGPUBlendOperation_Add;
+    case BlendOperation::subtract:
+        return WGPUBlendOperation_Subtract;
+    case BlendOperation::reverse_subtract:
+        return WGPUBlendOperation_ReverseSubtract;
+    case BlendOperation::min:
+        return WGPUBlendOperation_Min;
+    case BlendOperation::max:
+        return WGPUBlendOperation_Max;
+    }
+    return WGPUBlendOperation_Add;
+}
+
 #if BBLITE_HAS_SPRITES
 inline WGPUBlendFactor dawn_sprite_blend_factor(SpriteBlendFactor factor) {
     switch (factor) {

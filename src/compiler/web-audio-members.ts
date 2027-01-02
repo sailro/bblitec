@@ -123,22 +123,22 @@ export const AUDIO_ELEMENT_EVENTS: Readonly<Record<string, string>> = {
     error: "Error",
 };
 
-/** `MediaStream` reads: `media_stream_<native>`; a changing one is impure. */
+/** `MediaStream` reads: `media_stream_<native>`. */
 export const MEDIA_STREAM_PROPERTIES = [
-    ["id", "string", "id", false],
-    ["active", "boolean", "active", true],
+    ["id", "string", "id"],
+    ["active", "boolean", "active"],
 ] as const;
 
 /**
- * `MediaStreamTrack` reads: `media_stream_track_<native>`; a changing one is
- * impure, and `enabled` is written through `media_stream_track_set_enabled`.
+ * `MediaStreamTrack` reads: `media_stream_track_<native>`; `enabled` is
+ * written through `media_stream_track_set_enabled`.
  */
 export const MEDIA_STREAM_TRACK_PROPERTIES = [
-    ["kind", "string", "kind", false],
-    ["id", "string", "id", false],
-    ["label", "string", "label", false],
-    ["readyState", "string", "ready_state", true],
-    ["enabled", "boolean", "enabled", true],
+    ["kind", "string", "kind"],
+    ["id", "string", "id"],
+    ["label", "string", "label"],
+    ["readyState", "string", "ready_state"],
+    ["enabled", "boolean", "enabled"],
 ] as const;
 
 /** A stream's track lists: `media_stream_tracks(stream, kind)`, "" for every track. */

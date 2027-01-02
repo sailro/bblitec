@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import test from "node:test";
 import {
     cppFunction,
@@ -18,6 +19,7 @@ test("realm rendering survives an empty scene interval and stops during that wai
         `
         #include <bblite/pal_frame_driver.hpp>
         #include <bblite/js_realm_state.hpp>
+        #include "pal_composited_scenes.hpp"
         #include <cassert>
         namespace bbl::pal {
             // GPU construction is isolated; the real frame scheduler and restart logic run.
@@ -110,6 +112,7 @@ test("realm rendering survives an empty scene interval and stops during that wai
         `,
         {
             flags: [
+                `/I${resolve("native/src")}`,
                 "/DBBLITE_WORKERS=1",
                 "/DBBLITE_OFFSCREEN_SURFACES=1",
                 "/DBBLITE_DEVICE_RECOVERY=0",

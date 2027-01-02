@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { PNG } from "pngjs";
@@ -19,6 +20,7 @@ import {
     optionalNativeFixtureTools,
     runFixtureExecutable,
     runGeneratedProgram,
+    runHeaderFixture,
     runNativeFixtureCompiler,
     runRmlUiFixture,
 } from "./native-fixture.js";
@@ -451,6 +453,27 @@ function sums(a: number, b: number) {
     document.body.appendChild(box);
 }
 sums(12, 3);
+function presence(stored: boolean) {
+    const early = document.createElement("div");
+    if (early.querySelector(".late") !== null) throw new Error("markup found before its store");
+    early.innerHTML = '<b class="late">late</b>';
+    const cleared = document.createElement("div");
+    cleared.innerHTML = '<b class="gone">gone</b>';
+    cleared.innerHTML = "";
+    if (cleared.querySelector(".gone") !== null || cleared.querySelectorAll(".gone").length !== 0)
+        throw new Error("cleared markup found");
+    const chosen = document.createElement("div");
+    if (stored) chosen.innerHTML = '<b class="some">some</b>';
+    const found = chosen.querySelector(".some");
+    if ((found !== null) !== stored || chosen.querySelector(".none") !== null)
+        throw new Error("conditional markup");
+    if (found) {
+        found.className = "none";
+        if (chosen.querySelector(".none") !== found) throw new Error("changed class");
+    }
+}
+presence(false);
+presence(true);
 globalThis.close();`,
         { fileName: "choices.ts" },
     );
@@ -481,14 +504,16 @@ test("a standalone document keeps identity and exposes later title changes witho
     const { cpp, manifest } = compileIrSource(
         `const page = document;
 document.title = "Updated";
-console.log(page === document, page.title);`,
+console.log(page === document, page.title, document.title.length);
+document.title += "!";
+console.log(document.title);`,
         { fileName: "document-value.ts" },
     );
     assert.ok(!manifest.features.includes("ui:rml"));
     assert.ok(!manifest.features.includes("input:dom"));
     return t.test("runs natively", { skip: !native }, () => {
         runGeneratedProgram(native!, "ir-browser/document-value", cpp, {
-            expectedOutput: "true Updated\n",
+            expectedOutput: "true Updated 7\nUpdated!\n",
             flags: OBSERVE_CONSOLE_FLAGS,
         });
     });
@@ -1283,6 +1308,132 @@ test("calls a keyboard or touch listener reading its event with its record, and 
         /bbl::ir::event_reading_listener<bbl::PlatformKeyboardEvent>\(listener, /,
     );
     assert.match(held.cpp, /bbl::off_dom_keyboard\(/);
+    // One another store of the field's name may replace is any function,
+    // whatever type the store names its object by: its listener reads the
+    // whole event.
+    const second =
+        '(e) => { e.preventDefault(); console.log("second", e.code); }';
+    const keyboardRecord = (program: string): string | undefined =>
+        /event_reading_listener<bbl::PlatformKeyboardEvent>\([^\n]*?Shape::literal\(\{([^}]*)\}/.exec(
+            compileIrSource(
+                engineProgram(
+                    `    interface Slot { onKey: (e: KeyboardEvent) => void; }\n${program}`,
+                ),
+                { fileName: "dom-field-listener.ts" },
+            ).cpp,
+        )?.[1];
+    const reads = (after: string, declared = ""): string | undefined =>
+        keyboardRecord(`    class Keys {
+        onKey: (e: KeyboardEvent) => void = (e) => { console.log("first", e.key); };
+        listen(): void { window.addEventListener("keydown", this.onKey); }
+    }
+    ${declared}
+    const install = (keys: Keys): void => { ${after} };
+    const keys = new Keys();
+    install(keys);
+    keys.listen();`);
+    assert.equal(reads("void keys;"), '"key"');
+    // Each function the program stores is known: the event has what any reads.
+    assert.equal(
+        reads(`keys.onKey = ${second};`),
+        '"key", "code", "preventDefault"',
+    );
+    const twin = (type: string): string =>
+        `class Twin { onKey: ${type}; more = 1; } void new Twin();`;
+    const listener =
+        '(e: KeyboardEvent) => void = (e) => { console.log("twin", e.key); }';
+    const method =
+        '(e: KeyboardEvent): void { e.preventDefault(); console.log("method", e.code); }';
+    const short = '(e) => { console.log("short", e.key); }';
+    for (const [after, declared] of [
+        [`const slot: Slot = keys; slot.onKey = ${second};`],
+        [`Object.assign(keys, { onKey: ${second} });`],
+        [
+            `(keys as unknown as Record<string, unknown>)[["onKey"][0]!] = ${second};`,
+        ],
+        [`Object.defineProperty(keys, "onKey", { value: ${second} });`],
+        [`Object.defineProperties(keys, { onKey: { value: ${second} } });`],
+        [`Object.defineProperty(keys, "onKey", { get: () => ${second} });`],
+        // Another class: of the same members, wider, or by a cast.
+        [
+            `const same: Same = keys; same.onKey = ${second};`,
+            `class Same { onKey: ${listener}; listen(): void {} } void new Same();`,
+        ],
+        [
+            `const wide: Wide = keys; wide.onKey = ${second};`,
+            "class Wide { onKey: ((e: KeyboardEvent) => void) | null = null; } void new Wide();",
+        ],
+        [
+            `const cast = keys as unknown as Twin; cast.onKey = ${second};`,
+            twin(listener),
+        ],
+        // What another class gives the name: a method of its instances or of
+        // itself, inherited too, an accessor, a static field.
+        ...[
+            [`class Other { onKey${method} }`, "new Other()"],
+            [
+                `class Base { onKey${method} } class Other extends Base {}`,
+                "new Other()",
+            ],
+            [
+                `class Other { get onKey(): Slot["onKey"] { return ${second}; } }`,
+                "new Other()",
+            ],
+            [`class Other { static onKey${method} }`, "Other"],
+            [`class Other { static onKey = ${second}; }`, "Other"],
+            [
+                `class Base { static onKey${method} } class Other extends Base {}`,
+                "Other",
+            ],
+        ].map(
+            ([declared, other]) =>
+                [
+                    `const slots: Slot[] = [keys, ${other}]; for (const slot of slots) window.addEventListener("keydown", slot.onKey);`,
+                    declared!,
+                ] as const,
+        ),
+        [
+            `const other = new Shown(); other.onKey = ${short}; for (const slot of [new Shown(), other]) window.addEventListener("keydown", slot.onKey);`,
+            `class Shown { onKey${method} }`,
+        ],
+        // An object that is no instance runs the method.
+        [
+            `const other = { onKey: ${second}, listen: keys.listen }; other.listen();`,
+        ],
+        [
+            `const other = { onKey: ${second}, listen(): void {} }; keys.listen.call(other);`,
+        ],
+    ] as const) {
+        const whole = reads(
+            after.replaceAll("(e) =>", "(e: KeyboardEvent) =>"),
+            declared,
+        );
+        assert.ok(
+            whole?.includes('"code"') && whole.includes('"preventDefault"'),
+            `${after}: ${whole}`,
+        );
+    }
+    // A field of the literal each call passes, which a store may change
+    // through any name of it.
+    const passed = (written: string): string | undefined =>
+        keyboardRecord(`    const change = (slot: Slot): void => { slot.onKey = ${second}; };
+    const take = (slot: Slot): void => { ${written} window.addEventListener("keydown", slot.onKey); };
+    take({ onKey: ${short} });
+    change({ onKey: ${short} });`);
+    assert.equal(passed(""), '"key"');
+    for (const written of [
+        `slot.onKey = ${second};`,
+        `const other = slot; other.onKey = ${second};`,
+        "change(slot);",
+        `Object.assign(slot, { onKey: ${second} });`,
+        `Object.defineProperty(slot, "onKey", { value: ${second} });`,
+        `for (const each of [slot]) each.onKey = ${second};`,
+    ])
+        assert.match(
+            passed(written.replaceAll("(e) =>", "(e: KeyboardEvent) =>")) ?? "",
+            /"code".*"preventDefault"/,
+            written,
+        );
     // A page lifecycle listener on the window: the pointer family's Window
     // path.
     const unload = compileIrSource(
@@ -1303,7 +1454,7 @@ test("calls a keyboard or touch listener reading its event with its record, and 
         [
             "touchmove",
             "(e) => { const first = e.touches[0]; if (first) console.log(first.radiusX); }",
-            "A touch listener's read of a Touch's radiusX is not spelled yet.",
+            "SDL finger events report no contact geometry or stylus state, so Touch.radiusX is not lowered.",
         ],
         [
             "drop",
@@ -1375,7 +1526,7 @@ test("reads an element's layout extents, a created canvas's client box its UI re
         { fileName: "dom-layout-extents.ts" },
     );
     for (const pattern of [
-        /make_dom_rect\(box.left, box.top, box.bounding_width, box.bounding_height\)/,
+        /bbl::ir::dom_rect_of_box\(bbl::ui_get_client_rect\(\w+, \w+_panel\)\)/,
         /std::round\(bbl::ui_get_client_rect\([^;]*panel[^;]*\)\.unzoomed\(\)\.offset_width\)/,
         /std::round\(bbl::ui_get_client_rect\([^;]*panel[^;]*\)\.unzoomed\(\)\.height\)/,
         /std::round\(bbl::ui_get_client_rect\([^;]*pad[^;]*\)\.unzoomed\(\)\.width\)/,
@@ -1748,10 +1899,16 @@ function apply(css: string, side: boolean) {
 }
 apply(".a{color:red}.c{color:green}", true);
 apply(".b{color:blue}", false);
-apply(String(calls), true);
 console.log(calls);
 globalThis.close();`;
     const { cpp } = compileIrSource(source, { fileName: "styles.ts" });
+    assert.throws(
+        () =>
+            compileIrSource(source + "\napply(String(calls), true);", {
+                fileName: "styles.ts",
+            }),
+        /A <style> element's text is a sheet generation knows here/,
+    );
     assert.equal(cpp.match(/bbl::ui_clear_style_rules\(/g)?.length, 2);
     assert.equal(cpp.match(/bbl::ui_add_class_style\(/g)?.length, 3);
     assert.equal(cpp.match(/bbl::ui_set_text\(/g)?.length, 1);
@@ -1790,9 +1947,7 @@ void ui_set_text(Engine&, UiElementHandle h, std::string text) {
                 "1:1a1c1.a{color:red}.c{color:green}",
                 "4:4b4.b{color:blue}",
                 "3:3b3.b{color:blue}",
-                "52", // Unrecognized text still reaches the setter, with no rule changes.
-                "5:5b5.b{color:blue}",
-                "3",
+                "2",
             ]);
         },
     );
@@ -1938,7 +2093,7 @@ new Swatches().build();
     assert.match(
         compileIrSource(swatches(""), { fileName: "dom-query-retained.ts" })
             .cpp,
-        /auto (t\d+) = bbl::ir::engine_array\(bbl::ui_query_elements\(.*bbl::ir::array_for_each\(\1, t\d+\);/,
+        /bbl::ir::array_for_each\(bbl::ir::engine_array\(bbl::ui_query_elements\(/,
     );
     // An element inserted that the program may not know still queries the retained tree at run time.
     assert.match(
@@ -1948,7 +2103,7 @@ new Swatches().build();
             ),
             { fileName: "dom-query-retained.ts" },
         ).cpp,
-        /auto (t\d+) = bbl::ir::engine_array\(bbl::ui_query_elements\(.*bbl::ir::array_for_each\(\1, t\d+\);/,
+        /bbl::ir::array_for_each\(bbl::ir::engine_array\(bbl::ui_query_elements\(/,
     );
     // An element's focus and blur on a node.
     const blurred = compileIrSource(
@@ -2194,7 +2349,7 @@ test("reads and writes an element's dataset as its data attributes", () => {
     );
     for (const pattern of [
         /bbl::ui_set_attribute\(\w+, \w+card, "data-player-name", std::string\("ada"\)\);/,
-        /bbl::ui_dataset_value\(\w+, \w+card, "data-player-name"\); if \(!found\.has_value\(\)\) return bbl::ir::Value\(\); return bbl::ir::Value\(\*found\);/,
+        /bbl::ir::found_text\(bbl::ui_dataset_value\(\w+, \w+card, "data-player-name"\)\)/,
     ])
         assert.match(cpp, pattern);
 });
@@ -2363,7 +2518,7 @@ test("queries the document and elements by literal selectors as retained queries
     ])
         assert.match(cpp, pattern);
     const runtimeQuery = compileIrSource(
-        engineProgram(`    const selector: string = String(".x");
+        engineProgram(`    const selector: string = Math.random() < 2 ? ".x" : ".y";
     console.log(document.querySelector(selector));`),
         { fileName: "dom-query-runtime.ts" },
     );
@@ -2600,6 +2755,300 @@ post(null);`,
     });
 });
 
+test("an event's methods act on its dispatch, whichever target it has", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const log = (...values: unknown[]): void => console.log(values.join(" "));
+const channel = new MessageChannel();
+channel.port2.onmessage = (event: MessageEvent) => {
+    const target = event.target === channel.port2;
+    event.preventDefault();
+    event.stopPropagation();
+    log("message", event.type, String(event.data), target, event.composedPath().length);
+    if (event.data === "last") {
+        channel.port1.close();
+        channel.port2.close();
+        setTimeout(() => globalThis.close(), 0);
+    }
+};
+const controller = new AbortController();
+controller.signal.addEventListener("abort", (event) => {
+    log("abort", event.type, event.target === controller.signal, event.composedPath().length);
+    event.stopImmediatePropagation();
+});
+controller.signal.addEventListener("abort", () => log("not after stopImmediatePropagation"));
+controller.abort();
+const other = new AbortController();
+let kept: Event | undefined;
+other.signal.addEventListener("abort", (event) => {
+    event.stopPropagation();
+    event.preventDefault();
+    kept = event;
+});
+other.signal.addEventListener("abort", () => log("second abort listener"));
+other.abort();
+log("after the dispatch", kept!.composedPath().length);
+let errors = 0;
+window.addEventListener("error", (event) => {
+    errors++;
+    log("error", event.type, event.message.includes("failure"), event.composedPath().length);
+    event.preventDefault();
+    if (errors === 1) event.stopImmediatePropagation();
+});
+window.addEventListener("error", (event) => {
+    event.stopPropagation();
+    log("second error listener", errors);
+});
+window.addEventListener("unhandledrejection", (event) => {
+    event.preventDefault();
+    log("rejection", event.type, (event.reason as Error).message);
+    channel.port1.postMessage("last");
+});
+channel.port1.postMessage("first");
+setTimeout(() => { throw new Error("failure one"); }, 0);
+setTimeout(() => { throw new Error("failure two"); }, 1);
+setTimeout(() => { void Promise.reject(new Error("rejected")); }, 5);
+const bare = {} as Event;
+try { bare.preventDefault(); } catch (error) { log((error as Error).name); }
+try { bare.composedPath(); } catch (error) { log((error as Error).name); }
+const absent = [undefined as unknown as Event];
+try { absent[0]!.stopPropagation(); } catch (error) { log((error as Error).name); }
+absent[0]?.preventDefault();
+log("optional");`,
+        { fileName: "event-methods.ts" },
+    );
+    if (!native) {
+        t.skip("Requires the Windows native fixture compiler.");
+        return;
+    }
+    runGeneratedProgram(
+        native,
+        "ir-browser/event-methods",
+        cpp + headlessRealmHost({ errors: true, timeoutMs: 2000 }),
+        {
+            flags: [
+                ...irRuntimeMacroFlags(manifest.features),
+                "/DBBLITE_WORKERS=1",
+                ...OBSERVE_CONSOLE_FLAGS,
+            ],
+            timeoutMs: 5000,
+            // As Chrome prints it.
+            expectedOutput: [
+                "abort abort true 1",
+                "second abort listener",
+                "after the dispatch 0",
+                "TypeError",
+                "TypeError",
+                "TypeError",
+                "optional",
+                "message message first true 1",
+                "error error true 1",
+                "error error true 1",
+                "second error listener 2",
+                "rejection unhandledrejection rejected",
+                "message message last true 1",
+                "",
+            ].join("\n"),
+        },
+    );
+});
+
+test(
+    "a worker's error and a request's failure obey their event's methods",
+    { skip: !native },
+    () => {
+        runHeaderFixture(native!, "ir-event-methods-check", [
+            "/DBBLITE_WORKERS=1",
+            "/DBBLITE_OFFSCREEN_SURFACES=1",
+            "/DBBLITE_WEB_OBJECTS=1",
+        ]);
+    },
+);
+
+test("the idle callback functions are the Window's, however they are read", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `type Idle = Window & { requestIdleCallback?: typeof requestIdleCallback };
+const held = window as Idle;
+console.log("requestIdleCallback" in window, "cancelIdleCallback" in window);
+console.log(typeof (window as { requestIdleCallback?: unknown }).requestIdleCallback, typeof (window as any).requestIdleCallback, typeof held.requestIdleCallback);
+console.log(!!held.requestIdleCallback, typeof globalThis.requestIdleCallback);
+console.log(held.requestIdleCallback === requestIdleCallback);
+console.log(typeof (window as { requestIdleCallback?: (work: () => void) => number }).requestIdleCallback?.(() => console.log("called through a cast")));
+(window as any).cancelIdleCallback((window as any).requestIdleCallback(() => console.log("cancelled")));
+const run = held.requestIdleCallback;
+if (run) run(() => { console.log("ran"); globalThis.close(); });
+else console.log("no idle");`,
+        { fileName: "idle-functions.ts" },
+    );
+    if (!native) {
+        t.skip("Requires the Windows native fixture compiler.");
+        return;
+    }
+    runGeneratedProgram(
+        native,
+        "ir-browser/idle-functions",
+        cpp + headlessRealmHost({ timeoutMs: 2000 }),
+        {
+            flags: [
+                ...irRuntimeMacroFlags(manifest.features),
+                "/DBBLITE_WORKERS=1",
+                ...OBSERVE_CONSOLE_FLAGS,
+            ],
+            timeoutMs: 5000,
+            // As Chrome prints it.
+            expectedOutput: [
+                "true true",
+                "function function function",
+                "true function",
+                "true",
+                "number",
+                "called through a cast",
+                "ran",
+                "",
+            ].join("\n"),
+        },
+    );
+});
+
+test("a busy loop runs an idle callback at its timeout, one without when it has time", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `const TIMEOUT_MS = 100;
+const BUSY_MS = 400;
+const started = Date.now();
+let busy = true;
+let waiting = 3;
+const { port1, port2 } = new MessageChannel();
+port1.onmessage = () => {
+    const from = Date.now();
+    while (Date.now() - from < 10);
+    busy = Date.now() - started < BUSY_MS;
+    if (busy) port2.postMessage(0);
+};
+port2.postMessage(0);
+function report(name: string, ...facts: unknown[]): void {
+    console.log(name, ...facts);
+    waiting -= 1;
+    if (waiting === 0) globalThis.close();
+}
+const idleSave = (): void => {
+    const ric = (window as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback;
+    if (ric) {
+        ric(() => report("save", "idle callback", Date.now() - started >= TIMEOUT_MS, busy), { timeout: TIMEOUT_MS });
+    } else {
+        report("save", "at once", busy);
+    }
+};
+const browserIdle = (work: (remainingMs: number) => void, urgent: boolean): void => {
+    if (typeof requestIdleCallback === "function") {
+        requestIdleCallback((deadline) => work(deadline.timeRemaining()), urgent ? { timeout: TIMEOUT_MS } : undefined);
+    } else {
+        setTimeout(() => work(urgent ? 0 : Number.POSITIVE_INFINITY), urgent ? 0 : TIMEOUT_MS);
+    }
+};
+idleSave();
+browserIdle((left) => report("urgent", left, Date.now() - started >= TIMEOUT_MS, busy), true);
+browserIdle((left) => report("prebake", left > 0 && left <= 50, busy), false);`,
+        { fileName: "idle-timeouts.ts" },
+    );
+    if (!native) {
+        t.skip("Requires the Windows native fixture compiler.");
+        return;
+    }
+    runGeneratedProgram(
+        native,
+        "ir-browser/idle-timeouts",
+        cpp + headlessRealmHost({ timeoutMs: 4000 }),
+        {
+            flags: [
+                ...irRuntimeMacroFlags(manifest.features),
+                "/DBBLITE_WORKERS=1",
+                ...OBSERVE_CONSOLE_FLAGS,
+            ],
+            timeoutMs: 8000,
+            // As Chrome prints it.
+            expectedOutput: [
+                "save idle callback true true",
+                "urgent 0 true true",
+                "prebake true false",
+                "",
+            ].join("\n"),
+        },
+    );
+});
+
+test("a worker's global has no member of the Window alone", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-worker-globals-"));
+    try {
+        writeFileSync(
+            join(directory, "globals-worker.ts"),
+            `const answers: unknown[] = [];
+const thrown = (run: () => unknown): string => {
+    try {
+        return String(run());
+    } catch (error) {
+        return (error as Error).name;
+    }
+};
+answers.push(typeof requestIdleCallback, typeof cancelIdleCallback, typeof self.requestIdleCallback, typeof globalThis.requestIdleCallback);
+answers.push("requestIdleCallback" in self, "cancelIdleCallback" in self, "requestIdleCallback" in globalThis);
+answers.push(String(self.requestIdleCallback), String((self as { requestIdleCallback?: unknown }).requestIdleCallback));
+answers.push(thrown(() => requestIdleCallback), thrown(() => requestIdleCallback(() => {})), thrown(() => self.requestIdleCallback(() => {})));
+answers.push(thrown(() => (self as { requestIdleCallback?: typeof requestIdleCallback }).requestIdleCallback?.(() => {})));
+answers.push(typeof localStorage, typeof AudioContext, typeof window, thrown(() => localStorage.getItem("a")));
+answers.push(typeof navigator, typeof performance, "navigator" in self);
+self.postMessage(answers.join());`,
+        );
+        const { cppFiles, manifest } = compileIrSource(
+            `const worker = new Worker(new URL("./globals-worker.ts", import.meta.url), { type: "module" });
+worker.addEventListener("message", (event: MessageEvent<string>) => {
+    console.log(event.data);
+    console.log(typeof requestIdleCallback, "requestIdleCallback" in window);
+    globalThis.close();
+});`,
+            { fileName: join(directory, "main.ts") },
+        );
+        if (!native) {
+            t.skip("Requires the Windows native fixture compiler.");
+            return;
+        }
+        const module = [...cppFiles].find(([path]) =>
+            path.startsWith("sources/workers/"),
+        )![1];
+        runGeneratedProgram(
+            native,
+            "ir-browser/worker-globals",
+            [
+                module,
+                cppFiles.get("main.cpp")!,
+                headlessRealmHost({ timeoutMs: 4000 }),
+            ].join("\n"),
+            {
+                flags: [
+                    ...irRuntimeMacroFlags(manifest.features),
+                    "/DBBLITE_WORKERS=1",
+                    ...OBSERVE_CONSOLE_FLAGS,
+                ],
+                timeoutMs: 8000,
+                // As Chrome prints it.
+                expectedOutput: [
+                    [
+                        "undefined,undefined,undefined,undefined",
+                        "false,false,false",
+                        "undefined,undefined",
+                        "ReferenceError,ReferenceError,TypeError",
+                        "undefined",
+                        "undefined,undefined,undefined,ReferenceError",
+                        "object,object,true",
+                    ].join(),
+                    "function true",
+                    "",
+                ].join("\n"),
+            },
+        );
+    } finally {
+        rmSync(directory, { recursive: true, force: true });
+    }
+});
+
 test("an object store cursor keeps its primary key and finishes before the transaction", (t) => {
     const { cpp, manifest } = compileIrSource(
         `const open = indexedDB.open("records", 2);
@@ -2642,7 +3091,11 @@ open.onsuccess = () => {
         console.log("complete");
         db.close();
         const older = indexedDB.open("records", 1);
-        older.onerror = () => { console.log(older.error?.name); globalThis.close(); };
+        older.onerror = (event) => {
+            event.preventDefault();
+            console.log(older.error?.name, event.type, event.target === older, event.composedPath().length);
+            globalThis.close();
+        };
     };
 };`,
         { fileName: "cursor.ts" },
@@ -2688,12 +3141,15 @@ open.onsuccess = () => {
                     },
                 }).replaceAll("\r\n", "\n");
             try {
-                assert.equal(run(), "upgrade\ncomplete\nVersionError\n");
                 assert.equal(
                     run(),
-                    "first application/octet-stream 3\ntrue true 255\n255\n3 3 second\na a first\nend\ncomplete\nVersionError\n",
+                    "upgrade\ncomplete\nVersionError error true 1\n",
                 );
-                assert.equal(run(), "complete\nVersionError\n");
+                assert.equal(
+                    run(),
+                    "first application/octet-stream 3\ntrue true 255\n255\n3 3 second\na a first\nend\ncomplete\nVersionError error true 1\n",
+                );
+                assert.equal(run(), "complete\nVersionError error true 1\n");
             } finally {
                 rmSync(root, { recursive: true, force: true });
             }
@@ -2765,7 +3221,7 @@ test("appends to the document's body, and spread nodes in order", () => {
         { fileName: "dom-body.ts" },
     );
     for (const pattern of [
-        /for \(const auto& node : .*\) \{ if \(const auto\* text = node\.get_if<std::string>\(\)\) bbl::ui_append_text\(\w+, parent, \*text\); else static_cast<void>\(bbl::ui_append_child\(\w+, parent, bbl::ir::unbox_engine<bbl::UiElementRef>\(node, "a DOM node"\)\)\); \} \}\(\w+list\)/,
+        /(?:const auto& parent = \w+list;|parent = \w+list)[^]*for \(const auto& node : .*\) \{ if \(const auto\* text = node\.get_if<std::string>\(\)\) bbl::ui_append_text\(\w+, parent, \*text\); else static_cast<void>\(bbl::ui_append_child\(\w+, parent, bbl::ir::unbox_engine<bbl::UiElementRef>\(node, "a DOM node"\)\)\); \}/,
         /bbl::ui_append_child\(\w+, bbl::ui_document_root\(\w+, bbl::UiDocumentPart::Body\), \w+list\)/,
     ])
         assert.match(cpp, pattern);
@@ -2954,8 +3410,8 @@ const url = URL.createObjectURL(new Blob(["bytes"]));
     assert.deepEqual(codecs("console.log(url); URL.revokeObjectURL(url);"), []);
 });
 
-test("registers image load/error listeners and reads natural dimensions and canvas image data", () => {
-    const { cpp } = compileIrSource(
+test("registers image load/error handlers and listeners and reads natural dimensions and canvas image data", (t) => {
+    const { cpp, manifest } = compileIrSource(
         engineProgram(`    const img = document.createElement("img");
     let loaded = 0;
     const onErr = () => {
@@ -2965,6 +3421,8 @@ test("registers image load/error listeners and reads natural dimensions and canv
         loaded = img.naturalWidth + img.naturalHeight;
     };
     img.onerror = onErr;
+    img.addEventListener("load", onErr);
+    img.onload = null;
     const buffer = document.createElement("canvas");
     const ctx = buffer.getContext("2d");
     if (ctx) {
@@ -2973,11 +3431,46 @@ test("registers image load/error listeners and reads natural dimensions and canv
     }`),
         { fileName: "image-load-and-pixels.ts" },
     );
-    assert.match(cpp, /bbl::on_dom_pointer\([^;]*, "load",/);
-    assert.match(cpp, /bbl::on_dom_pointer\([^;]*, "error",/);
+    // A handler is one slot, which each store replaces and null empties.
+    assert.equal(
+        cpp.match(/bbl::set_dom_pointer_handler\([^;]*, "load",/g)?.length,
+        2,
+    );
+    assert.match(cpp, /bbl::set_dom_pointer_handler\([^;]*, "error",/);
+    assert.equal(cpp.match(/bbl::on_dom_pointer\([^;]*, "load",/g)?.length, 1);
     assert.match(cpp, /bbl::ui_image_natural_width\(/);
     assert.match(cpp, /bbl::ui_image_natural_height\(/);
     assert.match(cpp, /bbl::ui_canvas_get_image_data\(/);
+    buildIrNative(
+        t,
+        "ir-browser-native/image-handlers",
+        cpp,
+        manifest.features,
+        { flags: HEADLESS_REALM_FLAGS },
+    );
+});
+
+test("a media element's members are its video's", () => {
+    const compile = (body: string): string =>
+        compileIrSource(
+            engineProgram(`    const video = document.createElement("video");
+    const media: HTMLMediaElement = video;
+${body}`),
+            { fileName: "media-members.ts" },
+        ).cpp;
+    const cpp =
+        compile(`    const quiet = (each: HTMLMediaElement): void => { each.muted = true; };
+    media.loop = true;
+    quiet(media);
+    console.log(media.loop, media.duration, media.muted);`);
+    assert.match(cpp, /bbl::ui_set_boolean_attribute\([^;]*, "loop", true\)/);
+    assert.match(cpp, /bbl::ui_video_set_muted\(/);
+    assert.match(cpp, /quiet_NaN\(\)/);
+    for (const name of ["volume", "currentTime"])
+        assert.throws(
+            () => compile(`    media.${name} = 0.5;`),
+            /writes are not lowered: a video element without a decoder/,
+        );
 });
 
 test("spells window storage listeners reading StorageEvent fields", () => {
@@ -3171,7 +3664,6 @@ test(
             {
                 members: ["defaultPrevented", "currentTarget"],
                 methods: [],
-                methodCalls: new Set(),
                 async: false,
                 touchMembers: [],
             },
@@ -3200,8 +3692,7 @@ int main() {
         std::printf("%d %d;", prevented(), active());
     }, true);
     listeners.add(window, "keydown", 2, [](const auto& event) { event.prevent_default(); });
-    listeners.dispatch(bbl::dom_event(bbl::PlatformKeyboardEvent{}, "keydown", {window}),
-                       [](auto& callback, const auto& event) { callback(event); }, &engine);
+    listeners.dispatch(bbl::dom_event(bbl::PlatformKeyboardEvent{}, "keydown", {window}), &engine);
     std::printf("%d %d", prevented(), active());
 }
 `,
@@ -3219,7 +3710,6 @@ test(
             {
                 members: ["clientX", "target"],
                 methods: ["getCoalescedEvents"],
-                methodCalls: new Set(),
                 async: false,
                 touchMembers: [],
             },
@@ -3242,7 +3732,7 @@ int main() {
     const auto window = bbl::DomEventTarget::window();
     bbl::DomEventListeners<bbl::PlatformMouseEvent> listeners;
     const auto samples = [](const Value& record) {
-        return call_event_value_method(record, "getCoalescedEvents");
+        return call_named_method(record, "getCoalescedEvents");
     };
     for (const char* type : {"pointerdown", "pointermove", "pointerup"}) {
         listeners.add(window, type, 1, [&](const auto& event) {
@@ -3254,7 +3744,7 @@ int main() {
         auto event = bbl::dom_event(
             bbl::PlatformMouseEvent{.buttons = 1, .client_x = 57, .client_y = 68}, type, {window});
         event.dom->time_stamp = 32;
-        listeners.dispatch(event, [](auto& callback, const auto& payload) { callback(payload); }, &engine);
+        listeners.dispatch(event, &engine);
     }
     const auto first = samples(retained), second = samples(retained);
     if (length_of(first) != 1 || first == second)
@@ -3414,6 +3904,187 @@ globalThis.close();
         imageDecoder: true,
         macros: { BBLITE_WORKERS: 1 },
     });
+});
+
+test("innerHTML parses a run-time text that may hold markup, and escapes one that cannot", (t) => {
+    const store = (setup: string, markup: string) =>
+        compileIrSource(
+            `${setup}
+const host = document.createElement("div");
+document.body.appendChild(host);
+host.innerHTML = ${markup};`,
+            { fileName: "runtime-markup.ts" },
+        );
+    const icon = "<svg width='4' height='4'><rect width='4' height='4'/></svg>";
+    for (const [setup, markup, svg] of [
+        [
+            `function icon(n: number): string { return "${icon}" + n; }`,
+            "icon(Math.random())",
+            true,
+        ],
+        [
+            `const ICONS: Record<string, string> = { a: "${icon}", b: "<b>x</b>" };`,
+            'ICONS[Math.random() > 0.5 ? "a" : "b"]!',
+            true,
+        ],
+        [
+            `const parts: string[] = [];
+parts.push("${icon}");
+if (Math.random() > 0.5) parts.push("<b>x</b>");`,
+            'parts.join("")',
+            true,
+        ],
+        [
+            'const name = localStorage.getItem("name") ?? "you";',
+            '"<b>" + name + "</b>"',
+            false,
+        ],
+    ] as const) {
+        const { cpp, manifest } = store(setup, markup);
+        assert.match(
+            cpp,
+            /if \(bbl::ui_holds_markup\(markup_text_0\)\) bbl::ui_set_inner_html\(.*; else bbl::ui_set_inner_rml\(/,
+            markup,
+        );
+        assert.equal(manifest.features.includes("ui:inline-svg"), svg, markup);
+    }
+    for (const [setup, markup] of [
+        ["", '"<b>" + Math.random() + "</b>"'],
+        [
+            "const ms = (n: number): string => `${n.toFixed(1)} ms`;",
+            "`<b>${ms(performance.now())}</b>`",
+        ],
+        ["", '"<b>" + String(performance.now()).slice(0, 4) + "</b>"'],
+    ] as const)
+        assert.match(
+            store(setup, markup).cpp,
+            /^(?!.*ui_holds_markup).*bbl::ui_set_inner_rml\(.*bbl::ui_escape_rml\(/m,
+            markup,
+        );
+    runWindowUi(
+        t,
+        "ui-runtime-markup",
+        compileIrSource(
+            `function show(id: string, markup: string): void {
+    const host = document.createElement("div");
+    host.id = id;
+    document.body.appendChild(host);
+    host.innerHTML = "<b>" + markup + "</b>";
+}
+const now = performance.now();
+show("plain", now >= 0 ? "plain" : String(now));
+show("parsed", now >= 0 ? "<i>a</i> &amp; b" : String(now));
+globalThis.close();`,
+            { fileName: "runtime-markup-window.ts" },
+        ).cpp,
+    );
+});
+
+test("tells whether an element's innerHTML is the empty string", (t) => {
+    const { cpp } = compileIrSource(
+        `const report = (label: string, value: boolean, expected: boolean): void => {
+    if (value !== expected) throw new Error(label);
+};
+const icon = document.createElement("span");
+document.body.appendChild(icon);
+let stores = 0;
+const set = (on: boolean): void => {
+    if (icon.classList.contains("on") === on && icon.innerHTML !== "") return;
+    icon.className = on ? "i on" : "i";
+    icon.innerHTML = on ? "<svg><path d='M0 0h4v4z'/></svg>" : "<span></span>";
+    stores++;
+};
+set(false);
+set(false);
+set(true);
+set(true);
+report("stores", stores === 2, true);
+const host = document.createElement("div");
+document.body.appendChild(host);
+report("new", host.innerHTML === "", true);
+host.textContent = "text";
+report("text", host.innerHTML === "", false);
+host.textContent = "";
+report("no text", "" == host.innerHTML, true);
+host.appendChild(document.createTextNode(""));
+report("empty text node", host.innerHTML === "", true);
+host.appendChild(document.createElement("b"));
+report("empty element", host.innerHTML != "", true);
+host.innerHTML = "";
+report("cleared", host.innerHTML !== "", false);
+globalThis.close();`,
+        { fileName: "empty-markup.ts" },
+    );
+    assert.match(cpp, /bbl::ui_markup_empty\(/);
+    runWindowUi(t, "ui-empty-markup", cpp);
+});
+
+test("reads of a measure of the Window give what the program puts in its place", (t) => {
+    const { cpp } = compileIrSource(
+        `const report = (label: string, value: unknown, expected: unknown): void => {
+    if (value !== expected) throw new Error(label + ": " + String(value));
+};
+const page: any = window;
+const wide = (): number => window.innerWidth;
+report("host", wide() + page.innerHeight, 1120);
+Object.defineProperties(window, {
+    innerWidth: { configurable: true, writable: true, value: 1024 },
+    innerHeight: { configurable: true, value: 800 },
+});
+report("defined", wide(), 1024);
+report("bare", innerWidth + innerHeight, 1824);
+report("another type", (window as any).innerHeight, 800);
+(window as any).innerWidth = 7;
+report("stored", wide(), 7);
+page.innerWidth = 8;
+report("alias", page.innerWidth + wide(), 16);
+Object.assign(window, { innerWidth: 9 });
+report("assigned", innerWidth, 9);
+Object.defineProperty(window, "innerHeight", { get: () => wide() + 1 });
+report("getter", window.innerHeight, 10);
+globalThis.close();`,
+        { fileName: "window-measures.ts" },
+    );
+    runWindowUi(t, "ui-window-measures", cpp);
+});
+
+test("refuses a write to a host property of the Window, an innerHTML read and a stream source's start", () => {
+    const refusal = (source: string, message: RegExp) =>
+        assert.throws(
+            () => compileIrSource(source, { fileName: "host-refusal.ts" }),
+            (error: unknown) =>
+                error instanceof IrRefusal && message.test(error.message),
+            source,
+        );
+    const own = /write to the Window's own property (?:innerWidth|onresize)/;
+    for (const source of [
+        "(window as any).innerWidth += 3;",
+        "const page: any = window; page.innerWidth++;",
+        "delete (window as any).innerWidth;",
+        "window.onresize = () => { document.title = 'resized'; };",
+        "Object.assign(window, { onresize: null });",
+    ])
+        refusal(source, own);
+    // A property of the program's own is the program's.
+    compileIrSource(
+        "(window as any).hook = 3; document.title = String((window as any).hook);",
+        { fileName: "window-hook.ts" },
+    );
+    const page = `const host = document.createElement("div");
+document.body.append(host);`;
+    refusal(
+        `${page}
+host.innerHTML = "<b>x</b>";
+document.title = host.innerHTML;`,
+        /DOM property innerHTML of an element is not spelled yet/,
+    );
+    for (const member of ["start() {}", "type: undefined"])
+        refusal(
+            `${page}
+const stream = new ReadableStream<Uint8Array>({ ${member}, pull(controller) { controller.close(); } });
+void stream.cancel();`,
+            /A ReadableStream source's (?:start|type) is not spelled yet/,
+        );
 });
 
 test("static innerHTML form controls own state, listeners, label activation and maxlength", (t) => {

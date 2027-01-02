@@ -357,8 +357,8 @@ function Get-MaintainedPatches([string]$Library, [string[]]$Variants = @(), [str
 
 # The files a $Library artifact built for $Variants depends on: its pin file
 # and builder (native/patches/manifest.json, or -Builder when a minimal variant
-# uses a sibling script), the manifest, the patch-identity owner and the
-# patches the build applies. Build-DependencyArtifact's inputs.
+# uses a sibling script), Dawn's common options, the manifest, the
+# patch-identity owner and the patches the build applies. Build-DependencyArtifact's inputs.
 function Get-DependencyInputs(
     [string]$Library,
     [string[]]$Variants = @(),
@@ -377,6 +377,7 @@ function Get-DependencyInputs(
         (Join-Path $root $selectedBuilder),
         $manifestPath,
         (Join-Path $root 'native/patch-identity.cmake')
+    ) + @(if ($Library -eq 'dawn') { Join-Path $PSScriptRoot 'dawn-options.psm1' }
     ) + @(Get-MaintainedPatches $Library $Variants $CMake | ForEach-Object Path)
 }
 

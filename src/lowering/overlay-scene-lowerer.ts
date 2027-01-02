@@ -5,6 +5,7 @@ import {
     equalityOperator,
     operandYield,
     unwrapExpression,
+    soleDeclaration,
 } from "../compiler/syntax.js";
 import {
     lowerPinnedBody,
@@ -32,8 +33,9 @@ const overlayRefusals = {
 
 /**
  * registerScene's overlay hook, the pinned shape of the runtime's
- * composition (runtime.hpp `composited_scenes`): registerScene leaves every
- * scene clearing its surface unless `createOverlayScene` made it. Asserted
+ * composition (pal_composited_scenes.hpp): registerScene leaves every
+ * scene that `createOverlayScene` did not make to its own frame graph, whose
+ * default render task clears the surface. Asserted
  * for every program, since both renderers draw that composition whether or
  * not one builds an overlay.
  */
@@ -324,12 +326,8 @@ function overlayListScope(
                 ];
             }
             if (!ts.isVariableStatement(statement)) return undefined;
-            const [declaration] = statement.declarationList.declarations;
-            if (
-                statement.declarationList.declarations.length !== 1 ||
-                !declaration?.initializer ||
-                !ts.isIdentifier(declaration.name)
-            )
+            const declaration = soleDeclaration(statement);
+            if (!declaration?.initializer || !ts.isIdentifier(declaration.name))
                 return undefined;
             const name = declaration.name.text;
             const initializer = declaration.initializer;
@@ -641,7 +639,7 @@ Scene create_overlay_scene(const Scene& base_scene, OverlayTargets targets) {
             throw std::runtime_error("createOverlayScene requires a distinct single-sample resolve target matching its multisample color format.");
     }
     Scene scene = create_scene_context(engine);
-    scene.clear_color = Color4{0.0f, 0.0f, 0.0f, 0.0f};
+    scene.clear_color = ClearColor{0.0, 0.0, 0.0, 0.0};
     scene.state->default_render_task_samples = rt.samples;
     RenderTargetOptions depth{};
     depth.has_color = false;

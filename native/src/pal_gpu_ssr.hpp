@@ -14,23 +14,24 @@
 #include <bblite/runtime.hpp>
 #include "pal_gpu_common.hpp"
 #include "pal_gpu_targets.hpp"
+#include "pal_gpu_textures.hpp"
 
+#if BBLITE_HAS_PREFILTER_CUBE || BBLITE_HAS_SSR
+#include <bblite/upstream/prefilter_cube_params.hpp>
+#endif
 #if BBLITE_HAS_SSR
-#include <bblite/upstream/pinned_mat4_invert.hpp>
 #include <bblite/upstream/renderer_plan.hpp>
+#include <bblite/upstream/ssr_uniforms.hpp>
+#include <bblite/upstream/ssr_validation.hpp>
 #endif
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstdint>
-#include <stdexcept>
+#include <optional>
 #include <string>
 
 namespace bbl::pal {
-
-inline constexpr float kPrefilterLodGenerationScale = 0.8f;
-inline constexpr std::uint32_t kSsrMaxColorLod = 8u;
 
 inline std::uint32_t ssr_mip_level_count(std::uint32_t width, std::uint32_t height) {
     return render_target_mip_level_count(width, height);
@@ -62,107 +63,93 @@ load_cube_texture_faces(const std::array<std::string, 6>& face_paths, std::uint3
 
 /** Uniform block for `PREFILTER_WGSL` (`prefilter-cube-texture.ts`), padded to 32 bytes.
  *  Lane 6 carries `face` for SDL_GPU's single-layer storage-texture projection. */
-inline std::array<float, 8> pack_prefilter_cube_params(std::uint32_t mip_size, std::uint32_t size,
+inline std::array<float, 8> pack_prefilter_cube_params(std::uint32_t size,
                                                        std::uint32_t source_mips, std::uint32_t mip,
                                                        bool gamma_space, std::uint32_t face = 0u) {
-    const double alpha =
-        mip == 0u
-            ? 0.0
-            : (std::min)(std::pow(2.0, static_cast<double>(mip) /
-                                           static_cast<double>(kPrefilterLodGenerationScale)) /
-                             static_cast<double>(size),
-                         1.0);
-    return {
-        static_cast<float>(mip_size),
-        static_cast<float>(size),
-        static_cast<float>(source_mips > 0u ? source_mips - 1u : 0u),
-        static_cast<float>(alpha),
-        gamma_space ? 2.2f : 1.0f,
-        source_mips > 1u ? 512.0f : 1024.0f,
-        static_cast<float>(face),
-        0.0f,
-    };
+    const auto lanes = upstream::prefilter_cube_params(size, source_mips, mip, gamma_space);
+    std::array<float, 8> params{};
+    std::copy(lanes.begin(), lanes.end(), params.begin());
+    params[6] = static_cast<float>(face);
+    return params;
 }
 #endif
 
 #if BBLITE_HAS_SSR
-/** 72-float (288-byte) uniform block for `screen-space-reflection-wgsl.ts`. */
-inline std::array<float, 72> pack_ssr_uniforms(const Engine& engine, const SsrTaskOptions& task,
-                                               std::uint32_t width, std::uint32_t height,
-                                               std::uint32_t traced_width,
-                                               std::uint32_t traced_height, bool mipmapped,
-                                               std::uint32_t color_mips, float env_scale,
-                                               float env_offset, bool has_env) {
-    const CameraRecord& camera = handle_at(engine.cameras, task.camera);
-    const double aspect = upstream::effective_aspect_ratio(camera, static_cast<double>(width),
-                                                           static_cast<double>(height));
-    const std::array<float, 16> projection = upstream::build_scene_projection(camera, aspect);
-    const auto inverse = upstream::mat4_invert_storage(projection);
-    if (!inverse)
-        throw std::runtime_error("SSR camera projection matrix is singular.");
-    const std::array<float, 16> view = upstream::build_camera_view_matrix(camera);
-    std::array<float, 72> data{};
-    for (std::size_t i = 0; i < 16; ++i) {
-        data[i] = projection[i];
-        data[16 + i] = (*inverse)[i];
-        data[32 + i] = view[i];
+/** Traced width/height for an SSR task, applying its reduced resolution's scale. */
+inline std::pair<std::uint32_t, std::uint32_t>
+ssr_traced_extent(const SsrTaskOptions& opts, std::uint32_t width, std::uint32_t height) {
+    const auto edge = [scale = upstream::ssr_resolution_scale(opts)](std::uint32_t size) {
+        return (std::max)(1u, static_cast<std::uint32_t>(upstream::ssr_traced_edge(size, scale)));
+    };
+    return {edge(width), edge(height)};
+}
+
+/** The output a disabled SSR task last cleared: the pin's `disabledCleared`. */
+struct SsrDisabledClear {
+    /** The cleared target's `allocation`; none after a traced frame. */
+    std::optional<std::uint32_t> cleared{};
+
+    /** Whether this disabled frame clears the output, which a rebuild leaves undefined. */
+    bool takes(std::uint32_t allocation) {
+        if (cleared == allocation)
+            return false;
+        cleared = allocation;
+        return true;
     }
-    data[48] = static_cast<float>(width);
-    data[49] = static_cast<float>(height);
-    data[50] = static_cast<float>(traced_width);
-    data[51] = static_cast<float>(traced_height);
-    data[52] = static_cast<float>(task.max_distance);
-    data[53] = static_cast<float>(task.max_steps);
-    data[54] = static_cast<float>(task.thickness);
-    data[55] = static_cast<float>(task.bias);
-    data[56] = static_cast<float>(task.edge_fade);
-    data[57] = static_cast<float>(task.max_roughness);
-    data[58] = static_cast<float>(task.roughness_fade_start);
-    data[59] = camera.orthographic ? 1.0f : 0.0f;
-    data[60] = static_cast<float>(task.roughness_blur);
-    data[61] = mipmapped ? static_cast<float>(
-                               (std::min)(color_mips > 0u ? color_mips - 1u : 0u, kSsrMaxColorLod))
-                         : 0.0f;
-    data[62] = static_cast<float>(traced_height) * 0.5f;
-    data[63] = static_cast<float>(ssr_mip_level_count(traced_width, traced_height) - 1u);
-    data[64] = env_scale;
-    data[65] = env_offset;
-    data[66] = has_env ? static_cast<float>(task.environment_intensity) : 0.0f;
-    data[67] = static_cast<float>(task.environment_rotation_y);
-    data[68] = static_cast<float>(task.min_reflectance);
+};
+
+/** Whether a task resolves and filters its trace by roughness. */
+inline bool ssr_blurs(const SsrTaskOptions& opts) {
+    return opts.roughness_blur > 0.0 && opts.max_roughness > 0.0;
+}
+
+/** The environment a task reads where it finds no hit. */
+enum class SsrEnvironment : std::uint8_t { none, cube, scene };
+
+inline SsrEnvironment ssr_environment(const FrameTaskRecord& task) {
+    if (task.ssr.environment_cube.value != invalid_handle)
+        return SsrEnvironment::cube;
+    return task.ssr.use_scene_environment &&
+                   environment_cube_present(task.source_scene->environment)
+               ? SsrEnvironment::scene
+               : SsrEnvironment::none;
+}
+
+/** What `task`, an SSR task, reads this frame of a `width` x `height` source. */
+inline upstream::SsrFrame ssr_frame(const Engine& engine, const FrameTaskRecord& task,
+                                    std::uint32_t width, std::uint32_t height,
+                                    std::uint32_t color_mips, SsrEnvironment environment) {
+    const auto [traced_width, traced_height] = ssr_traced_extent(task.ssr, width, height);
+    double environment_scale = 0.0;
+    if (environment == SsrEnvironment::cube)
+        environment_scale = upstream::prefilter_lod_generation_scale;
+    else if (environment == SsrEnvironment::scene)
+        environment_scale = task.source_scene->environment.lod_generation_scale;
+    return {.camera = handle_at(engine.cameras, task.ssr.camera),
+            .width = width,
+            .height = height,
+            .traced_width = traced_width,
+            .traced_height = traced_height,
+            .color_mips = color_mips,
+            .environment_scale = environment_scale,
+            .has_environment = environment != SsrEnvironment::none};
+}
+
+/** The uniform block of `screen-space-reflection-wgsl.ts`. */
+inline std::array<float, upstream::ssr_uniform_floats>
+pack_ssr_uniforms(const SsrTaskOptions& task, const upstream::SsrFrame& frame) {
+    std::array<float, upstream::ssr_uniform_floats> data{};
+    upstream::write_ssr_uniforms(task, frame, data);
     return data;
 }
 
-/** Traced width/height for an SSR task, applying `reduced_scale` when enabled. */
-inline std::pair<std::uint32_t, std::uint32_t>
-ssr_traced_extent(const SsrTaskOptions& opts, std::uint32_t width, std::uint32_t height) noexcept {
-    const double scale = opts.reduced_enabled ? opts.reduced_scale : 1.0;
-    return {
-        (std::max)(1u, static_cast<std::uint32_t>(std::ceil(static_cast<double>(width) * scale))),
-        (std::max)(1u, static_cast<std::uint32_t>(std::ceil(static_cast<double>(height) * scale))),
-    };
-}
-
-/** 20-float (80-byte) uniform block for `screen-space-reflection-composite.ts`. */
-inline std::array<float, 20> pack_ssr_composite_uniforms(const Engine& engine,
-                                                         const SsrCompositeTaskOptions& task,
-                                                         const SsrTaskOptions& ssr,
-                                                         std::uint32_t width, std::uint32_t height,
-                                                         bool has_env) {
-    const CameraRecord& camera = handle_at(engine.cameras, ssr.camera);
-    const double aspect = upstream::effective_aspect_ratio(camera, static_cast<double>(width),
-                                                           static_cast<double>(height));
-    const std::array<float, 16> projection = upstream::build_scene_projection(camera, aspect);
-    const auto inverse = upstream::mat4_invert_storage(projection);
-    if (!inverse)
-        throw std::runtime_error("SSR composite camera projection matrix is singular.");
+/** The uniform block of `screen-space-reflection-composite.ts`. */
+inline std::array<float, 20> pack_ssr_composite_uniforms(const SsrCompositeTaskOptions& task,
+                                                         const SsrTaskOptions& reflections,
+                                                         const upstream::SsrFrame& frame) {
+    std::array<float, 16> projection{};
     std::array<float, 20> data{};
-    for (std::size_t i = 0; i < 16; ++i)
-        data[i] = (*inverse)[i];
-    data[16] = camera.orthographic ? 1.0f : 0.0f;
-    data[17] = has_env ? 1.0f : 0.0f;
-    data[18] = static_cast<float>(task.strength);
-    data[19] = 0.0f;
+    upstream::write_ssr_composite_uniforms(task, reflections, frame, projection, data);
     return data;
 }
 #endif

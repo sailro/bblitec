@@ -378,46 +378,25 @@ void ensure_pick_pipelines(GpuState& state) {
 
 #if BBLITE_HAS_PICKING && BBLITE_HAS_SPLATS
 void record_cloud_pick_draw(SDL_GPUCommandBuffer* command, SDL_GPURenderPass* pass,
-                            const GpuState& state, const Engine& engine, const SplatPass& splat,
-                            const CameraRecord& camera, std::uint32_t pick_id, double sample_x,
-                            double sample_y, double width, double height) {
+                            const GpuState& state, const SplatPass& splat,
+                            const upstream::SplatUniforms& uniforms,
+                            const upstream::PickPointer& pointer, std::uint32_t pick_id) {
     if (splat.vertex_count == 0)
         return;
-    const SplatMeshRecord& record = handle_at(engine.splat_meshes, splat.mesh);
     SDL_BindGPUGraphicsPipeline(pass, state.pick_cloud_pipeline);
 
     std::array<float, 16> shear{};
-    compute_cloud_pick_matrix(shear, sample_x, sample_y, width, height);
+    compute_cloud_pick_matrix(shear, pointer.sample_x, pointer.sample_y, pointer.w, pointer.h);
     SdlGpuWriteDevice{}.write_vertex_uniform(
         command, static_cast<Uint32>(state.pick_cloud_scene_slot), shear.data(),
         static_cast<Uint32>(shear.size() * sizeof(float)));
-
-    upstream::SplatUniforms uniforms;
-    upstream::write_splat_uniforms(uniforms, upstream::build_splat_world(record),
-                                   upstream::build_camera_view_matrix(camera),
-                                   upstream::build_scene_projection(camera, width / height), width,
-                                   height, record.texture_width, record.texture_height);
     SdlGpuWriteDevice{}.write_vertex_uniform(
         command, static_cast<Uint32>(state.pick_cloud_mesh_slot), &uniforms, sizeof(uniforms));
 
-    const std::array<float, 3> color = encode_pick_id_to_color(pick_id);
-    const std::array<float, 4> picking_block{color[0], color[1], color[2], 0.0f};
+    const std::array<float, 4> color = cloud_pick_color(pick_id);
     SdlGpuWriteDevice{}.write_fragment_uniform(
-        command, static_cast<Uint32>(state.pick_cloud_color_slot), picking_block.data(),
-        static_cast<Uint32>(picking_block.size() * sizeof(float)));
-
-    SDL_GPUBufferBinding vertex_bindings[2]{};
-    vertex_bindings[0].buffer = splat.quad;
-    vertex_bindings[1].buffer = splat.order;
-    SDL_BindGPUVertexBuffers(pass, 0, vertex_bindings, 2);
-    SDL_GPUBufferBinding index_binding{};
-    index_binding.buffer = splat.indices;
-    SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_16BIT);
-    SDL_BindGPUVertexSamplers(pass, 0, splat.textures.data(),
-                              static_cast<Uint32>(splat.textures.size()));
-    count_gpu_draw(SDL_DrawGPUIndexedPrimitives, pass,
-                   static_cast<Uint32>(upstream::splat_quad_indices.size()), splat.vertex_count, 0,
-                   0, 0);
+        command, static_cast<Uint32>(state.pick_cloud_color_slot), color.data(), sizeof(color));
+    draw_splat_quads(pass, splat);
 }
 #endif
 
@@ -456,7 +435,7 @@ void record_pick_program(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPU
             return {&candidate.uniforms, sizeof(candidate.uniforms)};
 #if BBLITE_VAT_PICKING
         if (candidate.vat >= 0 && name == "vat")
-            return {record.vat.settings.data(), record.vat.settings.size() * sizeof(float)};
+            return {record.vat->settings.data(), record.vat->settings.size() * sizeof(float)};
 #endif
         return {};
     };
@@ -496,14 +475,9 @@ void record_pick_program(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPU
             return gpu.instances;
 #endif
 #if BBLITE_VAT_PICKING
-        if (candidate.vat >= 0 && name == "vatInstanceStorage" && record.vat.instance_storage) {
-            const StorageBufferHandle handle = *record.vat.instance_storage;
-            if (handle.value >= state.storage_buffers.size())
-                return nullptr;
-            if (handle_at(state.storage_buffers, handle).lost &&
-                engine.assert_storage_buffer_handle)
-                engine.assert_storage_buffer_handle(engine, handle.value);
-            return handle_at(state.storage_buffers, handle).buffer;
+        if (candidate.vat >= 0 && name == "vatInstanceStorage" && record.vat->instance_storage) {
+            return bound_storage_buffer(engine, state.storage_buffers,
+                                        *record.vat->instance_storage);
         }
 #endif
         return rule_buffer(name, slot);
@@ -528,12 +502,11 @@ PickingInfo pick_sdl_gpu_scene(GpuState& state, Engine& engine,
                                BillboardPickContributor& billboard_pick
 #endif
 ) {
-    const auto layer = picker_scene_index(engine, picker, active_registered_scenes);
+    const auto layer = picked_layer(engine, picker, active_registered_scenes, root_plan,
+                                    overlay_plans, state.meshes, state.overlay_meshes);
     if (!layer)
         return PickingInfo{};
-    const Scene& scene = *active_registered_scenes[*layer];
-    const auto& render_plan = *layer == 0 ? root_plan : overlay_plans[*layer - 1];
-    auto& pick_meshes = *layer == 0 ? state.meshes : state.overlay_meshes[*layer - 1];
+    const auto& [scene, render_plan, pick_meshes] = *layer;
     // The pin's preamble -- camera, pointer mapping, scene block -- is
     // shared with the Dawn pick (shared GPU helpers).
     const std::optional<PickRequest> request = prepare_gpu_pick(engine, picker, scene, x, y);
@@ -548,18 +521,6 @@ PickingInfo pick_sdl_gpu_scene(GpuState& state, Engine& engine,
 
     ensure_pick_targets(state.device, state.pick_targets);
     ensure_pick_pipelines(state);
-
-#if BBLITE_HAS_SPLATS
-    // Source updateData writes its existing textures immediately;
-    // submit those copies before opening the pick command buffer.
-    {
-        GpuBufferUploadBatch splat_uploads(state.device);
-        for (SplatPass& splat : state.splat_passes) {
-            sync_splat_data(handle_at(engine.splat_meshes, splat.mesh), splat, splat_uploads);
-        }
-        splat_uploads.submit();
-    }
-#endif
 
     const PickSceneUniforms& scene_uniforms = request->scene_uniforms;
 
@@ -587,6 +548,20 @@ PickingInfo pick_sdl_gpu_scene(GpuState& state, Engine& engine,
     // `pickAsyncImpl` takes no pick source under a supplied filter.
     [[maybe_unused]] const bool pick_sources = !options || !options->filter;
     validate_pick_contributors(engine, scene, detailed, pick_sources);
+
+#if BBLITE_HAS_SPLATS
+    // Source updateData writes its existing textures immediately;
+    // submit those copies before opening the pick command buffer.
+    std::span<SplatPass> clouds;
+    if (pick_sources) {
+        clouds = state.splats.scene(scene).attached(scene, splat_pass_builder(state, engine));
+        GpuBufferUploadBatch splat_uploads(state.device);
+        for (SplatPass& splat : clouds)
+            sync_splat_data(handle_at(engine.splat_meshes, splat.mesh), splat,
+                            SdlSplatWriter{splat_uploads});
+        splat_uploads.submit();
+    }
+#endif
 
 #if BBLITE_DEFORM_PICKING
     GpuBufferUploadBatch pose_uploads(state.device);
@@ -862,11 +837,12 @@ PickingInfo pick_sdl_gpu_scene(GpuState& state, Engine& engine,
         draw_pick_candidate(pass, gpu, candidate);
     }
 #if BBLITE_HAS_SPLATS
-    for (const SplatPass& splat : state.splat_passes) {
-        if (!pick_sources)
-            break;
-        record_cloud_pick_draw(command, pass, state, engine, splat, *request->camera, next_id,
-                               pointer.sample_x, pointer.sample_y, pointer.w, pointer.h);
+    for (const SplatPass& splat : clouds) {
+        record_cloud_pick_draw(command, pass, state, splat,
+                               splat_uniforms(scene, engine, *request->camera,
+                                              handle_at(engine.splat_meshes, splat.mesh), pointer.w,
+                                              pointer.h),
+                               pointer, next_id);
         ranges.push_back({next_id, PickedNodeKind::splat_mesh, splat.mesh.value});
         ++next_id;
     }

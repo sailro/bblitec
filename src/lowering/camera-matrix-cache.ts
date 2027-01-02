@@ -10,7 +10,7 @@ import {
 import type { PinnedBinding } from "./pinned-numeric-lowerer.js";
 import { CameraLowerer } from "./camera-lowerer.js";
 import { cameraChangeKeyHeader } from "./camera-change-key-lowerer.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../compiler/syntax.js";
 
 /** Camera-owned F32 caches; GPU consumers copy only at their upload boundary. */
 export function lowerCameraMatrixCaches(
@@ -234,13 +234,9 @@ export function lowerCameraMatrixCaches(
                     return undefined;
                 },
                 statement(node, _lowerer, indent) {
+                    const declaration = soleDeclaration(node);
                     if (
-                        !ts.isVariableStatement(node) ||
-                        node.declarationList.declarations.length !== 1
-                    )
-                        return undefined;
-                    const declaration = node.declarationList.declarations[0]!;
-                    if (
+                        !declaration ||
                         !ts.isIdentifier(declaration.name) ||
                         !declaration.initializer
                     )
@@ -270,7 +266,7 @@ export function lowerCameraMatrixCaches(
                 },
             },
         );
-        return `// ${parts.provenance}\n${parts.declaration} {\n    if (camera.has_parent_world || camera.kind == CameraKind::geospatial) throw std::runtime_error("Camera matrix caches require unparented ArcRotate or Free cameras.");\n    if (!camera.${cache}) camera.${cache}.emplace(16u);\n${parts.body}\n}`;
+        return `// ${parts.provenance}\n${parts.declaration} {\n    if (camera.has_parent_world) throw std::runtime_error("Camera matrix caches require unparented cameras.");\n    if (!camera.${cache}) camera.${cache}.emplace(16u);\n${parts.body}\n}`;
     });
     const orthographicBody = orthographic
         ? `void write_cached_orthographic(const CameraRecord& camera, double aspect, js::F32Array& projection) {\n${new CameraLowerer(context).lowerOrthographicProjection("cached_write_ortho_off_center_mat4_lh_into_buffer")}\n}`

@@ -10,6 +10,7 @@ import {
     functionKind,
     isSuspensionPoint,
     variableKind,
+    soleDeclaration,
 } from "./syntax.js";
 import type { CompileAsset } from "./types.js";
 
@@ -224,13 +225,10 @@ function isPropertyReadOf(
 function singleConstDeclaration(
     statement: ts.Statement,
 ): { name: ts.Identifier; initializer: ts.Expression } | undefined {
-    if (
-        !ts.isVariableStatement(statement) ||
-        statement.declarationList.declarations.length !== 1
-    ) {
+    const declaration = soleDeclaration(statement);
+    if (!declaration) {
         return undefined;
     }
-    const declaration = statement.declarationList.declarations[0]!;
     return ts.isIdentifier(declaration.name) && declaration.initializer
         ? {
               name: declaration.name,
@@ -374,27 +372,17 @@ export function recursiveMeshFlattenFill(
       }
     | undefined {
     const statement = declaration.parent?.parent;
-    if (
-        !ts.isIdentifier(declaration.name) ||
-        !statement ||
-        !ts.isVariableStatement(statement) ||
-        statement.declarationList.declarations.length !== 1
-    ) {
+    if (!ts.isIdentifier(declaration.name) || !soleDeclaration(statement)) {
         return undefined;
     }
     const loop = nextSibling(statement);
-    if (
-        !loop ||
-        !ts.isForOfStatement(loop) ||
-        isSuspensionPoint(loop) ||
-        !ts.isVariableDeclarationList(loop.initializer) ||
-        loop.initializer.declarations.length !== 1
-    ) {
+    if (!loop || !ts.isForOfStatement(loop) || isSuspensionPoint(loop)) {
         return undefined;
     }
-    const entity = loop.initializer.declarations[0]!.name;
+    const entity = soleDeclaration(loop.initializer)?.name;
     const entities = unwrapWalkExpression(loop.expression);
     if (
+        !entity ||
         !ts.isIdentifier(entity) ||
         !ts.isPropertyAccessExpression(entities) ||
         entities.name.text !== "entities"
@@ -447,23 +435,19 @@ export function loaderFlattenedContainerRefusal(
 }
 
 /**
- * A proven walk's index in the manifest's walks (`known`, else the one
- * serialized alike, else a new one), demanded of its asset: packaging
+ * A proven walk's index in the manifest's walks (the one serialized alike,
+ * else a new one), demanded of its asset: packaging
  * observes it over the asset's hierarchy (`packageMeshWalks`).
  */
 export function demandMeshWalk(
     manifest: { readonly meshWalks: CompiledMeshWalk[] },
     asset: CompileAsset,
     walk: CompiledMeshWalk,
-    known?: number,
 ): number {
-    let index = known ?? -1;
-    if (index < 0) {
-        const serialized = JSON.stringify(walk);
-        index = manifest.meshWalks.findIndex(
-            (candidate) => JSON.stringify(candidate) === serialized,
-        );
-    }
+    const serialized = JSON.stringify(walk);
+    let index = manifest.meshWalks.findIndex(
+        (candidate) => JSON.stringify(candidate) === serialized,
+    );
     if (index < 0) index = manifest.meshWalks.push(walk) - 1;
     const demanded = (writable(asset).meshWalks ??= []);
     if (!demanded.includes(index)) writable(demanded).push(index);
@@ -689,16 +673,12 @@ function isClosureMeshFlattenCollector(
 
     // `for (const entity of container.entities) visit(entity)` -- seeded
     // from every root, so the walk covers the whole container.
-    if (
-        !ts.isForOfStatement(loop!) ||
-        isSuspensionPoint(loop) ||
-        !ts.isVariableDeclarationList(loop.initializer) ||
-        loop.initializer.declarations.length !== 1
-    ) {
+    if (!ts.isForOfStatement(loop!) || isSuspensionPoint(loop)) {
         return false;
     }
-    const entity = loop.initializer.declarations[0]!.name;
+    const entity = soleDeclaration(loop.initializer)?.name;
     if (
+        !entity ||
         !ts.isIdentifier(entity) ||
         !isPropertyReadOf(loop.expression, container, "entities")
     ) {
@@ -762,16 +742,12 @@ function isClosureMeshFlattenCollector(
         : [descendArm.body];
     if (inner.length !== 1) return false;
     const recursion = inner[0]!;
-    if (
-        !ts.isForOfStatement(recursion) ||
-        isSuspensionPoint(recursion) ||
-        !ts.isVariableDeclarationList(recursion.initializer) ||
-        recursion.initializer.declarations.length !== 1
-    ) {
+    if (!ts.isForOfStatement(recursion) || isSuspensionPoint(recursion)) {
         return false;
     }
-    const child = recursion.initializer.declarations[0]!.name;
+    const child = soleDeclaration(recursion.initializer)?.name;
     if (
+        !child ||
         !ts.isIdentifier(child) ||
         !isIdentifierRead(recursion.expression, childrenBinding.name)
     ) {
@@ -1108,14 +1084,12 @@ function isRecursiveMeshFlattenVisitor(
         !loop ||
         !children ||
         !names.some((name) => isPropertyReadOf(children, name, "children")) ||
-        isSuspensionPoint(loop) ||
-        !ts.isVariableDeclarationList(loop.initializer) ||
-        loop.initializer.declarations.length !== 1
+        isSuspensionPoint(loop)
     ) {
         return false;
     }
-    const child = loop.initializer.declarations[0]!.name;
-    if (!ts.isIdentifier(child)) return false;
+    const child = soleDeclaration(loop.initializer)?.name;
+    if (!child || !ts.isIdentifier(child)) return false;
     const recursion = singleExpressionStatement(loop.statement);
     const call = recursion && unwrapWalkExpression(recursion);
     return (

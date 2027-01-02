@@ -24,54 +24,14 @@ export class FrameGraphContextLowerer {
                 "createFrameGraphContext,registerFrameGraphContext",
             )}
 #include <bblite/runtime.hpp>
+#include <bblite/units/frame_graph_context.hpp>
 
 #include <algorithm>
 #include <stdexcept>
 #include <utility>
 
 namespace bbl {
-
-namespace {
-
-void require_context_engine(const FrameGraphContext& context) {
-    if (!context.engine) {
-        throw std::runtime_error(
-            "FrameGraphContext is not associated with an engine.");
-    }
-}
-
-void require_context_task(
-    const FrameGraphContext& context,
-    TaskHandle task) {
-    require_context_engine(context);
-    if (task.value >= context.engine->frame_tasks.size()) {
-        throw std::runtime_error("Invalid frame-graph task handle.");
-    }
-}
-
-} // namespace
-
-FrameGraphContext create_frame_graph_context(Engine& engine) {
-    FrameGraphContext context;
-    context.engine = &engine;
-    return context;
-}
-
-void add_task(FrameGraphContext& context, TaskHandle task) {
-    require_context_task(context, task);
-    context.tasks.push_back(task);
-}
-
-void add_task_at_start(FrameGraphContext& context, TaskHandle task) {
-    require_context_task(context, task);
-    context.tasks.insert(context.tasks.begin(), task);
-}
-
-void on_frame_graph_update(
-    FrameGraphContext& context,
-    js::Callback<void(float)> callback) {
-    context.updates.push_back(std::move(callback));
-}
+using namespace frame_graph_context_detail;
 
 void register_frame_graph_context(FrameGraphContext& context) {
     require_context_engine(context);
@@ -85,6 +45,7 @@ void register_frame_graph_context(FrameGraphContext& context) {
 }
 
 } // namespace bbl
+#include <bblite/detail/frame_graph_context_impl.inl>
 `,
         };
     }

@@ -16,6 +16,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -26,9 +27,15 @@ namespace bbl::pinned {
 /** A JavaScript object the pin keeps only for its identity (`{}`). */
 struct PlainObject {};
 
-/** `x !== undefined && x !== null`: presence of an optional or a handle. */
+/**
+ * `x !== undefined && x !== null`: presence of an optional or a handle. A
+ * view held by value has no absent state.
+ */
 template <class T> [[nodiscard]] bool truthy_object(const T& value) {
-    return static_cast<bool>(value);
+    if constexpr (std::is_constructible_v<bool, const T&>)
+        return static_cast<bool>(value);
+    else
+        return true;
 }
 
 /** JavaScript truthiness of a lowered value. */
@@ -90,15 +97,16 @@ template <class L, class F> decltype(auto) nullish_assign(L& slot, F make) {
 /** `new Array(length)` and friends: a JavaScript array length or index. */
 [[nodiscard]] inline std::size_t array_length(double value) {
     if (!(value >= 0.0 && value <= 4294967295.0) || std::trunc(value) != value)
-        throw std::runtime_error("RangeError: invalid array length.");
+        throw js::NamedError("RangeError", "Invalid array length");
     return static_cast<std::size_t>(value);
 }
 
 /** `array.sort(compare)`: the specified sort is stable over the comparator's sign. */
 template <class T, class Compare>
 js::Array<T>& array_sort(js::Array<T>& values, const Compare& compare) {
-    std::stable_sort(values.begin(), values.end(),
-                     [&](const T& a, const T& b) { return compare(a, b) < 0.0; });
+    std::vector<T> items(values.begin(), values.end());
+    js::merge_sort(items, [&](const T& b, const T& a) { return compare(b, a) < 0.0; });
+    std::ranges::move(items, values.begin());
     return values;
 }
 
@@ -132,10 +140,17 @@ template <class T> [[nodiscard]] double typed_get(const js::TypedArray<T>& value
                : std::numeric_limits<double>::quiet_NaN();
 }
 
+/** The same read over the lanes of a native vector. */
+template <class T> [[nodiscard]] double typed_get(std::span<T> values, double index) {
+    return js::array_has_index(values, index)
+               ? static_cast<double>(values[static_cast<std::size_t>(index)])
+               : std::numeric_limits<double>::quiet_NaN();
+}
+
 /** `typed.fill(value)`: every element, stored as its element type stores it. */
-template <class T>
-js::TypedArray<T>& typed_fill(js::TypedArray<T>& values, double value, double start = 0.0,
-                              double end = std::numeric_limits<double>::infinity()) {
+template <class Values>
+Values& typed_fill(Values& values, double value, double start = 0.0,
+                   double end = std::numeric_limits<double>::infinity()) {
     const auto [from, to] = js::relative_slice_bounds(values.size(), start, end);
     for (std::size_t index = from; index < to; ++index)
         js::typed_array_write(values, static_cast<double>(index), value);

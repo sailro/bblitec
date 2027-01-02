@@ -3,6 +3,7 @@
 // renderer that logs its phases in place of GPU work.
 #include "pal_frame_conductor.hpp"
 
+#include <bblite/pal_offscreen.hpp>
 #include <bblite/pal_texture_texels.hpp>
 #include <cassert>
 #include <cstdio>

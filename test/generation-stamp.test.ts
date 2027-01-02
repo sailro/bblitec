@@ -6,8 +6,9 @@ import {
     rmSync,
     utimesSync,
     writeFileSync,
+    mkdtempSync,
 } from "node:fs";
-import { resolve } from "node:path";
+import { resolve, join } from "node:path";
 import { afterEach, beforeEach, mock, test } from "node:test";
 import {
     buildStampHeaderPath,
@@ -29,6 +30,7 @@ import {
 } from "../src/generation-stamp.js";
 import { compilerDistSource } from "../src/repository-root.js";
 import { contentFingerprint } from "../src/tooling/records.js";
+import { tmpdir } from "node:os";
 
 // The skip is only as safe as its miss conditions, so each one is
 // exercised over a synthetic generated tree: no record, an edited input,
@@ -36,7 +38,7 @@ import { contentFingerprint } from "../src/tooling/records.js";
 // kinds of output that may move without invalidating the tree (the shader
 // compiler's products and the build stamp pair a hit rewrites).
 
-const root = resolve(".cache", "generation-stamp-test");
+const root = resolve("artifacts", "generation-stamp-test");
 const scene = {
     id: "generation-stamp-probe",
     output: resolve(root, "generated"),
@@ -60,7 +62,7 @@ beforeEach(() => {
     writeFileSync(
         resolve(scene.output, "manifest.json"),
         JSON.stringify({
-            inputs: [".cache/generation-stamp-test/probe.ts"],
+            inputs: ["artifacts/generation-stamp-test/probe.ts"],
         }),
     );
     writeFileSync(resolve(scene.output, "main.cpp"), "int main() {}\n");
@@ -435,4 +437,59 @@ test("the compiler fingerprint retraces changed edges but ignores unrelated tool
     assert.equal(fingerprint(), original);
     rmSync(resolve(dist, "a.js"));
     assert.equal(fingerprint(), contentFingerprint([dist]));
+});
+
+test("the compiler closure follows static, dynamic, require and URL bridge edges and nothing else", (t) => {
+    const root = mkdtempSync(join(tmpdir(), "bblite-closure-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const write = (rel: string, content: string): void => {
+        mkdirSync(join(root, rel, ".."), { recursive: true });
+        writeFileSync(join(root, rel), content);
+    };
+    write(
+        "cli.js",
+        `import { compile } from "./bblitec.js";
+const source = 'await import("./pinned-example.js")';
+const template = \`import { x } from "./other-example.js";\`;
+// import "./commented-out.js";
+/* import "./block-comment.js"; */
+export const run = compile;
+`,
+    );
+    write(
+        "bblitec.js",
+        `import "./side-effect.js";
+export async function compile() {
+    const bridge = new URL("./bridge/worker.mjs", import.meta.url);
+    const dyn = await import("./dynamic-dep.js");
+    return [bridge, dyn];
+}
+`,
+    );
+    write("side-effect.js", "export const ok = true;\n");
+    write(
+        "dynamic-dep.js",
+        'const helper = require("./cjs-helper.cjs"); export default helper;\n',
+    );
+    write("cjs-helper.cjs", "module.exports = 1;\n");
+    write("bridge/worker.mjs", "export const worker = true;\n");
+    write("commented-out.js", "export const nope = 1;\n");
+    write("block-comment.js", "export const nope = 2;\n");
+    write("shipping-demos.js", "export const unrelated = true;\n");
+
+    const closure = compilerClosureFiles(root);
+    assert.ok(closure, "closure should resolve cleanly");
+    const names = closure.map((file) =>
+        file.slice(root.length + 1).replaceAll("\\", "/"),
+    );
+    assert.deepEqual(names, [
+        "bblitec.js",
+        "bridge/worker.mjs",
+        "cjs-helper.cjs",
+        "cli.js",
+        "dynamic-dep.js",
+        "side-effect.js",
+    ]);
+    write("dynamic-dep.js", 'requireModule("./missing.js");');
+    assert.equal(compilerClosureFiles(root), undefined);
 });

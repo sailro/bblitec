@@ -1,5 +1,6 @@
 #pragma once
 #include <bblite/pal_construction.hpp>
+#include <bblite/pal_environment.hpp>
 
 #include <cstdint>
 #include <functional>
@@ -28,6 +29,8 @@ struct FileDialogOptions {
 struct SelectedFileSnapshot {
     std::vector<std::uint8_t> bytes;
     std::string display_name;
+    /** `File.lastModified`, as an epoch time. */
+    double last_modified = 0;
 };
 
 Engine create_engine(EngineOptions options);
@@ -59,7 +62,7 @@ bool is_file(const std::string& path);
 std::string join_path(const std::string& root, const std::string& relative_path);
 std::string parent_path(const std::string& path);
 std::string executable_directory();
-/** A process environment variable's value, empty when it is not set (defined in pal.cpp; test fixtures stub it). */
+/** A process environment variable's value, empty when it is not set (defined in pal.cpp over `read_environment_variable`; test fixtures replace it). */
 [[nodiscard]] std::string environment_variable(const char* name);
 /**
  * Durable per-user key/value storage: the platform service behind Web
@@ -74,6 +77,8 @@ std::string executable_directory();
 std::optional<std::string> read_local_storage(const std::string& key);
 void write_local_storage(const std::string& key, const std::string& value);
 void remove_local_storage(const std::string& key);
+/** Every stored key, sorted by its encoded file name. */
+std::vector<std::string> local_storage_keys();
 // Synchronous selection and publication; false is cancellation. Validation
 // runs on the caller's realm before committing or handing bytes to a provider.
 // Saved bytes stage beside the destination and replace it atomically.

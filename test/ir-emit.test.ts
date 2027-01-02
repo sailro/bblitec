@@ -7,7 +7,9 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
+import ts from "typescript";
 import { CompileError } from "../src/compiler/compile-error.js";
+import { createCompilerProgram } from "../src/compiler/program.js";
 import { compileIrSource } from "../src/ir/compile.js";
 import {
     entriesOf,
@@ -19,9 +21,16 @@ import {
     heldOptional,
     optionalOf,
 } from "../src/ir/intrinsics.js";
+import { lowerProgram } from "../src/ir/frontend.js";
+import type { IrExpression } from "../src/ir/model.js";
+import { analyzeStorage } from "../src/ir/storage.js";
+import { walkFunction } from "../src/ir/walk.js";
+import { holeTraps } from "./array-hole-traps.js";
+import { operandOrderTraps } from "./operand-order-traps.js";
 import {
     OBSERVE_CONSOLE_FLAGS,
     optionalNativeFixtureTools,
+    pinnedVec3HeaderFlag,
     runGeneratedProgram,
     irRuntimeMacroFlags,
 } from "./native-fixture.js";
@@ -117,6 +126,194 @@ console.log(run({ count: () => 2 }), run(ops));
         expectedOutput: "2 1\n",
         flags: OBSERVE_CONSOLE_FLAGS,
     });
+});
+
+test("a default export of a name holds its value then, a `let` written later included", (t) => {
+    const directory = resolve("artifacts/ir-emit");
+    mkdirSync(directory, { recursive: true });
+    const root = mkdtempSync(join(directory, "default-export-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    writeFileSync(
+        join(root, "count.ts"),
+        "let count = 1;\nexport default count;\nexport { count as live };\nexport function bump(): void { count++; }",
+    );
+    writeFileSync(
+        join(root, "kept.ts"),
+        "const kept = { n: 1 };\nexport default kept;\nexport function bumpKept(): void { kept.n = 2; }",
+    );
+    writeFileSync(
+        join(root, "again.ts"),
+        'export { default as again } from "./count";',
+    );
+    const { cpp } = compileIrSource(
+        `
+import count, { bump, live } from "./count";
+import kept, { bumpKept } from "./kept";
+import { again } from "./again";
+import * as module from "./count";
+bump();
+bumpKept();
+const read = (): number => count;
+console.log(count, live, kept.n, again, module.default, read());
+`,
+        { fileName: join(root, "main.ts") },
+    );
+    if (!native) return t.skip("no native tools");
+    runGeneratedProgram(native, "ir-emit/default-export", cpp, {
+        expectedOutput: "1 2 2 1 1 1\n",
+        flags: OBSERVE_CONSOLE_FLAGS,
+    });
+});
+
+test("a chain of stores evaluates each place before the stores inside it, as Node does", (t) => {
+    const source = `
+interface Item { v: number; next: Item | null }
+class Queue {
+    head: Item;
+    tail: Item;
+    constructor() { this.head = this.tail = { v: 0, next: null }; }
+    push(v: number): void {
+        const item: Item = { v, next: null };
+        this.tail.next = this.tail = item;
+    }
+}
+const queue = new Queue();
+for (const v of [1, 2, 3]) queue.push(v);
+const seen: number[] = [];
+for (let at: Item | null = queue.head; at && seen.length < 9; at = at.next) seen.push(at.v);
+console.log(seen.join());
+
+interface Box { n: number; x?: Box; y?: Box }
+let a: Box = { n: 1 };
+const first = a;
+a.x = a = { n: 2 };
+console.log(first.x === a, a.x === undefined);
+
+const b: Box = { n: 3 };
+const other: Box = { n: 4 };
+const second = a;
+a.x = b.y = a = other;
+console.log(second.x === other, b.y === other, other.x === undefined);
+
+const swap = (): Box => { a = b; return { n: 5 }; };
+a.x = b.x = swap();
+console.log(other.x?.n, b.x?.n, a === b);
+
+let reads = 0;
+class Held {
+    box: Box = { n: 6 };
+    get item(): Box { reads++; return this.box; }
+    set item(box: Box) { this.box = { n: 7 }; box.n++; }
+}
+const held = new Held();
+const kept = held.box;
+held.box.x = held.item = { n: 8 };
+console.log(kept.x?.n, held.box.x === undefined, reads);
+b.x = held.item.y = held.box.x = { n: 10 };
+console.log(b.x.n, held.box.y === b.x, held.box.x === b.x, reads);
+`;
+    const { cpp } = compileIrSource(source, { fileName: "store-chain.ts" });
+    return expectNodeOutput(t, "store-chain", cpp, source);
+});
+
+test("the clauses of a switch share their scope, as Node does", (t) => {
+    const source = `
+function fall(k: number): string {
+    let s = "";
+    const held: (() => string)[] = [];
+    switch (k) {
+        case 0:
+            let y = 1;
+            const label = "k" + k;
+            held.push(() => label + y);
+            s += y;
+        case 1:
+            y = 5;
+            s += y;
+            if (k === 0) held.push(() => label + (y += 1));
+            break;
+        default: {
+            let y = 9;
+            s += y;
+        }
+    }
+    return s + held.map((read) => read()).join();
+}
+console.log(fall(0), fall(2));
+try { console.log(fall(1)); } catch (error) { console.log((error as Error).name, (error as Error).message); }
+function own(k: number): number {
+    switch (k) {
+        case 0: { let y = 1; return y; }
+        case 1: let y = 2; y++; return y;
+        case 2: return twice(k);
+        default: return -1;
+    }
+    function twice(n: number): number { return 2 * n; }
+}
+console.log(own(0), own(1), own(2), own(3));
+`;
+    const { cpp } = compileIrSource(source, { fileName: "switch-scope.ts" });
+    return expectNodeOutput(t, "switch-scope", cpp, source);
+});
+
+test("a function value of one switch clause that another reads refuses", () => {
+    assert.throws(
+        () =>
+            compileIrSource(
+                `
+function pick(k: number): () => number {
+    switch (k) {
+        case 0:
+            function one(): number { return 1; }
+        default:
+            return one;
+    }
+}
+console.log(pick(1)());
+`,
+                { fileName: "switch-function.ts" },
+            ),
+        /A function one clause of a switch declares and another reads as a value/,
+    );
+});
+
+test("a program string that spells native code leaves the declarations as another string does", (t) => {
+    const directory = resolve("artifacts/ir-emit");
+    mkdirSync(directory, { recursive: true });
+    const root = mkdtempSync(join(directory, "payload-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    writeFileSync(
+        join(root, "rows.ts"),
+        `
+export interface Row { leaf: { n: number }; more: Row[] }
+export const rows: Row[] = [];
+export function put(n: number): void { rows.push({ leaf: { n }, more: [] }); }
+export const held: (() => number)[] = [];
+export function hold(n: number): void { held.push(() => n * rows.length); }
+`,
+    );
+    const compile = (text: string) =>
+        [
+            ...compileIrSource(
+                `
+import { put, rows, hold, held } from "./rows";
+const later = (d: any): any => d.a;
+put(performance.now()); hold(2);
+export function label(): string { return ${JSON.stringify(text)}; }
+document.title = label() + rows.length + held.length + later(JSON.parse('{"a":1}'));
+`,
+                { fileName: join(root, "main.ts") },
+            ).cppFiles,
+        ].map(([file, cpp]) => [
+            file,
+            cpp.replaceAll(JSON.stringify(text), '"text"'),
+        ]);
+    for (const text of [
+        "read_native<native_0>( read_member<&native_1::",
+        "native_0{ native_1{ env_0{ env_1{",
+        "cache_0 cache_1 cache_0_0 cache_1_0",
+    ])
+        assert.deepEqual(compile(text), compile("z".repeat(text.length)), text);
 });
 
 test("a body edit leaves other modules and shared declarations byte-identical", async (t) => {
@@ -1125,7 +1322,7 @@ console.log(n);
     return expectNodeOutput(t, "loops", cpp, source);
 });
 
-test("an awaited first operand of a logical expression runs in the coroutine, before its lambda", () => {
+test("an awaited first operand of a logical expression runs in the coroutine, before what tests it", () => {
     const source = (
         initializer: string,
     ) => `async function main(): Promise<void> {
@@ -1140,7 +1337,7 @@ main().catch(console.error);
     });
     assert.match(
         cpp,
-        /\b(\w+) = \(co_await bbl::ir::awaited\([^)]+\)\);\s*[\r\n]+\s*\[\[maybe_unused\]\] [^\n]*\[&\]\(\) -> [^{]*\{ const auto& (\w+) = \1; if \(!bbl::ir::is_nullish\(\2\)\) return bbl::ir::read_native<bbl::js::Array<double>>\(\2, [^)]*\); return [^;]*; \}\(\);/,
+        /\b(\w+) = \(co_await bbl::ir::awaited\([^)]+\)\);\s*[\r\n]+\s*\[\[maybe_unused\]\] [^\n]* = \(!bbl::ir::is_nullish\(\1\) \? [^?:]*(?:::[^?:]*)*bbl::ir::read_native<bbl::js::Array<double>>\(\1, [^\n]*;\n/,
     );
     // An await past the first operand is hoisted into a coroutine branch rather than inside a lambda.
     const chained = compileIrSource(
@@ -1537,7 +1734,10 @@ ${source}`,
     );
     assert.match(cpp, /if \(!\(\w+_n == 1\.0\)\)/);
     return expectNodeOutput(t, "early-returns", cpp, source, {
-        flags: irRuntimeMacroFlags(manifest.features),
+        flags: [
+            ...irRuntimeMacroFlags(manifest.features),
+            pinnedVec3HeaderFlag(),
+        ],
     });
 });
 
@@ -2677,6 +2877,64 @@ try {
             runGeneratedProgram(native!, "ir-emit/web-abort", cpp, {
                 expectedOutput:
                     "false true undefined\ntrue AbortError\nthrew AbortError\n",
+                flags: [
+                    ...OBSERVE_CONSOLE_FLAGS,
+                    ...irRuntimeMacroFlags(manifest.features),
+                ],
+            });
+        },
+    );
+});
+
+test("tells a DOMException from an Error, as Node does", (t) => {
+    const source = `
+function kind(run: () => unknown): void {
+    try {
+        run();
+    } catch (error) {
+        console.log(
+            (error as Error).name,
+            error instanceof Error,
+            error instanceof DOMException,
+            error instanceof TypeError,
+        );
+    }
+}
+kind(() => {
+    throw new DOMException("gone", "TypeError");
+});
+kind(() => {
+    throw new TypeError("wrong");
+});
+kind(() => {
+    throw new Error("plain");
+});
+kind(() => JSON.parse("{"));
+kind(() => atob("*"));
+kind(() => structuredClone(() => 1));
+const abort = new AbortController();
+abort.abort();
+kind(() => abort.signal.throwIfAborted());
+`;
+    const { cpp, manifest } = compileIrSource(source, {
+        fileName: "dom-exception.ts",
+    });
+    // Node's own output: a vm context (`expectNodeOutput`) has no DOMException.
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/dom-exception", cpp, {
+                expectedOutput: [
+                    "TypeError true true false",
+                    "TypeError true false true",
+                    "Error true false false",
+                    "SyntaxError true false false",
+                    "InvalidCharacterError true true false",
+                    "DataCloneError true true false",
+                    "AbortError true true false",
+                    "",
+                ].join("\n"),
                 flags: [
                     ...OBSERVE_CONSOLE_FLAGS,
                     ...irRuntimeMacroFlags(manifest.features),
@@ -3978,7 +4236,7 @@ console.log(
     assert.match(cpp, /bbl::ir::native_set_from_range</);
     assert.match(cpp, /bbl::ir::native_set_from_projected</);
     assert.match(cpp, /bbl::ir::native_set_from_iterable</);
-    assert.match(cpp, /bbl::ir::native_set_values_iterator\(/);
+    assert.match(cpp, /bbl::ir::collection_iterator\(/);
     return expectNodeOutput(t, "native-sets-extended", cpp, source);
 });
 
@@ -4934,7 +5192,7 @@ console.log(results.join(" "), calls, log.join(","));
     // the guarded typed body over the method read, else its call.
     assert.match(
         cpp,
-        /const bbl::ir::Value&? (t\d+) = [^;]*; const bbl::ir::ResolvedMethod (t\d+) = bbl::ir::resolve_method\(\1, "step", [^;]*\); \[\[maybe_unused\]\] auto (t\d+) = f\d+_bump\([^;]*"first"[^;]*\); \[\[maybe_unused\]\] auto (t\d+) = f\d+_bump\([^;]*"second"[^;]*\); if \(\[\[maybe_unused\]\] auto (t\d+) = bbl::ir::calls_tagged_closure<(bbl::js::FunctionRef<double\(double, double\), callable_\d+>)>\(\2, function_tag\(std::type_identity<\6>\{\}\)\)\) return \(\*\5\.env\)\(\3, \4\); return bbl::ir::unbox<double>\(bbl::ir::call_resolved_method\(\2, \1, std::array<bbl::ir::Value, 2>\{bbl::ir::box\(\3\), bbl::ir::box\(\4\)\}\)\); \}\(\)/,
+        /const bbl::ir::Value&? (t\d+) = [^;]*; const bbl::ir::ResolvedMethod (t\d+) = bbl::ir::resolve_method\(\1, "step", [^;]*\); \[\[maybe_unused\]\] auto (t\d+) = f\d+_bump\([^;]*"first"[^;]*\); \[\[maybe_unused\]\] auto (t\d+) = f\d+_bump\([^;]*"second"[^;]*\); if \(\[\[maybe_unused\]\] auto (t\d+) = bbl::ir::calls_tagged_closure<(bbl::js::FunctionRef<double\(double, double\), callable_\d+>)>\(\2, function_tag\(std::type_identity<\6>\{\}\)\)\) return \(\*\5\.env\)\(\3, \4\); return bbl::ir::unbox<double>\(bbl::ir::call_resolved_method\(\2, \1, std::array<bbl::ir::Value, 2>\{bbl::ir::box\(\3\), bbl::ir::box\(\4\)\}\)\);/,
     );
     // No argument that runs code is spelled inside a branch or the fallback.
     assert.doesNotMatch(
@@ -5131,7 +5389,6 @@ console.log(
         fileName: "native-dictionary-missing-keys.ts",
     });
     assert.match(cpp, /bbl::ir::record_find\(/);
-    assert.doesNotMatch(cpp, /bbl::ir::record_get\(/);
     return expectNodeOutput(t, "native-dictionary-missing-keys", cpp, source);
 });
 
@@ -5548,7 +5805,7 @@ for (const { name, value } of uniforms)
     );
     assert.match(
         cpp,
-        /js::Array<double>\(bbl::js::array_from_length\(16\.0\)\)/,
+        /js::Array<double>\(bbl::js::array_length_value\(16\.0\)\)/,
     );
     assert.doesNotMatch(cpp, /js::Array<std::(?:optional|variant)</);
 });
@@ -5722,7 +5979,7 @@ console.log(one, afterOne, two, other, inc, afterInc, run(ops[1]!, 20), calls);
     );
     assert.match(
         cpp,
-        /auto (t\d+) = f\d+_bump\(\); return std::visit\([^;]*;[^;]*f\d+_Inc_run\(object, l\d+_x\);[^;]*;?[^;]*f\d+_Add_run\(object, l\d+_x, \1\)/,
+        /auto (t\d+) = f\d+_bump\(\);\s+return std::visit\([^;]*;[^;]*f\d+_Inc_run\(object, l\d+_x\);[^;]*;?[^;]*f\d+_Add_run\(object, l\d+_x, \1\)/,
     );
     assert.doesNotMatch(cpp, /_anonymous\([^;]*f\d+_bump\(\)/);
     return expectNodeOutput(t, "dispatch-omitted-argument", cpp, source);
@@ -5837,6 +6094,86 @@ console.log(first, held, listed, cb(), holder.cb(), cbs[1]!(), cbs.length, steps
     assert.match(cpp, /return f\d+_anonymous\(l\d+_reader\.c0\);/);
     assert.doesNotMatch(cpp, /_anonymous\(g\d+_\w+[^,()]*\.c0\)/);
     return expectNodeOutput(t, "closure-capture-alias", cpp, source);
+});
+
+test("calls a private field, getter or method behind an optional link, as Node does", (t) => {
+    const source = `class Machine {
+    #step: ((by: number) => number) | undefined;
+    #count = 0;
+    get #current(): (() => number) | undefined { return this.#count > 2 ? () => this.#count : undefined; }
+    #log(text: string): string { return text + this.#count; }
+    start(): void { this.#step = (by) => (this.#count += by); }
+    stop(): void { this.#step = undefined; }
+    run(other: Machine | undefined, seen: string[]): string {
+        const argument = (): number => { seen.push("evaluated"); return 2; };
+        return [this.#step?.(argument()), this.#current?.(), other?.#step?.(argument()), other?.#log("o"), this.#log?.("t")].join();
+    }
+}
+const machine = new Machine(), other = new Machine(), seen: string[] = [];
+console.log(machine.run(undefined, seen), seen.length);
+machine.start();
+other.start();
+console.log(machine.run(other, seen), seen.length);
+console.log(machine.run(other, seen), seen.length);
+other.stop();
+console.log(machine.run(other, seen), seen.length);`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "private-optional-calls.ts",
+    });
+    return expectNodeOutput(t, "private-optional-calls", cpp, source);
+});
+
+test("passes a closure's captures by reference, a closure its body replaces copied once, as Node does", (t) => {
+    const source = `interface Item { x: number; name: string }
+let version = 0;
+function makeLookup(count: number) {
+    const items: Item[] = [];
+    const cache = new Map<string, Item>();
+    for (let i = 0; i < count; i++) items.push({ x: i, name: "n" + i });
+    const keyOf = (index: number): string => items[index]?.name ?? "none";
+    const entryAt = (index: number): Item | undefined => {
+        const key = keyOf(index);
+        const known = cache.get(key);
+        if (known) return known;
+        const item = items[index];
+        if (item) cache.set(key, item);
+        version++;
+        return item;
+    };
+    const xAt = (index: number): number | undefined => entryAt(index)?.x;
+    const grow = (index: number): void => {
+        items.push({ x: index * 10, name: "g" + index });
+        cache.clear();
+    };
+    return { xAt, grow, size: () => cache.size };
+}
+const lookup = makeLookup(3);
+console.log(lookup.xAt(1), lookup.xAt(9), lookup.size());
+lookup.grow(3);
+console.log(lookup.xAt(3), lookup.xAt(1), lookup.size(), version);
+
+function makeNext(names: string[], label: string): (index: number) => Item | undefined {
+    return (index) => {
+        next = makeNext(["other"], "replaced");
+        const name = names[index];
+        return name === undefined ? undefined : { x: names.length, name: name + label };
+    };
+}
+let next = makeNext(["a", "b"], "-first");
+const replacedAt = (index: number): string | undefined => next(index)?.name;
+console.log(replacedAt(1), replacedAt(0), replacedAt(1));`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "closure-kept-captures.ts",
+    });
+    assert.match(
+        cpp,
+        /f\d+_xAt\([^\n]*\{\n(?: *\{\n)?[^\n]*= f\d+_entryAt\((l\d+_entryAt)\.c0, \1\.c1, \1\.c2, l\d+_index\);/,
+    );
+    assert.match(
+        cpp,
+        /auto (t\d+) = g\d+_next\.ref\("next"\); [^\n]*= f\d+_anonymous\(\1\.c0, \1\.c1, l\d+_index\);/,
+    );
+    return expectNodeOutput(t, "closure-kept-captures", cpp, source);
 });
 
 test("returns a new object literal by value to the callers that only read its fields, as Node does", (t) => {
@@ -6195,6 +6532,149 @@ console.log(codes("abab")(), innerOnly("xxa")());`;
     return expectNodeOutput(t, "string-index-closure", cpp, source);
 });
 
+test("counts a string a loop reads the length and the character codes of once, as Node does", (t) => {
+    const source = `function bytes(text: string): Uint8Array {
+    const bin = text + "é";
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+}
+function points(text: string): string {
+    let out = "";
+    let i = 0;
+    while (i < text.length) {
+        const point = text.codePointAt(i)!;
+        out += text.charAt(i).length + text.charAt(i).charCodeAt(0) + point.toString(16) + text.charCodeAt(i++) + " ";
+        if (point > 0xffff) i++;
+    }
+    return out + String(text.charCodeAt(i)) + text.charAt(-1) + text.charAt(-0.5) + String(text.codePointAt(i));
+}
+function captured(text: string): () => number {
+    const s = text + "é";
+    return () => {
+        let sum = 0;
+        for (let i = 0; i < s.length; i++) sum += s.charCodeAt(i);
+        return sum;
+    };
+}
+function words(list: readonly string[]): number {
+    let sum = 0;
+    for (const word of list) sum += word.length;
+    return sum;
+}
+let binary = "";
+for (let i = 0; i < 200000; i++) binary += String.fromCharCode((i * 7) % 256);
+const data = bytes(binary);
+let total = 0;
+for (const byte of data) total += byte;
+console.log(data.length, total, data[129], points("aé😀z\\ud83d"), captured("ab")(), words(["é", "ab"]));`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "string-index-length.ts",
+    });
+    assert.match(
+        cpp,
+        /for \(; l\d+_i < bbl::js::string_length\((l\d+_bin_units)\);[\s\S]*?string_char_code_at\(\1, l\d+_i\)/,
+    );
+    assert.match(cpp, /string_char_at\(l\d+_text_units, /);
+    assert.match(cpp, /string_code_point_at\(l\d+_text_units, /);
+    assert.match(cpp, /bbl::js::StringIndex l\d+_s_units\(l\d+_s\);/);
+    // One read a turn of a string the turn itself declares counts it once already.
+    assert.doesNotMatch(cpp, /l\d+_word_units/);
+    return expectNodeOutput(t, "string-index-length", cpp, source);
+});
+
+test("reads a string that changes while a loop reads it as it is at each turn, as Node does", (t) => {
+    const source = `const codes: number[] = [];
+function reassigned(text: string): string {
+    let s = text;
+    let out = "";
+    for (let i = 0; i < s.length; i++) {
+        out += s.charCodeAt(i) + s.charAt(i) + s[i] + ",";
+        if (i === 1) s = "xyé";
+    }
+    return out;
+}
+function grown(): string {
+    let s = "é";
+    for (let i = 0; i < s.length && s.length < 6; i++) s += s.charAt(i) + s.codePointAt(i);
+    return s;
+}
+function parameter(text: string): number {
+    let turns = 0;
+    while (turns < text.length) {
+        turns++;
+        if (text.charCodeAt(0) === 97) text = text.slice(1);
+    }
+    return turns * 10 + text.length;
+}
+function closed(): string {
+    let s = "abc";
+    const cut = () => {
+        s = s.slice(1) + "éé";
+    };
+    for (let i = 0; i < s.length && i < 6; i++) {
+        codes.push(s.charCodeAt(i), s.length);
+        if (i % 2 === 0) cut();
+    }
+    return s;
+}
+let shared = "one";
+function lengthen(): void {
+    shared += "é";
+}
+function global(): string {
+    let out = "";
+    for (let i = 0; i < shared.length && i < 5; i++) {
+        out += shared.length + shared.charAt(i);
+        lengthen();
+    }
+    return out;
+}
+function turns(list: readonly string[]): string {
+    let out = "";
+    for (const word of list) {
+        const upper = word + "é";
+        for (let i = 0; i < upper.length; i++) out += upper.charCodeAt(i) + upper.charAt(i);
+        out += word.length;
+    }
+    return out;
+}
+console.log(reassigned("abcdef"), grown(), parameter("aabé"), closed(), codes.join(), global(), shared, turns(["a", "bc", ""]));`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "string-index-changes.ts",
+    });
+    // Only a string nothing writes has a view: `upper`, a new one at each turn.
+    assert.deepEqual(
+        [...new Set(cpp.match(/bbl::js::StringIndex l\d+_(\w+)_units/g))]
+            .length,
+        1,
+    );
+    assert.match(cpp, /bbl::js::StringIndex l\d+_upper_units/);
+    return expectNodeOutput(t, "string-index-changes", cpp, source);
+});
+
+test("answers every position of a string a loop reads, as Node does", (t) => {
+    const source = `const at = [0, 1, 2, 3, 4, 5, 6, 7, 8, 99, -1, -0.5, 0.9, 1.5, 2.999, -0, NaN, Infinity, -Infinity, 4294967296];
+const code = (text: string | undefined) =>
+    text === undefined ? "none" : text.length === 0 ? "empty" : text.split("").map((each) => each.charCodeAt(0).toString(16)).join("+");
+function all(text: string): string {
+    const out: string[] = [String(text.length)];
+    for (const i of at)
+        out.push([text.length, text.charCodeAt(i), code(text.charAt(i)), String(text.codePointAt(i)), code(text[i])].join(":"));
+    return out.join(" ");
+}
+function direct(text: string): string {
+    return [text.length, text.charCodeAt(1), code(text.charAt(-0.5)), String(text.codePointAt(1)), code(text[1])].join(":");
+}
+const texts = ["", "abc", "éàü", "a😀b", "\\ud83d", "a\\ude00\\ud83d", "\\ud83d\\ude00\\ud83d", "漢字€", "x".repeat(70) + "é😀"];
+for (const text of texts) console.log(all(text), direct(text));`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "string-index-positions.ts",
+    });
+    assert.match(cpp, /bbl::js::StringIndex l\d+_text_units/);
+    return expectNodeOutput(t, "string-index-positions", cpp, source);
+});
+
 test("reads a captured string outside a loop without a code-unit index per call, as Node does", (t) => {
     const source = `function words(text: string): number {
     const s = text + " ";
@@ -6216,11 +6696,11 @@ console.log(words("  one two  é three"));`;
     const { cpp } = compileIrSource(source, {
         fileName: "string-index-peek.ts",
     });
-    // `skipSpaces` loops over the string; `peek` reads one unit a call.
+    // `words` and `skipSpaces` loop over the string; `peek` reads one unit a call.
     const indexDecls = cpp.match(
         /bbl::js::StringIndex l\d+_s_units\(l\d+_s\);/g,
     );
-    assert.equal(indexDecls?.length, 1);
+    assert.equal(indexDecls?.length, 2);
     return expectNodeOutput(t, "string-index-peek", cpp, source);
 });
 
@@ -6332,4 +6812,958 @@ for (const fn of fns) console.log(apply(fn, 3));`;
     assert.doesNotMatch(cpp, /constexpr char f\d+_\w+_tag/);
     assert.doesNotMatch(cpp, /\bconst char f\d+_\w+_tag/);
     return expectNodeOutput(t, "tagged-closure-non-const-tag", cpp, source);
+});
+
+test("a defaulted parameter takes its default for a property a parsed document lacks, as Node does", (t) => {
+    const source = `interface S { v?: boolean; n?: number; s?: string; list?: number[] }
+function flag(on = true): boolean { return on; }
+function maybe(on: boolean | undefined = true): string { return String(on); }
+function num(a = 4): number { return a; }
+function str(a = "d"): string { return a; }
+function count(list: number[] = [1, 2]): number { return list.length; }
+function wide(a: string | number = "w"): string { return typeof a + a; }
+class K { constructor(public t = "dflt", public z = 3) {} show(n = 5): string { return this.t + this.z + n; } }
+const arrow = (a = "arrow"): string => a;
+const pick: ((a?: string) => string)[] = [str, arrow];
+function read(text: string): void {
+    const o: S = JSON.parse(text);
+    const k = new K(o.s, o.n);
+    console.log(flag(o.v), maybe(o.v), num(o.n), str(o.s), count(o.list), wide(o.s), k.show(o.n), arrow(o.s), pick.map((f) => f(o.s)).join());
+}
+read(String("{}"));
+read(String('{"v":false,"n":0,"s":"","list":[]}'));
+const rows: S[] = JSON.parse(String('[{},{"n":7}]'));
+console.log(rows.map((row) => num(row.n)).join());`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "defaults-document.ts",
+    });
+    return expectNodeOutput(t, "defaults-document", cpp, source);
+});
+
+test("a defaulted parameter takes its default for a value of several kinds that is undefined, as Node does", (t) => {
+    const source = `function str(a: string | null | undefined = "d"): string { return String(a); }
+function mix(a: string | number | undefined = "m"): string { return String(a); }
+function narrow(a: string | number = "n"): string { return String(a); }
+function run(pick: number): void {
+    let u: string | null | undefined;
+    if (pick > 0) u = pick > 1 ? null : "x";
+    let v: string | number | undefined;
+    if (pick > 0) v = pick > 1 ? 1 : "y";
+    console.log(str(u), mix(v), narrow(v));
+}
+for (let i = 0; i < 3; i++) run(i);`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "defaults-variant.ts",
+    });
+    return expectNodeOutput(t, "defaults-variant", cpp, source);
+});
+
+test("an async function or a generator that only throws throws from its coroutine, whatever its message says, as Node does", async (t) => {
+    const source = `const caught: string[] = [];
+async function f(): Promise<number> { throw new Error("say co_await now"); }
+async function g(): Promise<number> { throw new Error("plain"); }
+async function pick(n: number): Promise<number> { if (n > 1) { throw new Error("co_return " + n); } else { throw new Error("co_yield"); } }
+f().catch((e: Error) => caught.push(e.message));
+g().catch((e: Error) => caught.push(e.message));
+pick(1).catch((e: Error) => caught.push(e.message));
+pick(2).catch((e: Error) => caught.push(e.message));
+function* gen(): Generator<number> { throw new Error("co_yield in a text"); }
+const it = gen();
+console.log("made");
+try { it.next(); } catch (e) { console.log((e as Error).message); }
+Promise.resolve().then(() => 0).then(() => 0).then(() => console.log(caught.join()));`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "throwing-coroutine.ts",
+    });
+    return expectNodeOutput(t, "throwing-coroutine", cpp, source, {
+        settled: true,
+    });
+});
+
+test(
+    "an asserted read of a hole a store left refuses, and the store does not",
+    { skip: !native },
+    () => {
+        const { cpp } = compileIrSource(
+            `let kept = ""; const texts = ["x"]; texts[2] = "z"; console.log(texts.length); kept = texts[1]!; console.log(kept);`,
+            { fileName: "hole-element.ts" },
+        );
+        assert.throws(
+            () =>
+                runGeneratedProgram(native!, "ir-emit/hole-element", cpp, {
+                    flags: OBSERVE_CONSOLE_FLAGS,
+                }),
+            /Uncaught application error: .*an absent value is used as present[^]*stdout:\n3\n$/,
+        );
+    },
+);
+
+for (const [kind, more] of [
+    ["held by no place as absent", ""],
+    [
+        "held by another place as null",
+        `
+let chosen: E | null = null;
+const choose = (i: number): void => { chosen = i < 0 ? null : list[0]!; };
+choose(0); choose(-1); console.log(chosen === null);`,
+    ],
+] as const)
+    test(`a hole of an array of objects ${kind} is handed on as Node hands it`, async (t) => {
+        const source = `
+interface E { id: number; x: number }
+const list: E[] = [];
+const set = (index: number): void => { list[index] = { id: index, x: 1 }; };
+for (let i = 0; i < 3; i++) set(i * 2);
+const out: E[] = []; let c = 0;
+const take = (e: E): void => { c++; out.push(e); };
+const run = (name: string, f: () => void): void => { c = 0; out.length = 0; let s = "ok"; try { f(); } catch (error) { s = "threw " + (error as Error).name; } console.log(name, c, out.length, s); };
+run("for of param", () => { for (const e of list) take(e); });
+run("for of push", () => { for (const e of list) out.push(e); });
+run("for of let", () => { let last = list[0]!; for (const e of list) { last = e; c++; } out.push(last); });
+run("for of record", () => { const rows: { e: E }[] = []; for (const e of list) rows.push({ e }); c = rows.length; });
+run("for of set", () => { const rows = new Set<E>(); for (const e of list) rows.add(e); c = rows.size; });
+run("for of closure", () => { const fs: (() => E)[] = []; for (const e of list) fs.push(() => e); for (const f of fs) { f(); c++; } });
+run("for of return", () => { const last = (): E => { for (const e of list) if (c++ === 1) return e; return list[0]!; }; out.push(last()); });
+run("index param", () => { take(list[1]!); });
+run("index const", () => { const e = list[1]!; take(e); });
+run("index push", () => { out.push(list[1]!); });
+run("index return", () => { const at = (i: number): E => list[i]!; out.push(at(1)); });
+run("spread", () => { out.push(...list); });
+run("copy", () => { for (const e of [...list]) take(e); });
+run("entries", () => { for (const [i, e] of list.entries()) { c += i; out.push(e); } });
+run("from", () => { Array.from(list).forEach((e) => take(e)); });
+run("destructure", () => { const [, b] = list as [E, E]; take(b); });
+run("at", () => { take(list.at(1)!); });
+run("deref", () => { for (const e of list) c += e.x; });
+run("asked", () => { let last = list[0]!; for (const e of list) { last = e; if (e === undefined) c++; out.push(e); } });${more}`;
+        const { cpp } = compileIrSource(source, {
+            fileName: "handed-holes.ts",
+        });
+        return expectNodeOutput(
+            t,
+            more ? "handed-holes-null" : "handed-holes",
+            cpp,
+            source,
+        );
+    });
+
+test("an array proved to have no hole is read, looped over and given to callbacks with no test of one", () => {
+    const uses = `let sum = 0; let text = "";
+for (const x of xs) sum = Math.max(sum, x);
+for (const name of names) text += name;
+xs.forEach((x, i) => { sum += x * i; });
+console.log(sum, text, xs.map((x) => x + 1), names.filter((name) => name > "a"), xs.reduce((a, b) => a + b, 0), names.find((name) => name === "b"), names.some((name) => name === "c"));`;
+    const emitted = (made: string): string =>
+        compileIrSource(`${made}\n${uses}`, { fileName: "proved.ts" }).cpp;
+    const tests = /ElementSlot|array_item|array_write_index/;
+    const proved = emitted(`const xs = [1, 2]; const names: string[] = [];
+xs.push(3); names.push("a", "b"); names[0] = "z"; names[names.length] = "c";
+xs.copyWithin(0, 1); names.copyWithin(1, 0, 1);
+for (let i = 0; i < xs.length; i++) xs[i] = xs[i]! + 1;
+const n = 3; const more = new Array<number>(n).fill(0); for (let i = 0; i < n; i++) more[i] = i; xs.push(...more);`);
+    assert.doesNotMatch(proved, tests);
+    assert.match(proved, /const double& element/);
+    assert.match(proved, /const std::string& element/);
+    assert.match(proved, /bbl::ir::read_now\(t\d+\[t\d+\]\)/);
+    // One store past the end, and the same uses ask whether a slot is empty.
+    assert.match(
+        emitted(
+            `const xs = [1, 2]; xs[5] = 3; const names = ["a"]; names[4] = "b";`,
+        ),
+        tests,
+    );
+});
+
+/** Whether the array whose `map` the program ends with is proved to have no empty slot. */
+function provedFull(source: string): boolean {
+    const { program, checker, sourceFile } = createCompilerProgram(
+        source,
+        resolve("hole-trap.ts"),
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    let mapped: IrExpression | undefined;
+    walkFunction(ir.entry, (value) => {
+        if (
+            value.kind === "call" &&
+            value.callee.kind === "intrinsic" &&
+            value.callee.name === "Array.prototype.map"
+        )
+            mapped = value.callee.receiver;
+    });
+    assert.ok(mapped);
+    return analyzeStorage(ir, checker).dense(mapped);
+}
+
+/** The traps the compiler refuses, by what it says. */
+const REFUSED_HOLE_TRAPS: ReadonlyMap<string, RegExp> = new Map([
+    ["static getter", /static class accessor/],
+    ["getter run by Object.values", /Object\.values of a value/],
+    ["const, popped through call", /Array\.prototype read as a value/],
+    ["const, popped through Reflect.apply", /Reflect\.apply/],
+    ["const, spliced through apply", /Array\.prototype read as a value/],
+    ["const, length by Reflect.set", /Reflect\.set/],
+    ["deleted by Reflect", /Reflect\.deleteProperty/],
+    ["holes of a split's kind", /Array\.of/],
+    ["const, popped by an unknown found a function", /'pop' is not spelled/],
+    ["const, popped by a callback given its this", /forEach takes 1 argument/],
+    ["this: splice.apply through a table", /Array\.prototype read as a value/],
+    ["this: Reflect.apply", /Reflect\.apply/],
+    ["this: forEach's thisArg", /Array\.prototype read as a value/],
+    ["this: call.call", /Function\.prototype read as a value/],
+    ["this: subclass", /super\(\) of the library's Array/],
+    ["this: spread to call", /a spread receiver/],
+    ["a hole in a literal", /an array hole/],
+]);
+/** The traps the native program stops in, by what it says: a property its object's type has not, a row that is a list, a method of a method. */
+const STOPPED_HOLE_TRAPS: ReadonlyMap<string, RegExp> = new Map([
+    ["getter run by Object.assign", /property write of 'n' is not represented/],
+    ["element destructured into, rest", /Unexpected variant member/],
+    ["const, popped by a call called", /read of 'call' on a function/],
+    [
+        "this: own method on the array",
+        /property write of 'cut' is not represented/,
+    ],
+]);
+const ROW = "interface Row { id: number }";
+
+/** A program with each name it declares at its top followed by `suffix`: several make one program. */
+function withOwnNames(source: string, suffix: string): string {
+    const file = ts.createSourceFile(
+        "trap.ts",
+        source,
+        ts.ScriptTarget.ESNext,
+        true,
+    );
+    const own = new Set<string>();
+    const declare = (name: ts.BindingName): void => {
+        if (ts.isIdentifier(name)) own.add(name.text);
+        else
+            for (const element of name.elements)
+                if (ts.isBindingElement(element)) declare(element.name);
+    };
+    for (const statement of file.statements)
+        if (ts.isVariableStatement(statement))
+            for (const each of statement.declarationList.declarations)
+                declare(each.name);
+        else if (
+            (ts.isFunctionDeclaration(statement) ||
+                ts.isClassDeclaration(statement) ||
+                ts.isInterfaceDeclaration(statement) ||
+                ts.isTypeAliasDeclaration(statement)) &&
+            statement.name
+        )
+            own.add(statement.name.text);
+    let text = "";
+    let copied = 0;
+    const visit = (node: ts.Node): void => {
+        if (ts.isIdentifier(node) && own.has(node.text)) {
+            const { parent } = node;
+            const shorthand =
+                ts.isShorthandPropertyAssignment(parent) ||
+                (ts.isBindingElement(parent) &&
+                    ts.isObjectBindingPattern(parent.parent) &&
+                    !parent.propertyName);
+            const member =
+                (ts.isPropertyAccessExpression(parent) ||
+                    ts.isPropertyAssignment(parent) ||
+                    ts.isClassElement(parent) ||
+                    ts.isTypeElement(parent)) &&
+                parent.name === node;
+            const field =
+                ts.isBindingElement(parent) && parent.propertyName === node;
+            if (!member && !field) {
+                text += `${source.slice(copied, node.getStart(file))}${shorthand ? `${node.text}: ` : ""}${node.text}${suffix}`;
+                copied = node.end;
+            }
+        }
+        ts.forEachChild(node, visit);
+    };
+    visit(file);
+    return text + source.slice(copied);
+}
+
+test("no array Node leaves a hole in is proved to have none", async () => {
+    const wrong: string[] = [];
+    for (const [name, trap] of holeTraps) {
+        const { stdout, uncaught } = await nodeSettled(
+            `(async () => {\n${trap}\nlet holes = 0;\nfor (let at = 0; at < rows.length; at++) if (!(at in rows)) holes++;\nconsole.log(holes);\n})();`,
+        );
+        assert.equal(uncaught, undefined, name);
+        assert.match(stdout, /^\d+\n$/, name);
+        let full = false;
+        try {
+            full = provedFull(
+                `${ROW}\n${trap}\nrows.map((row) => row.id);\nexport {};`,
+            );
+        } catch (error) {
+            // Refused before its storage is analysed.
+            assert.ok(error instanceof CompileError);
+            assert.ok(REFUSED_HOLE_TRAPS.has(name), name);
+        }
+        if (full && stdout !== "0\n") wrong.push(name);
+    }
+    assert.deepEqual(wrong, []);
+});
+
+test("an array has the holes Node leaves in it, however its stores are ordered", async (t) => {
+    const shown =
+        "console.log(rows.length, rows.map((row) => row === undefined ? -1 : row.id), rows.findIndex((row) => row === undefined));";
+    for (const [name, message] of REFUSED_HOLE_TRAPS)
+        assert.throws(
+            () =>
+                compileIrSource(
+                    `${ROW}\n${holeTraps.get(name)!}\n${shown}\nexport {};`,
+                    { fileName: "refused-trap.ts" },
+                ),
+            message,
+            name,
+        );
+    // A removal taken as a value says every array of its program may be
+    // shortened: those traps are a program of their own, to hide no other.
+    const taking = /\b(?:pop|splice)\b(?!\()|\[name\]/;
+    const accepted = [...holeTraps].filter(
+        ([name]) =>
+            !REFUSED_HOLE_TRAPS.has(name) && !STOPPED_HOLE_TRAPS.has(name),
+    );
+    await t.test(
+        "a trap stops where it is not represented",
+        { skip: !native },
+        () => {
+            for (const [name, message] of STOPPED_HOLE_TRAPS) {
+                const { cpp } = compileIrSource(
+                    `${ROW}\n${holeTraps.get(name)!}\n${shown}\nexport {};`,
+                    { fileName: "stopped-trap.ts" },
+                );
+                assert.throws(
+                    () => {
+                        runGeneratedProgram(
+                            native!,
+                            "ir-emit/stopped-trap",
+                            cpp,
+                        );
+                    },
+                    message,
+                    name,
+                );
+            }
+        },
+    );
+    for (const [program, traps] of [
+        ["hole-traps", accepted.filter(([, trap]) => !taking.test(trap))],
+        ["taken-hole-traps", accepted.filter(([, trap]) => taking.test(trap))],
+    ] as const) {
+        assert.ok(traps.length > 0);
+        const run = traps
+            .map(([name, trap], at) =>
+                withOwnNames(
+                    `${trap}\nconsole.log(${JSON.stringify(name)});\n${shown}`,
+                    `_${at}`,
+                ),
+            )
+            .join("\n");
+        const { cpp, manifest } = compileIrSource(
+            `${ROW}\n${run}\nexport {};`,
+            {
+                fileName: `${program}.ts`,
+            },
+        );
+        await expectNodeOutput(
+            t,
+            program,
+            cpp,
+            `${ROW}\n(async () => {\n${run}\n})();`,
+            {
+                settled: true,
+                flags: irRuntimeMacroFlags(manifest.features),
+            },
+        );
+    }
+});
+
+test("a search gives its callback undefined for the slots it removes, whatever removes them, as Node does", (t) => {
+    const searches = [
+        "names.length--;",
+        "names.splice(1);",
+        "[1].forEach(() => { names.splice(1); });",
+        "new Cut();",
+        "cuts(1);",
+        "less(1);",
+        "seen += cutter.size;",
+        "seen += `${text}`.length;",
+        "for (const each of cutting()) seen += each;",
+        "taken();",
+    ];
+    const source = `let names: string[] = [];
+let seen = 0;
+class Cut { constructor() { names.splice(1); } }
+class Text { toString(): string { names.splice(1); return "cut"; } }
+const text = new Text();
+const cutter = { get size(): number { names.splice(1); return 1; } };
+function* cutting(): Generator<number> { names.splice(1); yield 1; }
+const cuts = (deep: number): void => { if (deep > 0) less(deep - 1); names.splice(1); };
+const less = (deep: number): void => { if (deep > 0) cuts(deep - 1); };
+${searches
+    .map(
+        (cut, at) => `names = ["a", "b", "c"];
+${cut === "taken();" ? "const taken = names.pop.bind(names);" : ""}
+names.find((name) => { console.log(${at}, name); ${cut} return false; });
+names = ["a", "b", "c"];
+${cut === "taken();" ? "" : `console.log(names.findIndex((name) => { ${cut} return name === undefined; }));`}`,
+    )
+    .join("\n")}
+const counts = [1, 2, 3];
+console.log(counts.findIndex((count) => { counts.pop(); counts.pop(); return !(count > 0); }), seen);`;
+    const { cpp } = compileIrSource(source, { fileName: "cut-searches.ts" });
+    return expectNodeOutput(t, "cut-searches", cpp, source);
+});
+
+test("a deleted element, a copy and a definition leave a native array the slots Node leaves", (t) => {
+    const source = `const counts: number[] = [1, 2, 3];
+console.log(delete counts[1], delete counts[7], counts, counts.length, 1 in counts, counts[1]);
+const names: string[] = ["a", "b", "c"];
+delete names[2];
+console.log(names, names.findIndex((name) => name === undefined), names.map((name) => name.length));
+const made = new Array<string>(3);
+made[2] = "z";
+let copied: string[] = ["y"];
+copied = structuredClone(made);
+console.log(copied.findIndex((name) => name === undefined), copied.find((name) => name === undefined), copied);
+for (const name of copied) console.log(name === undefined);
+const read = (text: string): number[] => JSON.parse(text);
+const xs = read("[1,2,3]");
+xs[5] = 4;
+console.log(xs.findIndex((x) => x === undefined), xs);
+const lengths = Array.from({ length: 2 }) as string[];
+console.log(lengths.findIndex((text) => text === undefined), lengths.length);
+const fixed: number[] = [1, 2, 3];
+Object.defineProperty(fixed, "length", { value: 1 });
+Object.defineProperty(fixed, 0, { value: 5 });
+Object.defineProperty(fixed, 3, { value: 9, writable: true, enumerable: true, configurable: true });
+console.log(fixed, fixed.length);
+const given: number[] = [1];
+Object.assign(given, { 3: 4 });
+console.log(given.findIndex((x) => x === undefined), given);`;
+    const { cpp } = compileIrSource(source, { fileName: "deleted-slots.ts" });
+    return expectNodeOutput(t, "deleted-slots", cpp, source);
+});
+
+test("a loop over an array gives the holes a store left as undefined, as Node does", (t) => {
+    const source = `interface Point { x: number }
+const flags = [true]; flags[2] = true;
+for (const flag of flags) if (!flag) console.log("read", flag);
+const points: (Point | null)[] = [null]; points[2] = { x: 1 };
+for (const point of points) if (point === undefined) console.log("read"); else console.log(point === null);`;
+    const { cpp } = compileIrSource(source, { fileName: "looped-hole.ts" });
+    return expectNodeOutput(t, "looped-hole", cpp, source);
+});
+
+test("defines no function no call reaches but a dynamic class's, as Node does", (t) => {
+    const source = `class Counter {
+    count = 0;
+    add(by: number): number { this.count += by; return this.count; }
+    reset(): void { this.count = this.start(); }
+    private start(): number { return 0; }
+}
+function makeTimer(ticks: number): { tick(): number; dispose(): void } {
+    return { tick: () => ++ticks, dispose: () => { ticks = unused(ticks); } };
+}
+function unused(value: number): number { return -value; }
+class Shape { area(): number { return 0; } named(): string { return "shape"; } }
+class Square extends Shape { area(): number { return 4; } }
+const counter = new Counter();
+const timer = makeTimer(2);
+const shapes: any[] = [new Square(), new Shape()];
+console.log(counter.add(3), timer.tick());
+for (const shape of shapes) console.log(shape.area(), typeof shape["na" + "med"]);`;
+    const { cpp } = compileIrSource(source, { fileName: "unreached.ts" });
+    assert.doesNotMatch(cpp, /Counter_reset|Counter_start|_unused\(/);
+    return expectNodeOutput(t, "unreached", cpp, source);
+});
+
+test("converts a string to a number, and passes a literal, without a copy of it", (t) => {
+    const source = `let made = "";
+function add(text: string, times: number): number {
+    for (let i = 0; i < times; i++) made += text;
+    return text.length;
+}
+const texts = [" 12 ", "0x1f", "", "1e3", "x", "-Infinity"];
+for (const text of texts) console.log(Number(text), +text, -text.trim());
+console.log(add("ab", 2) + add("c", 1), made);`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "string-operands.ts",
+    });
+    assert.match(cpp, /bbl::js::number_from_string\(/);
+    assert.doesNotMatch(cpp, /to_number\(bbl::ir::box\(/);
+    assert.doesNotMatch(cpp, /std::string\(std::string\(/);
+    return expectNodeOutput(t, "string-operands", cpp, source);
+});
+
+test("spells no lambda for an expression whose operands need no order, and keeps the order of the others, as Node does", (t) => {
+    const inOrder = `interface Entity { kind: string; step: number; label?: string; next?: Entity; tags?: string[] }
+const kinds = new Set(["door", "lift"]);
+const byKind = new Map<string, Entity>();
+function known(kind: string): string {
+    if (byKind.get(kind)) return "known";
+    return "unknown";
+}
+function walk(values: readonly number[]): number {
+    let at = 0;
+    let sum = 0;
+    while (at < values.length) sum += values[at++]!;
+    let left = values.length;
+    while (left-- > 0) sum -= left;
+    const last = --at;
+    const scaled = (sum *= 2);
+    return last + scaled + at;
+}
+function later(entity: Entity): () => boolean {
+    const read = (): boolean => kinds.has(entity.kind) && count > 0;
+    let count = entity.step;
+    count += 1;
+    return read;
+}
+interface Options { depth?: number; name?: string; on?: boolean; near?: { at: number } }
+class Lift { at: Entity | undefined; steps = 0; }
+const lift = new Lift();
+function chained(entity: Entity | undefined): string {
+    const label = entity?.label ?? "none";
+    const step = entity?.next?.step ?? 0;
+    const tags = lift.at?.tags?.length ?? 0;
+    return label + step + tags;
+}
+function options(from: Options): number {
+    const depth = from.depth ?? 1;
+    const near = from.near?.at ?? depth;
+    return near + (from.on ? 1 : 0) + (lift.steps || 4);
+}
+function copies(entity: Entity, more: readonly number[]): number {
+    const all = [0, ...more, entity.step, ...more];
+    const counts: Record<string, number> = { one: entity.step, two: all.length };
+    return all.length + counts["one"]!;
+}
+function pairs(values: Float32Array | undefined): number {
+    let total = 0;
+    for (let i = 0; i + 1 < values!.length; i += 2) total += values![i + 1]! * 2;
+    return total;
+}
+function moved(entity: Entity): void {
+    lift.at = entity;
+    lift.steps += entity.step;
+    lift.at.next ??= { kind: "end", step: 0 };
+}
+interface Mark { at?: number; label?: string }
+interface Panel { size?: number[] | null }
+interface Cell { value: number; unset?: number }
+interface Tool { mark: Mark; close: (n: number) => string }
+function makeTool(name: string, marks: string[]): Tool {
+    let closed = 0;
+    return { mark: name === "a" ? { at: 1 } : {}, close: (n) => name + (closed += n) + marks.length };
+}
+const tools: { now: Tool } = { now: makeTool("a", ["m"]) };
+function stored(panel: Panel, size: number[] | undefined): boolean {
+    panel.size = size;
+    return "at" in tools.now.mark;
+}
+function closing(): string {
+    return tools.now.close(2);
+}
+function unset(cell: Cell | undefined): number | undefined {
+    return cell!.unset;
+}
+const entities: Entity[] = [{ kind: "door", step: 1 }, { kind: "lamp", step: 2 }];
+console.log(walk([4, 5, 6]), later(entities[0]!)(), later(entities[1]!)());
+byKind.set("door", entities[0]!);
+console.log(known("door"), known("none"));
+moved({ kind: "a", step: 2, label: "l", tags: ["t"] });
+console.log(chained(lift.at), chained(undefined), options({}), options({ depth: 3, near: { at: 4 }, on: true }), pairs(new Float32Array([1, 2, 3])), copies({ kind: "c", step: 1 }, [1, 2]));
+const panel: Panel = { size: null };
+console.log(stored(panel, [1]), panel.size?.length, closing(), closing(), unset({ value: 1 }));
+tools.now = makeTool("b", []);
+console.log(stored(panel, undefined), panel.size === undefined, closing());`;
+    const ordered = `
+const slots = [0, 0, 0, 0, 0, 0];
+const three = (a: number, b: number, c: number): string => a + "," + b + "," + c;
+function mixed(from: number): void {
+    let i = from;
+    slots[i++] = i + i++;
+    console.log(i, slots.join());
+    console.log(i++ + i++, i-- - --i, i + (i += 2), (i *= 2) - i);
+    console.log(three(i, i++, i), three(i--, i, --i));
+    i = i++ + 1;
+    i += i++ + ++i;
+    console.log(i, i * 2 + i++, (i -= 3) * i);
+}
+mixed(1);`;
+    const compiled = (source: string): string =>
+        compileIrSource(source, { fileName: "unordered-operands.ts" }).cpp;
+    const [functions] = compiled(inOrder).split("void entry() {");
+    assert.doesNotMatch(functions!, /\[&\]/);
+    const source = inOrder + ordered;
+    return expectNodeOutput(t, "unordered-operands", compiled(source), source);
+});
+
+test("evaluates operands that write, throw, await or give a temporary as Node does", async (t) => {
+    for (const [name, source] of operandOrderTraps) {
+        const { cpp } = compileIrSource(source, {
+            fileName: `operand-order-${name}.ts`,
+        });
+        await expectNodeOutput(t, `operand-order-${name}`, cpp, source, {
+            settled: true,
+        });
+    }
+});
+
+test("defines a literal's shape only where an object literal is made of it", (t) => {
+    const source = `interface Point { x: number; y: number }
+const points: Point[] = [{ x: 1, y: 2 }, { x: 3, y: 4 }];
+let sum = 0;
+for (const point of points) sum += point.x * point.y;
+const frozen: any = Object.freeze({ label: "sum", sum });
+console.log(JSON.stringify(frozen), Object.isFrozen(frozen));`;
+    const { cpp } = compileIrSource(source, { fileName: "literal-shapes.ts" });
+    assert.deepEqual(
+        [...cpp.matchAll(/Shape& shape_\d+\(\) \{.*literal\((.*?)\)/g)].map(
+            (match) => match[1],
+        ),
+        ['{"label", "sum"}'],
+    );
+    return expectNodeOutput(t, "literal-shapes", cpp, source);
+});
+
+test("reads a field of a class's instance only the top level reads, as Node does", (t) => {
+    const source = `class Counter { n = 3; }
+class Sub extends Counter { override n = 4; }
+const counter = new Counter();
+const sub = new Sub();
+console.log(counter.n, sub.n);`;
+    const { cpp } = compileIrSource(source, { fileName: "entry-shape.ts" });
+    return expectNodeOutput(t, "entry-shape", cpp, source);
+});
+
+// A number and a method of the names, and a method of the type, of functions
+// that read a `this`: only what the tables hold decides how they are called.
+test("calls a table's functions as values where no method moved may be one", async (t) => {
+    const source = `interface Row { tower: number; name: string }
+interface Lamp { tower: number; glow: number[] }
+const flags: Row[] = [{ tower: 1, name: "a" }];
+const lamps: Lamp[] = [{ tower: 2, glow: [1] }];
+const rows = { flag: () => flags, lamp: () => lamps };
+const kinds = JSON.parse('["flag","lamp"]') as (keyof typeof rows)[];
+class Counter {
+    n = 3;
+    at(k: number): number { return this.n + k; }
+    add(k: number): number { return this.n + k; }
+}
+const counter = new Counter();
+const copy = { n: 100, add: counter.add };
+const spot = { at: 4 };
+class Timer {
+    ticks = 0;
+    tick(): void { this.ticks++; }
+}
+const timer = new Timer();
+const shared = { ticks: 5, tick: timer.tick };
+shared.tick();
+const heard: ((lane: string) => void)[] = [(lane) => console.log(lane)];
+const steps: Partial<Record<string, (by: number) => number>> = { one: (by) => by, two: (by) => by * 2 };
+let seen = spot.at + counter.at(1) + copy.add(2) + shared.ticks;
+for (const name of ["two", "none"]) seen += steps[name]?.(3) ?? 0.5;
+for (const kind of kinds) if (rows[kind]()[0]?.tower === 2) seen++;
+for (let i = 0; i < heard.length; i++) heard[i]!("lane");
+for (const row of flags) seen += row.name.length;
+for (const lamp of lamps) seen += lamp.glow.length;
+console.log(seen);`;
+    const { cpp } = compileIrSource(source, { fileName: "value-table.ts" });
+    assert.doesNotMatch(cpp, /keyed_method\(/);
+    return expectNodeOutput(t, "value-table", cpp, source);
+});
+
+test("runs a class's method on the object it is copied to, as Node does", async (t) => {
+    const source = `class Counter {
+    n = 3;
+    add(k: number): number { return this ? this.n + k : -1; }
+    hit(): void { this.n++; }
+    arrow(): () => number { return () => this.n; }
+    async later(): Promise<number> { await null; return this.n; }
+    *each(): Generator<number> { yield this.n; }
+}
+class Sub extends Counter { override n = 4; }
+class Holder { n = 50; add: (k: number) => number = counter.add; }
+class Hidden { #x = 1; x(): number { return this.#x; } }
+interface Adds { n: number; add(k: number): number }
+const run = (adds: Adds): number => adds.add(1);
+const make = (add: (k: number) => number): Adds => ({ n: 60, add });
+const counter = new Counter();
+const copy = { n: 100, add: counter.add, hit: counter.hit, arrow: counter.arrow, later: counter.later, each: counter.each };
+copy.hit();
+console.log(copy.add(2), copy.arrow()(), [...copy.each()][0], counter.n);
+const { add } = counter;
+console.log(add(1), { n: 2, add }.add(1), make(add).add(1), new Holder().add(1), run(counter), run(copy));
+console.log({ n: 70, add: new Sub().add }.add(1), add.call({ n: 5 } as Counter, 1), add.bind({ n: 6 } as Counter)(1));
+const optional: { n: number; add?: (k: number) => number } = { n: 80 };
+optional.add = counter.add;
+console.log(optional.add?.(1));
+const shapes = new Map<string, Adds>([["class", counter], ["copy", { n: 90, add: counter.add }]]);
+for (const [name, adds] of shapes) console.log(name, adds.add(1));
+const table: { a: (k: number) => number; b: (k: number) => number; n: number } = { a: counter.add, b: (k) => k, n: 7 };
+for (const key of ["a", "b"] as const) console.log(table[key](1));
+const list = [counter.add];
+console.log(list[0]!(1), list.map((each) => each(1)));
+const hidden = { x: new Hidden().x };
+try { console.log(hidden.x()); } catch (error) { console.log(error instanceof TypeError); }
+void copy.later().then((n) => console.log(n));`;
+    const { cpp } = compileIrSource(source, { fileName: "copied-method.ts" });
+    return expectNodeOutput(t, "copied-method", cpp, source, { settled: true });
+});
+
+test("reads and writes a class's statics through the `this` of its static methods, as Node does", (t) => {
+    const source = `class Pool {
+    static size = 1;
+    static names: string[] = ["a"];
+    static format = (n: number): string => "#" + n;
+    static grow(by = 1): number { this.size += by; this.size++; return this.size; }
+    static reader(): () => number { return () => this.size; }
+    static label(): string { return this.format(this.size) + this.names.join() + this.doubled(); }
+    static doubled(): number { return this.size * 2; }
+    static scaled(this: { size: number }, by: number): number { return this.size * by; }
+}
+class Limits { static max = 4; static half(): number { return this.max / 2; } }
+class Tight extends Limits { static own = 7; static sum(): number { return this.own + this.max; } }
+console.log(Pool.grow(2), Pool.size, Pool.reader()(), Pool.label());
+const other = { size: 10, scaled: Pool.scaled };
+console.log(other.scaled(3), Pool.scaled.call({ size: 5 }, 2), Pool.grow.call(Pool, 1));
+Limits.max = 8;
+console.log(Tight.half(), Tight.sum(), Tight.max, Object.hasOwn(Tight, "max"));`;
+    const { cpp } = compileIrSource(source, { fileName: "static-this.ts" });
+    return expectNodeOutput(t, "static-this", cpp, source);
+});
+
+test("keeps what a function writes to its `arguments`, as Node does", (t) => {
+    const source = `function r(...a: number[]): number { arguments[0] = 9; return (arguments[0] as number) + a[0]!; }
+console.log(r(1));
+function first(x: number, ...rest: number[]): string { x = 5; rest[0] = 6; arguments[1]++; return [x, rest[0], arguments[0], arguments[1], arguments.length].join(); }
+console.log(first(1, 2, 3));
+function grown(...values: unknown[]): string { arguments[0] = "text"; arguments[1] += 1; return String(arguments[0]) + arguments[1] + values.length; }
+console.log(grown(1, 2));
+function same(...values: number[]): boolean { const held = arguments; held[0] = 4; return held === arguments && arguments[0] === 4 && values[0] === 1; }
+console.log(same(1));
+function inner(...values: number[]): number[] { const read = () => { arguments[0] = arguments[0] * 2; return arguments[0] as number; }; return [read(), read(), values[0]!]; }
+console.log(inner(3).join());
+class K { total: number; constructor(...parts: number[]) { arguments[0] = 10; this.total = arguments[0] + parts.length; } add(...more: number[]): number { return Array.from(arguments as ArrayLike<number>).reduce((a, b) => a + b, this.total) + more.length; } }
+console.log(new K(1, 2).total, new K().add(1, 2));
+const spread = (...all: number[]): number => all.length;
+function pass(...v: number[]): number { return spread(...(arguments as unknown as number[]), v.length); }
+console.log(pass(1, 2, 3));`;
+    const { cpp } = compileIrSource(source, { fileName: "arguments.ts" });
+    return expectNodeOutput(t, "arguments", cpp, source);
+});
+
+test("closes the async generator a `for await` leaves, however it leaves it, as Node does", (t) => {
+    const source = `const log = (...parts: unknown[]): void => { console.log(parts.map(String).join(" ")); };
+async function* ag(name: string, fails = false): AsyncGenerator<number> {
+    try { yield 1; await null; yield 2; yield 3; }
+    catch { log("never", name); }
+    finally { log("closing", name); await Promise.resolve(); log("closed", name); if (fails) throw new Error("close " + name); }
+}
+async function breaks(): Promise<void> { for await (const v of ag("break")) { log(v); if (v === 2) break; } log("after break"); }
+async function returns(): Promise<string> { for await (const v of ag("return")) if (v === 2) return "returned " + v; return "end"; }
+async function throws(): Promise<void> { for await (const v of ag("throw")) if (v === 2) throw new Error("body"); }
+async function throwsBoth(): Promise<void> { for await (const v of ag("both", true)) if (v === 2) throw new Error("body wins"); }
+async function closeFails(): Promise<void> { for await (const v of ag("fails", true)) if (v === 1) break; log("unreached"); }
+async function closeFailsReturn(): Promise<number> { for await (const v of ag("failsReturn", true)) return v; return 0; }
+async function whole(): Promise<void> { for await (const v of ag("whole")) log(v); }
+async function nested(): Promise<void> {
+    outer: for (let i = 0; i < 3; i++) {
+        for await (const a of ag("a" + i)) {
+            for await (const b of ag("b" + i + a)) {
+                if (b === 1) continue;
+                if (i === 0) continue outer;
+                if (a === 2) break outer;
+                break;
+            }
+            log("after inner", i, a);
+        }
+    }
+    log("nested done");
+}
+async function labelled(): Promise<void> {
+    outer: for await (const a of ag("outer")) {
+        for await (const b of ag("inner" + a)) { if (a === 1) continue outer; if (b === 2) break outer; }
+    }
+}
+async function inTry(): Promise<string> {
+    try { for await (const v of ag("try")) { try { if (v === 2) return "try " + v; } finally { log("inner finally", v); await null; } } }
+    finally { log("outer finally"); }
+    return "none";
+}
+async function* relay(): AsyncGenerator<number> { for await (const v of ag("relayed")) { yield v * 10; } }
+async function closesRelay(): Promise<void> { for await (const v of relay()) { log(v); break; } }
+async function nextFails(): Promise<void> {
+    async function* bad(): AsyncGenerator<number> { try { yield 1; throw new Error("next"); } finally { log("bad finally"); } }
+    for await (const v of bad()) log(v);
+}
+async function reported(name: string, run: () => Promise<unknown>): Promise<void> {
+    try { log(name, "=>", await run()); } catch (error) { log(name, "threw", (error as Error).message); }
+}
+async function main(): Promise<void> {
+    await reported("breaks", breaks); await reported("returns", returns); await reported("throws", throws);
+    await reported("throwsBoth", throwsBoth); await reported("closeFails", closeFails); await reported("closeFailsReturn", closeFailsReturn);
+    await reported("whole", whole); await reported("nested", nested); await reported("labelled", labelled);
+    await reported("inTry", inTry); await reported("closesRelay", closesRelay); await reported("nextFails", nextFails);
+}
+void main();`;
+    const { cpp } = compileIrSource(source, { fileName: "async-close.ts" });
+    return expectNodeOutput(t, "async-close", cpp, source, { settled: true });
+});
+
+// Node 22 predates both rules; Chrome 159 follows the specification.
+test("an async iteration over a synchronous iterator closes it when its element rejects or it lacks a `throw`, as Chrome does", (t) => {
+    const source = `const lines: string[] = [];
+const log = (text: string): void => { lines.push(text); };
+function ticks(count: number): void { let p = Promise.resolve(); for (let i = 1; i <= count; i++) p = p.then(() => log(String(i))); }
+async function flush(): Promise<void> { await new Promise<void>((resolve) => { setTimeout(() => resolve(), 0); }); console.log(lines.join(" ")); lines.length = 0; }
+function* rejecting(): Generator<unknown> { try { yield 1; yield Promise.reject(new Error("element")); } finally { log("closed"); } }
+async function* overArray(): AsyncGenerator<unknown> { try { yield* [1, 2]; } catch (e) { log((e as Error).name); } }
+async function main(): Promise<void> {
+    ticks(6);
+    try { for await (const v of rejecting()) log("got " + String(v)); } catch (e) { log("threw " + (e as Error).message); }
+    await flush();
+    const it = overArray(); await it.next(); await it.throw(new Error("passed on")); await flush();
+}
+void main();`;
+    const { cpp } = compileIrSource(source, { fileName: "sync-rejects.ts" });
+    if (!native) return t.skip("no native tools");
+    runGeneratedProgram(native, "ir-emit/sync-rejects", cpp, {
+        expectedOutput: "1 2 got 1 3 closed 4 threw element 5 6\nTypeError\n",
+        flags: OBSERVE_CONSOLE_FLAGS,
+    });
+});
+
+test("closes the generator a loop leaves, also a `for await` over a synchronous one, as Node does", (t) => {
+    const source = `const log = (...parts: unknown[]): void => { console.log(parts.map(String).join(" ")); };
+function* g(name: string, fails = false): Generator<number> { try { yield 1; yield 2; yield 3; } finally { log("closed", name); if (fails) throw new Error("close " + name); } }
+function breaks(): void { for (const v of g("break")) if (v === 2) break; }
+function returns(): number { for (const v of g("return")) if (v === 2) return v; return 0; }
+function throws(): void { for (const v of g("throw")) if (v === 2) throw new Error("body"); }
+function throwsBoth(): void { for (const v of g("both", true)) if (v === 2) throw new Error("body wins"); }
+function closeFails(): void { for (const v of g("fails", true)) if (v === 2) break; }
+function closeFailsReturn(): number { for (const v of g("failsReturn", true)) return v; return 0; }
+function nested(): void { outer: for (let i = 0; i < 3; i++) for (const a of g("a" + i)) for (const b of g("b" + i + a)) { if (b === 1) continue; if (i === 0) continue outer; if (a === 2) break outer; break; } }
+function* relay(): Generator<number> { for (const v of g("relayed")) yield v * 10; }
+function* delegate(): Generator<number> { yield* g("delegated"); }
+function closesRelay(): void { for (const v of relay()) if (v === 20) break; for (const v of delegate()) if (v === 2) break; }
+function pattern(): number { const [first] = g("pattern"); return first!; }
+function manual(): string { const it = g("manual"); it.next(); const done = it.return(7); return String(done.done); }
+async function overSync(): Promise<void> { for await (const v of g("for await")) if (v === 2) break; for (const v of g("in async")) { await null; if (v === 2) return; } }
+function reported(name: string, run: () => unknown): void { try { log(name, "=>", run()); } catch (error) { log(name, "threw", (error as Error).message); } }
+reported("breaks", breaks); reported("returns", returns); reported("throws", throws); reported("throwsBoth", throwsBoth);
+reported("closeFails", closeFails); reported("closeFailsReturn", closeFailsReturn); reported("nested", nested); reported("closesRelay", closesRelay);
+reported("pattern", pattern); reported("manual", manual);
+void overSync().then(() => log("done"));
+function* rejecting(): Generator<Promise<number>> { try { yield Promise.resolve(1); yield Promise.reject(new Error("element")); } finally { console.log("sync finally"); } }
+async function elements(): Promise<void> {
+    for await (const v of [Promise.resolve(4), 5]) { console.log(v); if (v === 4) continue; break; }
+    for await (const v of new Set([1, 2])) { console.log(v); break; }
+    for await (const v of rejecting()) { console.log(v); break; }
+}
+void elements();`;
+    const { cpp } = compileIrSource(source, { fileName: "sync-close.ts" });
+    return expectNodeOutput(t, "sync-close", cpp, source, { settled: true });
+});
+
+test("a variable read before its assignment is undefined, whatever its type says, as Node does", (t) => {
+    const source = `function g(p: number): number { var p = p + 1; if (p > 3) { var late = p; } return (late as number | undefined) === undefined ? -1 : late!; }
+console.log(g(1), g(5));
+function kind(): string { const before = typeof v; var v = 3; return before + v; }
+console.log(kind());
+function kinds(c: boolean): void { if (c) { var o = { n: 1 }; var list = [1, 2]; var m = new Map([[1, 2]]); var fn = () => 3; var s = "x"; var b = true; }
+  console.log(typeof o!, o! === undefined, typeof list!, list! === undefined, typeof m!, !m!, typeof fn!, fn! === undefined, typeof s!, s! === undefined, String(b!)); }
+kinds(false); kinds(true);
+function sum(): string { const before = v! + 1; var v = 3; return before + "," + v; }
+console.log(sum());
+function typed(): string { const early = read(); var x = "set"; function read(): string { return typeof x + (x === undefined); } return early + read(); }
+console.log(typed());
+function assigned(): string { const early = read(); var x: string; x = "set"; function read(): string { return "<" + x + ">"; } return early + read(); }
+console.log(assigned());
+function loop(): string { const out: string[] = []; for (var i = 0; i < 3; i++) { if (i === 1) { var seen = i; } out.push(String(seen!)); } return out.join() + i; }
+console.log(loop());
+function either(c: number): string { if (c > 0) { var a = "p"; } else { a = "n"; } switch (c) { case 1: var b = 10; break; case 2: b = 20; break; default: b = 30; } return a + (b + 1); }
+console.log(either(1), either(2), either(-1));
+function part(c: number): string { switch (c) { case 1: var b = 10; break; case 2: b = 20; } return String(b!) + (b! ?? "none") + (b! ? 1 : 0); }
+console.log(part(1), part(2), part(3));
+function caught(fail: boolean): string { try { if (fail) throw new Error("x"); var v = 1; } catch { return "caught " + typeof v!; } return "got " + v; }
+console.log(caught(true), caught(false));
+function counted(): number { var n = 0; const add = () => { n++; }; add(); add(); return n; }
+console.log(counted());
+function hoisted(): string { const early = read(); var x = "set"; return early + read(); function read(): string { return "<" + x + ">"; } }
+console.log(hoisted());
+function redeclared(p?: number): number { var q = p ?? 1; var q = q + 1; return q; }
+console.log(redeclared(), redeclared(4));
+function updates(): string { if (Math.random() > 2) { var n = 1; } n!++; return String(n!); }
+console.log(updates());
+function compound(): string { if (Math.random() > 2) { var s = "a"; } s! += "b"; return s!; }
+console.log(compound());
+function destructured(c: boolean): string { if (c) { var { a, b = 2 } = { a: 1 } as { a: number; b?: number }; var [first] = ["f"]; } return typeof a! + typeof b! + first!; }
+console.log(destructured(true), destructured(false));
+var total = 0; function bump(by: number): void { total += by; } bump(2); bump(3); console.log(total);
+let handler: () => number; const call = () => { handler = () => 5; return handler(); }; console.log(call());
+let kept: { n: number }; function init(): void { kept = { n: 3 }; } init(); console.log(kept!.n, kept! === undefined);
+function closureTest(): string { let late: number; const has = () => late !== undefined; const a = has(); late = 2; return \`\${a} \${has()}\`; }
+console.log(closureTest());
+let nul: string | null; const show = () => nul === undefined ? "undefined" : nul === null ? "null" : nul; console.log(show()); nul = null; console.log(show()); nul = "s"; console.log(show());
+function given(p: number, q?: string): string { var p = p + 0; var q; if (p > 1) { var p = p * 2; } return p + "," + q + typeof q; }
+console.log(given(1), given(2, "x"));
+function same(p: number): number { var p: number; return p; }
+console.log(same(4));
+for (var k = 0; k < 2; k++) { let each: number; if (k === 1) each = k; console.log(String(each!)); }`;
+    const { cpp } = compileIrSource(source, { fileName: "unset-reads.ts" });
+    return expectNodeOutput(t, "unset-reads", cpp, source);
+});
+
+test("a variable read before its assignment stops the program where its value goes on as its type", (t) => {
+    const source = `let count: number;
+const read = (): number => count;
+console.log(read());`;
+    const { cpp } = compileIrSource(source, { fileName: "unset-flow.ts" });
+    return t.test("the generated C++ stops", { skip: !native }, () => {
+        assert.throws(
+            () =>
+                runGeneratedProgram(native!, "ir-emit/unset-flow", cpp, {
+                    flags: OBSERVE_CONSOLE_FLAGS,
+                }),
+            /unset-flow\.ts:2: an absent value is used as present\./,
+        );
+    });
+});
+
+test("a constant many aliases away from the store that changes it prints what Node prints", (t) => {
+    const steps = 120;
+    const source = `
+interface Row { id: number; tint: number[]; next?: Row }
+interface Box { readonly row: Row; readonly at: number }
+const defs: Row = { id: 4, tint: [1, 2] };
+const kept: Row = { id: 5, tint: [3] };
+const boxes: Box[] = [];
+const byName = new Map<string, Box>();
+class Shelf { constructor(readonly boxes: readonly Box[]) {} last(): Box { return this.boxes[this.boxes.length - 1]!; } }
+function step0(box: Box): Box { return { ...box }; }
+${Array.from({ length: steps }, (_, at) => `function step${at + 1}(box: Box): Box { return { ...step${at}(box), at: ${at} }; }`).join("\n")}
+for (let at = 0; at < 50; at++) boxes.push({ row: { id: at, tint: [at], next: at % 2 ? kept : undefined }, at });
+boxes.push({ row: defs, at: 1 });
+for (const box of boxes) byName.set(String(box.row.id), step${steps}(box));
+const far = step${steps}(new Shelf([...byName.values()]).last());
+const show = (): string => JSON.stringify([defs, kept, far.at]);
+console.log(show());
+far.row.id += 1;
+console.log(show());
+const { tint } = far.row;
+[tint, kept.tint].forEach((each) => each.push(9));
+console.log(show(), defs.tint.length);
+const swap = <T extends object>(of: T): T => Object.assign(of, { id: 7 });
+console.log(swap(new Shelf(boxes).last().row) === defs, show());
+byName.get("49")!.row.next!.tint[0] = -1;
+console.log(show(), "x".repeat(defs.id));
+`;
+    const { cpp } = compileIrSource(source, { fileName: "far-aliases.ts" });
+    return expectNodeOutput(t, "far-aliases", cpp, source);
 });

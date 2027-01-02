@@ -40,9 +40,9 @@ type Value = string | number | boolean | null | undefined;
 type FaceLanes = Lanes<FrontFace | undefined>;
 
 /** The faces a family's camera pass winds a mesh without, then with, the mark. */
-export type FamilyFrontFaces = Lanes<FrontFace>;
+type FamilyFrontFaces = Lanes<FrontFace>;
 
-export interface PipelineFrontFaces {
+interface PipelineFrontFaces {
     readonly pbr: FamilyFrontFaces;
     readonly standard: FamilyFrontFaces;
     readonly shader: FamilyFrontFaces;

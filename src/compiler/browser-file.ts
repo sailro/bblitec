@@ -1,5 +1,5 @@
 import { fileTypes } from "../file-types.js";
-import type { LoweringServices } from "./lowering-services.js";
+import type { ReachServices } from "./reach-services.js";
 import ts from "typescript";
 
 /**
@@ -8,15 +8,11 @@ import ts from "typescript";
  * another branch in the Babylon intrinsic registry.
  */
 export interface BrowserFileContext extends Pick<
-    LoweringServices,
-    | "objectProperty"
+    ReachServices,
     | "checker"
     | "options"
     | "unwrap"
-    | "resolveStaticExpression"
     | "libraryGlobal"
-    | "propertyName"
-    | "compileValue"
     | "cppString"
     | "reachFeature"
     | "fail"

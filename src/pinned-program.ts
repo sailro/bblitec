@@ -10,7 +10,7 @@ import {
     resolvedSymbol,
     type NamedMember,
 } from "./compiler/symbols.js";
-import { sourceLocation } from "./source-location.js";
+import { contractError } from "./source-location.js";
 import {
     isInstalledPackageFile,
     libraryTypingFile,
@@ -82,11 +82,6 @@ const OWN_SYMBOL_OPTIONS: ts.CompilerOptions = {
     noResolve: true,
     types: [],
 };
-
-function refuse(node: ts.Node, message: string): never {
-    const { file, line, character } = sourceLocation(node);
-    throw new Error(`${file.fileName}:${line}:${character}: ${message}`);
-}
 
 /** The declaration of the symbol a name resolves to, through its aliases. */
 function declarationThrough(
@@ -385,7 +380,8 @@ export class PinnedProgram implements PinnedNames {
     /**
      * The checker that answers type questions about a node: a program
      * rooted at the node's module, built on the first question about that
-     * module (or that tree of it). A node of the package's declarations is
+     * module (or that tree of it), or the one over every source where it is
+     * built already. A node of the package's declarations is
      * answered by the program over every source; a node of no pinned
      * module refuses.
      */
@@ -397,19 +393,24 @@ export class PinnedProgram implements PinnedNames {
                 this.program.getSourceFile(file.fileName) === file
             )
                 return this.checker;
-            refuse(node, "The node is not part of the typed pinned program.");
+            contractError(
+                node,
+                "The node is not part of the typed pinned program.",
+            );
         }
         let checker = this.rooted.get(file);
         if (!checker) {
             checker =
-                file === this.sources.getSourceFile(file.fileName)
-                    ? this.modules([file.fileName]).checker
-                    : programChecker(
-                          this.createProgram(
-                              [file.fileName, this.webGpu],
-                              file,
-                          ),
-                      );
+                this.whole?.program.getSourceFile(file.fileName) === file
+                    ? this.whole.checker
+                    : file === this.sources.getSourceFile(file.fileName)
+                      ? this.modules([file.fileName]).checker
+                      : programChecker(
+                            this.createProgram(
+                                [file.fileName, this.webGpu],
+                                file,
+                            ),
+                        );
             this.rooted.set(file, checker);
         }
         return checker;
@@ -659,7 +660,7 @@ class SingleFileNames implements PinnedNames {
         identifier: ts.Identifier,
     ): ts.Declaration | undefined {
         if (ts.getOriginalNode(identifier).getSourceFile() !== this.file) {
-            refuse(
+            contractError(
                 identifier,
                 "The name is not part of the file it is resolved in.",
             );
@@ -671,11 +672,6 @@ class SingleFileNames implements PinnedNames {
 /** The program owning each file a store parsed. */
 const owners = new WeakMap<ts.SourceFile, () => PinnedProgram>();
 const singleFiles = new WeakMap<ts.SourceFile, SingleFileNames>();
-
-/** Whether an upstream store parsed this exact source file. */
-export function isPinnedSource(file: ts.SourceFile): boolean {
-    return owners.has(file);
-}
 
 /** Record that `program` (built on demand) owns a file its store parsed. */
 export function registerPinnedSource(

@@ -1,7 +1,9 @@
 import {
+    numericObject,
+    provenance,
     WRAPPER_CORE,
+    wrapperClassDeclaration,
     wrapperModule,
-    wrapperPackageVersion,
 } from "./navigation-wrappers.js";
 /**
  * The navigation family, lowered from `src/navigation/navigation.ts`.
@@ -31,26 +33,22 @@ import {
  *   packages by `navigation-build-plan.ts`, under the package versions it
  *   came from.
  * - `createDebugNavMeshGeometry` is lowered whole over the PAL's walk
- *   (`navigation-library.ts`); `raycast` passes through to the PAL arm
- *   that carries its library calls, and the shapes here assert the pin
- *   still spells it the way that arm does.
- * - `getClosestPoint`, `createNavCrowd`, `addAgent` and
- *   `getAgentPosition` are the same shape one level up: the wrapper
- *   surface is the PAL's, and what the pinned module adds on top — the
- *   three `?? N` agent-parameter defaults, the `{0,0,0}` an absent agent
- *   reads as — is emitted here. The query every build arm ends with is the
- *   wrapper's `NavMeshQuery`: its node pool and default search box are
- *   read from the installed package with the build defaults, and the
- *   pinned module's own explicit search box is proved to be that box.
+ *   (`navigation-library.ts`), and `raycast`, `getClosestPoint`,
+ *   `computePath` and `agentGoto` over its raw Detour calls
+ *   (`navigation-mesh-queries.ts`).
+ * - `createNavCrowd`, `addAgent` and `getAgentPosition` call the PAL's
+ *   wrapper surface, and what the pinned module adds on top — the three
+ *   `?? N` agent-parameter defaults, the `{0,0,0}` an absent agent reads
+ *   as — is emitted here. The query every build arm ends with is the
+ *   wrapper's `NavMeshQuery`, whose node pool is read from the installed
+ *   package with the build defaults.
  */
 import ts from "typescript";
 import {
     LoweredSource,
     LoweringContext,
     numericValue,
-    propertyName,
     sharedPinnedContext,
-    unwrapExpression,
     variableInitializer,
 } from "./context.js";
 import {
@@ -60,10 +58,13 @@ import {
 } from "./navigation-build-plan.js";
 import { navigationDebugGeometryDefinition } from "./navigation-library.js";
 import {
-    navigationSourceQueryDeclarations,
     navigationMeshMergeDefinition,
     navigationSourceQueryDefinitions,
 } from "./navigation-source-queries.js";
+import {
+    navigationMeshQueryDefinitions,
+    navigationSearchBoxes,
+} from "./navigation-mesh-queries.js";
 import { pinnedHeader } from "./pinned-header.js";
 import { pinnedOptionFallback } from "./pinned-option-defaults.js";
 import { doubleLiteral, stringLiteral } from "../cpp-literals.js";
@@ -72,119 +73,26 @@ import { featureMacroInclude } from "../feature-macros.js";
 const NAVIGATION_MODULE = "src/navigation/navigation.ts";
 
 /**
- * `NavMeshQuery`'s own defaults, from the installed core package: the
- * `params?.maxNodes ?? <n>` its constructor initializes the Detour query
- * with; its `defaultQueryHalfExtents` field, the box every query that
- * names none searches (`computePath`'s endpoints, a crowd agent's move
- * target); and the corridor and straight-path capacities and straight-path
- * options `computePath` runs with when, as the pinned module's call does,
- * it is handed no options.
+ * The Detour node pool every build arm's query initializes with: the
+ * `params?.maxNodes ?? <n>` of `NavMeshQuery`'s constructor, read from the
+ * installed core package and stamped with its version.
  */
-function pinnedNavMeshQueryDefaults(): {
-    maxNodes: number;
-    halfExtents: readonly [number, number, number];
-    maxPathPolys: number;
-    maxStraightPathPoints: number;
-    straightPathOptions: number;
-} {
-    const file = wrapperModule(WRAPPER_CORE);
-    const query = file.statements.find(
-        (statement): statement is ts.ClassDeclaration =>
-            ts.isClassDeclaration(statement) &&
-            statement.name?.text === "NavMeshQuery",
+export function navigationQueryNodesDeclaration(): string {
+    const constructor = wrapperClassDeclaration("NavMeshQuery").members.find(
+        ts.isConstructorDeclaration,
     );
-    const extents = query?.members.find(
-        (member): member is ts.PropertyDeclaration =>
-            ts.isPropertyDeclaration(member) &&
-            propertyName(member.name) === "defaultQueryHalfExtents",
-    )?.initializer;
-    const constructor = query?.members.find(ts.isConstructorDeclaration);
-    const method = (name: string): ts.MethodDeclaration | undefined =>
-        query?.members.find(
-            (member): member is ts.MethodDeclaration =>
-                ts.isMethodDeclaration(member) &&
-                propertyName(member.name) === name,
-        );
-    const computePath = method("computePath");
-    const findStraightPath = method("findStraightPath");
-    if (!extents || !constructor || !computePath || !findStraightPath) {
+    if (!constructor)
         throw new Error(
-            `${WRAPPER_CORE} no longer declares NavMeshQuery with a ` +
-                "defaultQueryHalfExtents field, a constructor, computePath " +
-                "and findStraightPath.",
+            `${WRAPPER_CORE} no longer declares NavMeshQuery's constructor.`,
         );
-    }
-    const context = sharedPinnedContext();
-    // The pinned module passes computePath no options, so its straight-path
-    // capacity is `undefined` and findStraightPath's own default applies.
-    const { declaration: pinnedComputePath } = context.functionDeclaration(
-        NAVIGATION_MODULE,
-        "computePath",
+    const maxNodes = numericValue(
+        pinnedOptionFallback(sharedPinnedContext(), constructor, {
+            member: "maxNodes",
+        }),
+        wrapperModule(WRAPPER_CORE),
     );
-    context.assertExpressionShape(
-        context.variableInitializer(pinnedComputePath, "res"),
-        "q.computePath(startSnap.point, endSnap.point)",
-        "The pinned computePath's query",
-    );
-    context.assertExpressionShape(
-        context.variableInitializer(computePath, "maxStraightPathPoints"),
-        "options?.maxStraightPathPoints",
-        "NavMeshQuery.computePath's straight-path capacity",
-    );
-    const fallback = (scope: ts.Node, local: string): number =>
-        numericValue(pinnedOptionFallback(context, scope, { local }), file);
-    const label = "NavMeshQuery.defaultQueryHalfExtents";
-    return {
-        maxNodes: numericValue(
-            pinnedOptionFallback(context, constructor, { member: "maxNodes" }),
-            file,
-        ),
-        halfExtents: vectorLanes(numericObject(extents, file, label), label),
-        maxPathPolys: fallback(computePath, "maxPathPolys"),
-        maxStraightPathPoints: fallback(
-            findStraightPath,
-            "maxStraightPathPoints",
-        ),
-        straightPathOptions: fallback(findStraightPath, "straightPathOptions"),
-    };
-}
-
-/** An `{ x, y, z }` record's three numbers, refusing any other key set. */
-function vectorLanes(
-    lanes: ReadonlyMap<string, number>,
-    label: string,
-): readonly [number, number, number] {
-    const [x, y, z] = (["x", "y", "z"] as const).map((axis) => lanes.get(axis));
-    if (
-        lanes.size !== 3 ||
-        x === undefined ||
-        y === undefined ||
-        z === undefined
-    ) {
-        throw new Error(`${label} is no longer an { x, y, z } of numbers.`);
-    }
-    return [x, y, z];
-}
-
-/**
- * The query every build arm ends by constructing, as the PAL takes it
- * (`bbl::pal::NavQueryDefaults`), read from the installed core package and
- * stamped with its version.
- */
-export function navigationQueryDefaultsDeclaration(): string {
-    const query = pinnedNavMeshQueryDefaults();
-    return `/**
- * \`NavMeshQuery\`'s \`maxNodes\`, \`defaultQueryHalfExtents\` and the
- * \`computePath\` capacities and options from
- * @recast-navigation/core@${wrapperPackageVersion("@recast-navigation/core")}, read from the installed package.
- */
-inline constexpr bbl::pal::NavQueryDefaults navigation_query_defaults{
-    .max_nodes = ${doubleLiteral(query.maxNodes)},
-    .half_extents = {${query.halfExtents.map(doubleLiteral).join(", ")}},
-    .max_path_polys = ${doubleLiteral(query.maxPathPolys)},
-    .max_straight_path_points = ${doubleLiteral(query.maxStraightPathPoints)},
-    .straight_path_options = ${doubleLiteral(query.straightPathOptions)},
-};`;
+    return `/** ${provenance("core", "NavMeshQuery")} */
+inline constexpr double navigation_query_max_nodes = ${doubleLiteral(maxNodes)};`;
 }
 
 /**
@@ -261,38 +169,6 @@ function wrapperNumericDefaults(
     );
 }
 
-/** An object literal of plain numeric properties, by key. */
-function numericObject(
-    initializer: ts.Expression,
-    file: ts.SourceFile,
-    label: string,
-): ReadonlyMap<string, number> {
-    const literal = unwrapExpression(initializer);
-    if (!ts.isObjectLiteralExpression(literal)) {
-        throw new Error(`${label} is no longer an object literal.`);
-    }
-    const defaults = new Map<string, number>();
-    for (const property of literal.properties) {
-        // A table built by spreading another one contributes its OWN keys
-        // here and nothing else, which is what makes the tile-cache arm's
-        // three readable apart from the solo defaults they extend.
-        if (ts.isSpreadAssignment(property)) {
-            continue;
-        }
-        if (
-            !ts.isPropertyAssignment(property) ||
-            !ts.isIdentifier(property.name)
-        ) {
-            throw new Error(`${label} no longer holds plain numeric defaults.`);
-        }
-        defaults.set(
-            property.name.text,
-            numericValue(property.initializer, file),
-        );
-    }
-    return defaults;
-}
-
 /**
  * `_createNavMeshFromMerged`'s dispatch over the arms reached: the one arm
  * generation proved, or, where it could not, the pin's own test,
@@ -302,10 +178,10 @@ function numericObject(
 function navigationArmDispatch(arms: readonly NavigationBuildArm[]): string {
     const tileCache = `bbl::pal::navigation_create_tile_cache_nav_mesh(
         plugin, merged, tile_cache_nav_mesh_build(merged, params),
-        navigation_query_defaults);`;
+        navigation_query_max_nodes);`;
     const solo = `bbl::pal::navigation_create_solo_nav_mesh(
         plugin, merged, solo_nav_mesh_build(merged, params),
-        navigation_query_defaults);`;
+        navigation_query_max_nodes);`;
     if (arms.length === 1)
         return `    // The pin dispatches on maxObstacles here; generation already did,
     // and the arm it proved is the one emitted -- so a scene that builds a
@@ -434,103 +310,6 @@ export class NavigationLowerer {
             );
         }
 
-        // raycast: nearest poly then 0 < t < 1, the PAL arm's contract.
-        const { declaration: raycast } = this.context.functionDeclaration(
-            modulePath,
-            "raycast",
-        );
-        if (
-            !this.context.hasNode(
-                raycast,
-                (node) =>
-                    ts.isPropertyAccessExpression(node) &&
-                    node.name.text === "findNearestPoly",
-            )
-        ) {
-            this.context.contractError(
-                raycast,
-                "Expected raycast to resolve the start polygon first.",
-            );
-        }
-        this.context.assertExpressionShape(
-            this.context.variableInitializer(raycast, "t"),
-            "r?.t ?? 0",
-            "Raycast parameter read",
-        );
-        if (
-            !this.context.hasNode(raycast, (node) =>
-                this.context.expressionMatchesShape(
-                    node as ts.Expression,
-                    "!(t > 0 && t < 1)",
-                ),
-            )
-        ) {
-            this.context.contractError(
-                raycast,
-                "Expected the hit window to stay 0 < t < 1.",
-            );
-        }
-        for (const lane of ["x", "y", "z"] as const) {
-            if (
-                !this.context.hasNode(raycast, (node) =>
-                    this.context.expressionMatchesShape(
-                        node as ts.Expression,
-                        `start.${lane} + (end.${lane} - start.${lane}) * t`,
-                    ),
-                )
-            ) {
-                this.context.contractError(
-                    raycast,
-                    `Expected the hit point to lerp ${lane}.`,
-                );
-            }
-        }
-
-        // getClosestPoint: the pinned half-extents and the point read
-        // straight off the result. The pin inspects no status here —
-        // `findClosestPointWithin` is the arm that does — so the
-        // emitted wrapper passes the PAL's point through the same way.
-        const { declaration: closestPoint } = this.context.functionDeclaration(
-            modulePath,
-            "getClosestPoint",
-        );
-        this.context.assertExpressionShape(
-            this.context.variableInitializer(closestPoint, "res"),
-            "plugin._navMeshQuery.findClosestPoint(position, { halfExtents: _tmpHalfExtents })",
-            "Closest-point query",
-        );
-        // The pinned module names its own box, `_tmpHalfExtents`, at every
-        // query it makes; the PAL searches the one box the wrapper's query
-        // defaults to, which is only the pin's while the two agree.
-        const navigationFile = this.context.sourceFile(modulePath);
-        const pinnedBox = this.context.variableInitializer(
-            navigationFile,
-            "_tmpHalfExtents",
-        );
-        const pinnedExtents = vectorLanes(
-            numericObject(pinnedBox, navigationFile, "_tmpHalfExtents"),
-            "_tmpHalfExtents",
-        );
-        const wrapperExtents = pinnedNavMeshQueryDefaults().halfExtents;
-        if (
-            pinnedExtents.some((lane, index) => lane !== wrapperExtents[index])
-        ) {
-            this.context.contractError(
-                pinnedBox,
-                `The pinned navigation queries search [${pinnedExtents.join(", ")}] ` +
-                    "but NavMeshQuery.defaultQueryHalfExtents is " +
-                    `[${wrapperExtents.join(", ")}], the one box the PAL ` +
-                    "searches.",
-            );
-        }
-        for (const lane of ["x", "y", "z"] as const) {
-            this.context.expectShapeCount(
-                closestPoint,
-                `res.point.${lane}`,
-                `the closest-point ${lane} read`,
-            );
-        }
-
         // createNavCrowd: the wrapper's constructor over the plugin's
         // own navmesh, with the two numbers the scene named.
         const { declaration: createCrowd } = this.context.functionDeclaration(
@@ -614,74 +393,8 @@ export class NavigationLowerer {
         // build has no cache for it to act on, so a scene that did
         // not ask for one carries neither the entry points nor the
         // PAL half behind them.
-        const obstacleDeclarations = tileCache
-            ? `bbl::pal::NavObstacleHandle add_box_obstacle(
-    bbl::pal::NavigationHandle plugin,
-    Vec3d position,
-    Vec3d half_extents,
-    double angle);
-bbl::pal::NavObstacleHandle add_cylinder_obstacle(
-    bbl::pal::NavigationHandle plugin,
-    Vec3d position,
-    double radius,
-    double height);
-void remove_obstacle(
-    bbl::pal::NavigationHandle plugin,
-    bbl::pal::NavObstacleHandle obstacle);
-void update_nav_mesh_obstacles(bbl::pal::NavigationHandle plugin);`
-            : "";
         const obstacleDefinitions = tileCache
-            ? `bbl::pal::NavObstacleHandle add_box_obstacle(
-    bbl::pal::NavigationHandle plugin,
-    Vec3d position,
-    Vec3d half_extents,
-    double angle) {
-    // A refused add is null upstream, and every reached use of the handle
-    // is a later removeObstacle, so the refusal surfaces here rather than
-    // as a remove that silently names nothing.
-    const std::optional<bbl::pal::NavObstacleHandle> added =
-        bbl::pal::navigation_add_box_obstacle(
-            plugin,
-            nav_vec3(position),
-            nav_vec3(half_extents),
-            static_cast<float>(angle));
-    if (!added) {
-        throw std::runtime_error(
-            "addBoxObstacle failed: the tile cache holds no room for "
-            "another obstacle.");
-    }
-    return *added;
-}
-
-bbl::pal::NavObstacleHandle add_cylinder_obstacle(
-    bbl::pal::NavigationHandle plugin,
-    Vec3d position,
-    double radius,
-    double height) {
-    const std::optional<bbl::pal::NavObstacleHandle> added =
-        bbl::pal::navigation_add_cylinder_obstacle(
-            plugin,
-            nav_vec3(position),
-            static_cast<float>(radius),
-            static_cast<float>(height));
-    if (!added) {
-        throw std::runtime_error(
-            "addCylinderObstacle failed: the tile cache holds no room for "
-            "another obstacle.");
-    }
-    return *added;
-}
-
-void remove_obstacle(
-    bbl::pal::NavigationHandle plugin,
-    bbl::pal::NavObstacleHandle obstacle) {
-    bbl::pal::navigation_remove_obstacle(plugin, obstacle);
-}
-
-void update_nav_mesh_obstacles(bbl::pal::NavigationHandle plugin) {
-    bbl::pal::navigation_update_obstacles(plugin);
-}
-`
+            ? "#include <bblite/detail/navigation_obstacles_impl.inl>\n"
             : "";
 
         return {
@@ -693,6 +406,7 @@ void update_nav_mesh_obstacles(bbl::pal::NavigationHandle plugin) {
                     "<bblite/pal_navigation.hpp>",
                     "<bblite/pinned_records.hpp>",
                     "<bblite/runtime.hpp>",
+                    "<bblite/units/navigation_api.hpp>",
                     "",
                     "<cmath>",
                     "<cstdint>",
@@ -700,61 +414,16 @@ void update_nav_mesh_obstacles(bbl::pal::NavigationHandle plugin) {
                     "<vector>",
                 ],
                 `
-bbl::pal::NavigationHandle create_navigation_plugin();
-${
-    sceneMeshes
-        ? `void create_nav_mesh(
-    Engine& engine,
-    bbl::pal::NavigationHandle plugin,
-    const std::vector<MeshHandle>& meshes,
-    const bbl::pal::NavMeshBuildParams& params);
-`
-        : ""
-}${obstacleDeclarations}
-${navigationSourceQueryDeclarations}
-${navigationQueryDefaultsDeclaration()}
+${navigationQueryNodesDeclaration()}
+${navigationSearchBoxes(this.context)}
 ${navigationBuildPlanDeclarations(arms)}
-bbl::pal::NavDebugGeometry create_debug_nav_mesh_geometry(
-    bbl::pal::NavigationHandle plugin);
-struct NavRaycastResult {
-    bool hit = false;
-    Vec3d hit_point{};
-};
-NavRaycastResult nav_raycast(
-    bbl::pal::NavigationHandle plugin,
-    Vec3d start,
-    Vec3d end);
-Vec3d nav_closest_point(
-    bbl::pal::NavigationHandle plugin,
-    Vec3d position);
-std::vector<Vec3d> nav_compute_path(
-    bbl::pal::NavigationHandle plugin,
-    Vec3d start,
-    Vec3d end);
-void agent_goto(
-    bbl::pal::NavCrowdHandle crowd,
-    double index,
-    Vec3d destination);
-void update_nav_crowd(
-    bbl::pal::NavCrowdHandle crowd,
-    double delta_seconds);
-bbl::pal::NavCrowdHandle create_nav_crowd(
-    bbl::pal::NavigationHandle plugin,
-    double max_agents,
-    double max_agent_radius);
-double add_agent(
-    bbl::pal::NavCrowdHandle crowd,
-    Vec3d position,
-    const bbl::pal::NavAgentParams& params);
-Vec3d get_agent_position(
-    bbl::pal::NavCrowdHandle crowd,
-    double index);
 `,
             ),
             source: `// ${this.context.provenance(modulePath, symbolName, "createNavigationPluginAsync, createDebugNavMeshGeometry, raycast")}
 #include <${featureMacroInclude("BBLITE_HAS_NAV_CROWD")}>
 #include <bblite/upstream/navigation.hpp>
 #include <bblite/mesh_cpu_streams.hpp>
+#include <bblite/units/navigation.hpp>
 ${
     sceneMeshes
         ? `// The merge composes each caster's own world through the one emitted
@@ -772,10 +441,6 @@ ${
 #include <utility>
 
 namespace bbl::upstream {
-
-bbl::pal::NavigationHandle create_navigation_plugin() {
-    return bbl::pal::navigation_create_plugin();
-}
 
 static void create_nav_mesh_from_merged(bbl::pal::NavigationHandle plugin,
     const bbl::pal::NavMeshGeometry& merged, const bbl::pal::NavMeshBuildParams& params) {
@@ -805,159 +470,14 @@ void create_nav_mesh(
 `
         : ""
 }
-/** A double the port carries, at the float width the seam takes. */
-bbl::pal::NavVec3 nav_vec3(Vec3d value) {
-    return bbl::pal::NavVec3{
-        static_cast<float>(value.x),
-        static_cast<float>(value.y),
-        static_cast<float>(value.z)};
-}
-
-${obstacleDefinitions}
 
 ${navigationDebugGeometryDefinition(this.context)}
 
-// raycast: the PAL answers the pinned hit window; the hit point is
-// the pinned lerp, in doubles as JavaScript computes it from the f32
-// parameter.
-NavRaycastResult nav_raycast(
-    bbl::pal::NavigationHandle plugin,
-    Vec3d start,
-    Vec3d end) {
-    const bbl::pal::NavRaycastHit raw = bbl::pal::navigation_raycast(
-        plugin,
-        static_cast<float>(start.x),
-        static_cast<float>(start.y),
-        static_cast<float>(start.z),
-        static_cast<float>(end.x),
-        static_cast<float>(end.y),
-        static_cast<float>(end.z));
-    if (!raw.hit) {
-        return NavRaycastResult{};
-    }
-    const double t = raw.t;
-    return NavRaycastResult{
-        true,
-        Vec3d{
-            start.x + (end.x - start.x) * t,
-            start.y + (end.y - start.y) * t,
-            start.z + (end.z - start.z) * t,
-        },
-    };
-}
-
-// getClosestPoint: the PAL runs the wrapper's two-call query at the
-// pinned half-extents, which generation proved are the wrapper's default
-// box, and the point is read straight off it. The pin
-// inspects no status — its own comment says a position with nothing
-// nearby returns an unspecified point — so the failure arm passes the
-// PAL's zeroed buffer through rather than inventing a signal the scene
-// has no way to read.
-Vec3d nav_closest_point(
-    bbl::pal::NavigationHandle plugin,
-    Vec3d position) {
-    const bbl::pal::NavVec3 point = bbl::pal::navigation_closest_point(
-        plugin,
-        static_cast<float>(position.x),
-        static_cast<float>(position.y),
-        static_cast<float>(position.z));
-    return Vec3d{point.x, point.y, point.z};
-}
-
-// computePath: the pin SNAPS both endpoints through its own
-// findClosestPoint before handing them to the query, whose own
-// computePath then resolves a polygon for each again. Both steps are the
-// pin's, and the first is not redundant -- not because the half-extents
-// differ (generation proved both boxes the same) but because findClosestPoint is
-// findNearestPoly PLUS closestPointOnPoly, so it projects an endpoint
-// onto its polygon before the corridor search sees it. A failed query is
-// an EMPTY path here, which is what the pin returns when its own result
-// is not a success.
-std::vector<Vec3d> nav_compute_path(
-    bbl::pal::NavigationHandle plugin,
-    Vec3d start,
-    Vec3d end) {
-    const Vec3d start_snap = nav_closest_point(plugin, start);
-    const Vec3d end_snap = nav_closest_point(plugin, end);
-    const std::vector<bbl::pal::NavVec3> path =
-        bbl::pal::navigation_compute_path(
-            plugin,
-            nav_vec3(start_snap),
-            nav_vec3(end_snap));
-    std::vector<Vec3d> out;
-    out.reserve(path.size());
-    for (const bbl::pal::NavVec3& point : path) {
-        out.push_back(Vec3d{point.x, point.y, point.z});
-    }
-    return out;
-}
-
-#if BBLITE_HAS_NAV_CROWD
-bbl::pal::NavCrowdHandle create_nav_crowd(
-    bbl::pal::NavigationHandle plugin,
-    double max_agents,
-    double max_agent_radius) {
-    return bbl::pal::navigation_create_crowd(
-        plugin,
-        static_cast<int>(max_agents),
-        static_cast<float>(max_agent_radius));
-}
-
-double add_agent(
-    bbl::pal::NavCrowdHandle crowd,
-    Vec3d position,
-    const bbl::pal::NavAgentParams& params) {
-    return static_cast<double>(bbl::pal::navigation_add_agent(
-        crowd,
-        static_cast<float>(position.x),
-        static_cast<float>(position.y),
-        static_cast<float>(position.z),
-        params));
-}
-
-// agentGoto: the pin reads through an optional chain, so an index the
-// crowd holds no agent at is a silent no-op rather than a throw. The PAL
-// reports that absence; deciding what it MEANS is the pin's, and lives
-// here beside get_agent_position's own reading of the same chain.
-void agent_goto(
-    bbl::pal::NavCrowdHandle crowd,
-    double index,
-    Vec3d destination) {
-    static_cast<void>(bbl::pal::navigation_agent_goto(
-        crowd,
-        static_cast<int>(index),
-        bbl::pal::NavVec3{
-            static_cast<float>(destination.x),
-            static_cast<float>(destination.y),
-            static_cast<float>(destination.z)}));
-}
-
-// updateNavCrowd: one dtCrowd step at the delta the scene passes.
-void update_nav_crowd(
-    bbl::pal::NavCrowdHandle crowd,
-    double delta_seconds) {
-    bbl::pal::navigation_update_crowd(
-        crowd,
-        static_cast<float>(delta_seconds));
-}
-
-// getAgentPosition: the pin reads through an optional chain and answers
-// {0, 0, 0} when the crowd holds no agent at that index.
-Vec3d get_agent_position(
-    bbl::pal::NavCrowdHandle crowd,
-    double index) {
-    const std::optional<bbl::pal::NavVec3> position =
-        bbl::pal::navigation_agent_position(
-            crowd, static_cast<int>(index));
-    if (!position) {
-        return Vec3d{0.0, 0.0, 0.0};
-    }
-    return Vec3d{position->x, position->y, position->z};
-}
-#endif
+${navigationMeshQueryDefinitions(this.context)}
 
 } // namespace bbl::upstream
-`,
+#include <bblite/detail/navigation_impl.inl>
+${obstacleDefinitions}`,
         };
     }
 }

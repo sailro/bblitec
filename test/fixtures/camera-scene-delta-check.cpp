@@ -19,8 +19,8 @@ int main() {
     for (std::size_t index = 0; index < 2; ++index) {
         bbl::CameraRecord& camera = engine.cameras[index];
         camera.kind = bbl::CameraKind::free;
+        camera.speed = 2;
     }
-    auto fixed_expected = engine.cameras[0], live_expected = engine.cameras[1];
     const auto dispose_fixed = bbl::attach_free_control(engine, bbl::CameraHandle{0}, fixed);
     const auto dispose_live = bbl::attach_free_control(engine, bbl::CameraHandle{1}, live);
     engine.camera_control_bindings->entries[0]->key_down("KeyW");
@@ -34,9 +34,22 @@ int main() {
     bbl::run_scene_before_render(live, bbl::scene_callback_delta(live, engine.current_delta_ms));
     assert(fixed_steps == std::vector<double>{1000.0 / 60.0});
     assert(live_steps == std::vector<double>{7.25});
-    const auto forward = [](std::string_view key) { return key == "KeyW"; };
-    bbl::upstream::free_camera_update(fixed_expected, 1000.0 / 60.0, forward);
-    bbl::upstream::free_camera_update(live_expected, 7.25, forward);
+    // The same key held for one hook call at the scene's delta.
+    const auto stepped = [](double delta_ms) {
+        bbl::Engine expected;
+        expected.cameras.resize(1);
+        expected.cameras[0].kind = bbl::CameraKind::free;
+        expected.cameras[0].speed = 2;
+        const bbl::Scene scene;
+        const auto dispose = bbl::attach_free_control(expected, bbl::CameraHandle{0}, scene);
+        const auto& control = *expected.camera_control_bindings->entries[0];
+        control.key_down("KeyW");
+        control.update(delta_ms);
+        dispose();
+        return expected.cameras[0];
+    };
+    const auto fixed_expected = stepped(1000.0 / 60.0), live_expected = stepped(7.25);
+    assert(fixed_expected.position.z > live_expected.position.z && live_expected.position.z > 0);
     const auto matches = [](const auto& actual, const auto& expected) {
         assert(actual.position.x == expected.position.x);
         assert(actual.position.y == expected.position.y);
@@ -76,11 +89,7 @@ int main() {
     SDL_Event down{};
     down.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
     down.button.button = SDL_BUTTON_LEFT;
-    bbl::pal::CameraPointerState primary_state;
-    bbl::pal::SurfaceCameraPointerState surfaces;
-    bbl::pal::dispatch_surface_camera_pointer(ordered_engine, down,
-                                              &bbl::handle_at(ordered_engine.cameras, first),
-                                              primary_state, surfaces);
+    bbl::pal::dispatch_camera_controls(ordered_engine, down);
     assert(input_order == pinned_camera_input_order);
     std::cout << "camera-scene-delta-check: ok\n";
 }

@@ -5,6 +5,7 @@
  * call the native function of its name in the library's generated header
  * (`loweredLibraryHeader`).
  */
+import { readOften } from "./cpp-in-place.js";
 import { cppIdentifier, snakeCase } from "./cpp-literals.js";
 import { pinnedRecordHandleKind } from "./compiler/data-types.js";
 import {
@@ -409,15 +410,24 @@ function valueCpp(
             const type = model.cppType(shape);
             const tested = arms as (keyof typeof PRIMITIVE_ARMS)[];
             const last = tested.at(-1)!;
-            return `[&](const bbl::ir::Value& value) { return ${tested
-                .slice(0, -1)
-                .map(
-                    (arm) =>
-                        `value.is<${PRIMITIVE_ARMS[arm]}>() ? ${type}(${valueCpp(model, { kind: arm }, { cpp: "value", fail: field.fail })}) : `,
-                )
-                .join(
-                    "",
-                )}${type}(${valueCpp(model, { kind: last }, { cpp: "value", fail: field.fail })}); }(${field.boxed()})`;
+            return readOften(
+                field.boxed(),
+                "value",
+                (value) => {
+                    const arm = (kind: keyof typeof PRIMITIVE_ARMS): string =>
+                        `${type}(${valueCpp(model, { kind }, { cpp: value, fail: field.fail })})`;
+                    return [
+                        ...tested
+                            .slice(0, -1)
+                            .map(
+                                (kind) =>
+                                    `${value}.is<${PRIMITIVE_ARMS[kind]}>() ? ${arm(kind)}`,
+                            ),
+                        arm(last),
+                    ].join(" : ");
+                },
+                "const bbl::ir::Value&",
+            );
         }
         case "record":
             if (shape.name === "AbortSignal")

@@ -1,11 +1,10 @@
-import ts from "typescript";
 import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import {
     PinnedNumericLowerer,
     type PinnedBinding,
 } from "./pinned-numeric-lowerer.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../compiler/syntax.js";
 
 /** Billboard centers and system order come from the renderable and system source; their transparent order is `transparent_order.hpp`. */
 export function billboardOrderHelpers(context: LoweringContext): string {
@@ -51,13 +50,9 @@ export function billboardOrderHelpers(context: LoweringContext): string {
             ],
         ]),
         statement(node) {
-            if (
-                ts.isVariableStatement(node) &&
-                node.declarationList.declarations.length === 1 &&
-                sameSource(node.declarationList.declarations[0]!.name, "system")
-            )
-                return [];
-            return undefined;
+            return sameSource(soleDeclaration(node)?.name, "system")
+                ? []
+                : undefined;
         },
     });
     const factory = context.functionDeclaration(

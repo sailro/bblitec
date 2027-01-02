@@ -17,14 +17,24 @@ import {
 import { writeSeekMeta } from "../src/tooling/artifacts.js";
 import {
     defaultExecutable,
+    measuredBuildDirectory,
     resolveNativeExecutable,
     withEnvironment,
 } from "../src/tooling/native-run.js";
 import { compiledBuildDirectory } from "../src/build-options.js";
+import { computeBuildStamp } from "../src/build-stamp.js";
+import { RendererLowerer } from "../src/lowering/renderer-lowerer.js";
+import { LoweringContext } from "../src/lowering/context.js";
+import { diagnosticVertexWgsl } from "../src/shader-builtins-standard.js";
+import { findRepositoryRoot } from "../src/upstream-source.js";
 
 test("measured runs select coexisting backend builds without modifying their payloads", async () => {
     const root = mkdtempSync(join(tmpdir(), "bblite-backends-"));
     const directory = join(root, "build-scene-release");
+    const scene = {
+        output: join(root, "generated"),
+        buildDirectory: directory,
+    };
     try {
         await withEnvironment("BBLITE_NATIVE_EXE", undefined, async () => {
             for (const backend of ["BOTH", "SDL_GPU", "DAWN"] as const) {
@@ -41,15 +51,56 @@ test("measured runs select coexisting backend builds without modifying their pay
                 await withEnvironment("BBLITE_BACKEND", backend, async () => {
                     const executable = resolveNativeExecutable(
                         undefined,
-                        directory,
+                        scene,
                     );
                     assert.equal(readFileSync(executable, "utf8"), backend);
                     assert.equal(
-                        resolveNativeExecutable("explicit/exe", directory),
+                        resolveNativeExecutable("explicit/exe", scene),
                         resolve("explicit/exe"),
                     );
                 });
             }
+        });
+    } finally {
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("a command measuring one backend runs that backend's current build", async () => {
+    const root = mkdtempSync(join(tmpdir(), "bblite-selected-"));
+    const directory = join(root, "build-scene-release");
+    const output = join(root, "generated");
+    const scene = { output, buildDirectory: directory };
+    const build = (backend: "BOTH" | "DAWN", stamp: string): string => {
+        const tree = compiledBuildDirectory(directory, backend);
+        mkdirSync(tree, { recursive: true });
+        writeFileSync(defaultExecutable(tree), `${backend} ${stamp}`);
+        return tree;
+    };
+    try {
+        mkdirSync(output);
+        writeFileSync(join(output, "main.cpp"), "int main() {}\n");
+        const { stamp } = computeBuildStamp(output);
+        await withEnvironment("BBLITE_BACKEND", undefined, async () => {
+            // Nothing built: the backend's own build is the one to make.
+            assert.equal(
+                measuredBuildDirectory(scene, ["dawn"]),
+                compiledBuildDirectory(directory, "DAWN"),
+            );
+            const both = build("BOTH", stamp);
+            assert.equal(measuredBuildDirectory(scene, ["dawn"]), both);
+            const dawn = build("DAWN", stamp);
+            assert.equal(measuredBuildDirectory(scene, ["dawn"]), dawn);
+            assert.equal(measuredBuildDirectory(scene, ["sdl_gpu"]), both);
+            assert.equal(
+                measuredBuildDirectory(scene, ["sdl_gpu", "dawn"]),
+                both,
+            );
+            // A build left from other sources is not the scene's build.
+            build("DAWN", "stale");
+            assert.equal(measuredBuildDirectory(scene, ["dawn"]), both);
+            build("BOTH", "stale");
+            assert.equal(measuredBuildDirectory(scene, ["dawn"]), dawn);
         });
     } finally {
         rmSync(root, { recursive: true, force: true });
@@ -82,7 +133,7 @@ test("spells the geometry task path quartet once for writer and reader", () => {
 });
 
 test("a cached impostor reference is evidence only for its pose, pin and module", () => {
-    const directory = resolve(".cache", "geometry-staleness");
+    const directory = resolve("artifacts", "geometry-staleness");
     mkdirSync(directory, { recursive: true });
     const reference = join(directory, "albedo-lite.png");
     const meta = join(directory, "albedo-lite.meta.json");
@@ -155,28 +206,26 @@ test("a cached impostor reference is evidence only for its pose, pin and module"
 
 test("the executable chain is explicit, then BBLITE_NATIVE_EXE, then the build", () => {
     const previous = process.env.BBLITE_NATIVE_EXE;
+    const scene145 = {
+        output: "generated/scene145",
+        buildDirectory: "native/build-scene145-release",
+    };
     try {
         process.env.BBLITE_NATIVE_EXE = join("elsewhere", "bblite_native.exe");
         // An explicit executable (the probe's resolved binary) wins over
         // the ambient override.
         assert.equal(
-            resolveNativeExecutable(
-                join("explicit", "exe"),
-                "native/build-scene145-release",
-            ),
+            resolveNativeExecutable(join("explicit", "exe"), scene145),
             resolve("explicit", "exe"),
         );
         // The ambient override wins over the scene's own build.
         assert.equal(
-            resolveNativeExecutable(undefined, "native/build-scene145-release"),
+            resolveNativeExecutable(undefined, scene145),
             resolve("elsewhere", "bblite_native.exe"),
         );
         // Without either, the scene's Release build answers.
         delete process.env.BBLITE_NATIVE_EXE;
-        const fallback = resolveNativeExecutable(
-            undefined,
-            "native/build-scene145-release",
-        );
+        const fallback = resolveNativeExecutable(undefined, scene145);
         assert.ok(
             fallback.includes(join("native", "build-scene145-release")),
             `default resolves into the build directory (got ${fallback})`,
@@ -188,4 +237,73 @@ test("the executable chain is explicit, then BBLITE_NATIVE_EXE, then the build",
             process.env.BBLITE_NATIVE_EXE = previous;
         }
     }
+});
+
+const root = findRepositoryRoot();
+
+const readRepo = (relativePath: string): string =>
+    readFileSync(join(root, relativePath), "utf8");
+
+test("the diagnostic vertex stage is emitted for ID diagnostics only and binds storage bones and eight influences", () => {
+    const lowerer = new RendererLowerer(new LoweringContext());
+    const withoutDiagnostics = lowerer.lowerShaders({
+        shaderPrograms: [],
+        idDiagnostics: false,
+        geometryOutputTasks: [],
+    });
+    assert.equal(
+        withoutDiagnostics.some((f) =>
+            f.output.includes("pbr.vert.native.wgsl"),
+        ),
+        false,
+    );
+    assert.equal(
+        withoutDiagnostics.some((f) =>
+            f.output.includes("diagnostic.vert.native.wgsl"),
+        ),
+        false,
+    );
+
+    const withDiagnostics = lowerer.lowerShaders({
+        shaderPrograms: [],
+        idDiagnostics: true,
+        geometryOutputTasks: [],
+        gpuDeformation: true,
+        morphStorage: true,
+    });
+    assert.equal(
+        withDiagnostics.some((f) => f.output.includes("pbr.vert.native.wgsl")),
+        false,
+    );
+    assert.equal(
+        withDiagnostics.some(
+            (f) => f.output === "upstream/shaders/diagnostic.vert.native.wgsl",
+        ),
+        true,
+    );
+
+    const wgsl = diagnosticVertexWgsl(true, false, true);
+    assert.match(
+        wgsl,
+        /@group\(0\)\s+@binding\(0\)\s+var<storage,\s*read>\s+boneMatrices:\s+array<mat4x4<f32>>;/,
+    );
+    assert.match(wgsl, /@location\(8\)\s+joints:\s+vec4<u32>/);
+    assert.match(wgsl, /@location\(9\)\s+weights:\s+vec4<f32>/);
+    assert.match(wgsl, /@location\(10\)\s+joints1:\s+vec4<u32>/);
+    assert.match(wgsl, /@location\(11\)\s+weights1:\s+vec4<f32>/);
+    assert.doesNotMatch(wgsl, /morphPosition0|morphNormal0|morphTangent0/);
+
+    const dawnScene = readRepo("native/src/pal_dawn_scene.hpp");
+    const dawnCpp = readRepo("native/src/pal_dawn.cpp");
+    const sdlCpp = readRepo("native/src/pal_sdl_gpu.cpp");
+    assert.match(dawnScene, /"diagnostic\.vert"/);
+    assert.match(dawnCpp, /"diagnostic\.vert"/);
+    assert.match(sdlCpp, /"diagnostic\.vert"/);
+    assert.doesNotMatch(dawnScene, /"pbr\.vert"/);
+    assert.doesNotMatch(dawnCpp, /"pbr\.vert"/);
+    assert.doesNotMatch(sdlCpp, /"pbr\.vert"/);
+    assert.match(dawnCpp, /joint_indices1/);
+    assert.match(dawnCpp, /weights1/);
+    assert.match(sdlCpp, /joint_indices1/);
+    assert.match(sdlCpp, /weights1/);
 });

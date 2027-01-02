@@ -96,12 +96,12 @@ import {
     type UiStyleSelectorKind,
 } from "../ui-style-rule.js";
 import { documentAssetSource, type DocumentAssetContext } from "./assets.js";
-import type { LoweringServices } from "./lowering-services.js";
+import type { ReachServices } from "./reach-services.js";
 import type { RefusalSite } from "./types.js";
 
 /** What the retained style lowering reads of its compile: the host page its sheets' URLs resolve against, if any. */
 export type UiStyleLoweringContext = Pick<
-    LoweringServices,
+    ReachServices,
     | "assetRegistry"
     | "attributeRefusalsTo"
     | "cppString"
@@ -126,7 +126,6 @@ export type LoweredUiStyleRule = UiStyleSelectorShape &
         style: string;
         selector: string;
         site?: ts.Node;
-        ownerId?: number;
         content?: UiGeneratedContent;
     };
 
@@ -905,13 +904,14 @@ export class UiStyleLowering {
             }
             if (
                 property === "resize" &&
-                literalValue !== "vertical" &&
-                literalValue !== "none"
+                !/^(?:none|both|horizontal|vertical|inline|block)$/.test(
+                    literalValue,
+                )
             )
                 this.uiStyleRefusal(
                     site,
                     property,
-                    "only vertical or none form-control resizing is represented",
+                    "only none, both, horizontal, vertical, inline and block are represented",
                 );
             if (property === "box-shadow") {
                 if (supportedUiBoxShadow(literalValue)) return;
@@ -1748,14 +1748,12 @@ export class UiStyleLowering {
         engine: string,
         styleElement: string,
         sheet: string,
-        site?: ts.Node,
-        ownerId?: number,
         origin?: RefusalSite,
     ): string[] {
         return this.uiStyleSheetCpp(
             engine,
             styleElement,
-            this.lowerUiStyleSheet(sheet, site, ownerId, origin),
+            this.lowerUiStyleSheet(sheet, undefined, origin),
         );
     }
 
@@ -1867,7 +1865,6 @@ export class UiStyleLowering {
     public lowerUiStyleSheet(
         value: string,
         site?: ts.Node,
-        ownerId?: number,
         origin?: RefusalSite,
     ): LoweredUiStyleSheet {
         const rules: LoweredUiStyleRule[] = [];
@@ -2101,7 +2098,6 @@ export class UiStyleLowering {
                         this.validateUiPartStyle(style, "range", site);
                     if (content) rule.content = content;
                     if (site) rule.site = site;
-                    if (ownerId !== undefined) rule.ownerId = ownerId;
                     if (
                         !rule.scrollbar &&
                         !rule.range &&

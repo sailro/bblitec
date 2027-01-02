@@ -68,6 +68,7 @@ test("retained UI documents built through the native interface", async (t) => {
         "ui-control-spacing",
         "ui-disabled",
         "ui-floats",
+        "ui-font-keywords",
         "ui-grid-areas",
         "ui-grid-column",
         "ui-grid-relative-lengths",
@@ -79,9 +80,12 @@ test("retained UI documents built through the native interface", async (t) => {
         "ui-link-activation",
         "ui-media-input",
         "ui-media-motion",
+        "ui-placeholder-cursor",
         "ui-presentation",
         "ui-range-parts",
         "ui-shrink-to-fit",
+        "ui-stacking-order",
+        "ui-textarea-resize",
         "ui-wrap",
     ];
     await runRmlUiFixtures(

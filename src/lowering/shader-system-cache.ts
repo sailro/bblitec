@@ -1,6 +1,9 @@
 import ts from "typescript";
 import type { LoweringContext } from "./context.js";
-import { lowerPinnedBody } from "./pinned-body-lowerer.js";
+import {
+    lowerPinnedBody,
+    type PinnedBodyScope,
+} from "./pinned-body-lowerer.js";
 import {
     PinnedNumericLowerer,
     type PinnedBinding,
@@ -10,6 +13,7 @@ import {
     isShaderSystemMatrix,
     shaderSystemMatrixEnumerator,
     shaderSystemMatrixTable,
+    shaderSystemUniformType,
 } from "../shader-ir.js";
 import { sameSource, propertyPath } from "../compiler/syntax.js";
 
@@ -134,7 +138,7 @@ export function lowerShaderSystemMatrixRouting(
     const table = pinnedDependencyTable(context);
     const routed = new Set<number>();
     const routes = shaderSystemMatrixTable
-        .filter(({ type }) => type === "mat4x4<f32>")
+        .filter(({ name }) => shaderSystemUniformType(name) === "mat4x4<f32>")
         .map(({ name, enumerator }) => {
             const bits = table.get(name);
             // A store finds its matrix by its bits alone.
@@ -467,7 +471,7 @@ export function lowerShaderSystemWriter(context: LoweringContext): string {
         "Declared slot dependency",
     );
     const memos = new Set(["view", "viewProjection", "world"]);
-    const body = lowerPinnedBody(file, rest, {
+    const scope: PinnedBodyScope = {
         bindings: new Map<string, PinnedBinding>([
             [
                 "camera",
@@ -600,7 +604,8 @@ export function lowerShaderSystemWriter(context: LoweringContext): string {
                 ];
             return undefined;
         },
-    });
+    };
+    const body = lowerPinnedBody(file, rest, scope, "        ");
     return `// ${context.provenance(rendererModule, "writeSystemUniforms", "declared system layout")}
 template<class Clear, class ReadWorld, class Store, class StoreProduct, class StoreCameraPosition, class StoreScreenSize>
 void write_shader_packet_system(const CameraRecord* camera, std::span<const std::uint32_t> layout,
@@ -612,7 +617,7 @@ void write_shader_packet_system(const CameraRecord* camera, std::span<const std:
     std::optional<std::array<float, 16>> view;
     std::optional<std::array<float, 16>> viewProjection;
     for (const std::uint32_t dependency : layout) {
-${body.replace(/^/gm, "    ")}
+${body}
     }
 }
 `;
@@ -771,7 +776,7 @@ function lowerShaderSystemRightHanded(
         "const f = offset / 4;",
         "System slot float offset",
     );
-    const body = lowerPinnedBody(file, arms, {
+    const scope: PinnedBodyScope = {
         bindings: new Map<string, PinnedBinding>([
             ["data", { cpp: "data", type: "f32" }],
             ["f", { cpp: "f", type: "scalar" }],
@@ -796,14 +801,15 @@ function lowerShaderSystemRightHanded(
             }
             return undefined;
         },
-    });
+    };
+    const body = lowerPinnedBody(file, arms, scope, "        ");
     return `// ${context.provenance(rendererModule, symbol)}
 inline void to_right_handed_shader_system_uniforms(std::vector<float>& data,
     const std::vector<ShaderSystemUniform>& offsets) {
     for (const ShaderSystemUniform& slot : offsets) {
         const ShaderSystemMatrix name = slot.source;
         const double f = static_cast<double>(slot.float_offset);
-${body.replace(/^/gm, "    ")}
+${body}
     }
 }
 `;

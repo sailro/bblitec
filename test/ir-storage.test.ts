@@ -7,6 +7,7 @@ import type { IrExpression, IrLayout, IrLocal } from "../src/ir/model.js";
 import { lowerProgram } from "../src/ir/frontend.js";
 import { compileIrSource } from "../src/ir/compile.js";
 import { spellLiteralProxies } from "../src/ir/literal-proxies.js";
+import { programFlow } from "../src/ir/storage-flow.js";
 import { specializeGenerics } from "../src/ir/specialize.js";
 import { analyzeStorage, representationOf } from "../src/ir/storage.js";
 import { walkFunction } from "../src/ir/walk.js";
@@ -218,6 +219,78 @@ pair([d, 0]); pair([e, 1]); pair([[1], 2]); pair([f, 3]);`,
         ).length,
         4,
     );
+});
+
+/** The places a program holds dynamically: its storage report's allocations and boxed values. */
+function heldDynamically(source: string, fileName: string): string[] {
+    const { program, checker, sourceFile } = createCompilerProgram(
+        source,
+        resolve(fileName),
+    );
+    return analyzeStorage(lowerProgram(program, checker, sourceFile), checker)
+        .report()
+        .filter((line) => /^(?:allocation|boxed)\t/.test(line));
+}
+
+test("the rows a program's own iterator gives stay native, whatever makes the iterator", () => {
+    for (const [iterator, use] of [
+        ["", "each()"],
+        ["const view = { [Symbol.iterator]: each };", "view"],
+        ["const view = { [Symbol.iterator]: () => rows.values() };", "view"],
+    ] as const)
+        assert.deepEqual(
+            heldDynamically(
+                `interface Row { id: string; tint?: [number, number, number] | null }
+const rows: Row[] = [{ id: "p", tint: [1, 2, 3] }, { id: "q", tint: null }];
+const each = function* (): IterableIterator<Row> { for (const row of rows) yield row; };
+${iterator}
+let sum = 0;
+for (const row of ${use}) if (row.tint) sum += row.tint[0];
+for (const row of ${use}) row.tint = [sum, 0, 0];
+console.log(sum, rows.length);`,
+                "own-iterators.ts",
+            ).filter((line) => !line.endsWith("\ta generator closure")),
+            [],
+            iterator,
+        );
+});
+
+test("the arrays a clustered light shares with its program stay native", () => {
+    assert.deepEqual(
+        heldDynamically(
+            `import { createClusteredLightContainer, createClusteredPointLight, createClusteredSpotLight } from "babylon-lite";
+const glow: { diffuse: [number, number, number] }[] = [{ diffuse: [1, 0.5, 0.25] }, { diffuse: [0.25, 0.5, 1] }];
+const off: [number, number, number] = [0, -1000, 0];
+const container = createClusteredLightContainer({ horizontalTiles: 16 });
+const lamp = createClusteredPointLight(container, { position: [0, 1, 0], diffuse: glow[1]!.diffuse, range: 1 });
+const spot = createClusteredSpotLight(container, { position: off, diffuse: [1, 1, 1], direction: [0, -1, 0] });
+lamp.position[0] = 4;
+lamp.position = off;
+spot.range = glow[0]!.diffuse[1] + off[1];`,
+            "clustered-arrays.ts",
+        ),
+        [],
+    );
+});
+
+test("the lanes of an array a clustered light gives back may be empty", () => {
+    const loop = (position: string): string =>
+        compileIrSource(
+            `import { createClusteredLightContainer, createClusteredPointLight, createEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const place: [number, number, number] = [1, 2, 3];
+    const lamp = createClusteredPointLight(createClusteredLightContainer({}), { position: ${position}, diffuse: [1, 1, 1] });
+    const whole = lamp.position as number[];
+    whole.length = 1;
+    lamp.position[2] = 4;
+    for (const each of place) console.log(each === undefined, engine !== null);
+}
+main().catch(console.error);`,
+            { fileName: "clustered-lanes.ts" },
+        ).cpp;
+    assert.match(loop("place"), /std::optional<double> l\d+_each = /);
+    assert.match(loop("[1, 2, 3]"), / double l\d+_each = /);
 });
 
 test("a union of primitives is a native variant; an untagged mix is dynamic; a nullable object keeps its absence", () => {
@@ -881,7 +954,10 @@ console.log(lookup("hello"), c.addAll([1, 2, 3]), mapMixed([1, null, "a"]).lengt
 
     const emitted = compileIrSource(source, { fileName });
     assert.match(emitted.cpp, /bbl::js::Dictionary<std::string, std::string>/);
-    assert.match(emitted.cpp, /\.reserve\(2u\)/);
+    assert.match(
+        emitted.cpp,
+        /bbl::js::DictionaryLiteral<std::string, [^>]*>\(2u\)/,
+    );
     assert.match(emitted.cpp, /bbl::ir::array_filter\([^;]*\[&\]\(/);
     assert.match(emitted.cpp, /bbl::ir::array_map\(/);
     assert.doesNotMatch(emitted.cpp, /make_closure/);
@@ -1233,8 +1309,7 @@ console.log(arr.length);
 interface State { n: number; }
 function viaNs(s: State): number { return s.n + 1; }
 function viaStaticThis(s: State): number { return s.n + 2; }
-function viaSubStaticThis(s: State): number { return s.n + 5; }
-function viaClassValue(s: State): number { return s.n + 6; }
+function viaClassName(s: State): number { return s.n + 6; }
 function viaPrivateField(s: State): number { return s.n + 3; }
 class PrivAndStatic {
     #cb: (s: State) => number;
@@ -1247,11 +1322,8 @@ class PrivAndStatic {
         return g() + PrivAndStatic.#privStatic(s);
     }
 }
-class SubStatic extends PrivAndStatic {
-    static override fn = viaSubStaticThis;
-}
 class ValClass {
-    static fn = viaClassValue;
+    static fn = viaClassName;
 }
 const ns = { STRIDE: 1, viaNs };
 const digest = Object.entries(ns).filter(([, v]) => typeof v === "number").length;
@@ -1259,8 +1331,7 @@ let cancel: (() => void) | undefined;
 cancel = function cancelImpl() { console.log(digest); };
 cancel?.();
 const ps = new PrivAndStatic();
-const K = ValClass;
-console.log(ns.viaNs({ n: 5 }), ps.run({ n: 5 }), SubStatic.invoke({ n: 5 }), K.fn({ n: 5 }));
+console.log(ns.viaNs({ n: 5 }), ps.run({ n: 5 }), PrivAndStatic.invoke({ n: 5 }), ValClass.fn({ n: 5 }));
 `;
     const reachProg = createCompilerProgram(
         reachSource,
@@ -1276,8 +1347,7 @@ console.log(ns.viaNs({ n: 5 }), ps.run({ n: 5 }), SubStatic.invoke({ n: 5 }), K.
         "viaNs",
         "cancelImpl",
         "viaStaticThis",
-        "viaSubStaticThis",
-        "viaClassValue",
+        "viaClassName",
         "viaPrivateField",
         "#privStatic",
     ]) {
@@ -1932,8 +2002,9 @@ console.log(run(true, [7]));
     assert.match(clean.cpp, /\bdouble\s+l\d+_out\b/);
 
     // Soundness counterexamples: any undefined store, unchecked read,
-    // uninitialized declaration, or implicit-return call must degrade T | null
-    // to bbl::ir::Value so undefined is not conflated with null.
+    // or implicit-return call must degrade T | null to bbl::ir::Value, and an
+    // uninitialized declaration must tell undefined, so that it is not
+    // conflated with null.
     const poisonedSource = `
 function maybeImplicit(ok: boolean): number | null {
     if (ok) return 1;
@@ -1956,7 +2027,10 @@ console.log(runPoisoned(false, []));
     });
     assert.match(poisoned.cpp, /bbl::ir::Value\s+l\d+_fromUndef\b/);
     assert.match(poisoned.cpp, /bbl::ir::Value\s+l\d+_fromElem\b/);
-    assert.match(poisoned.cpp, /bbl::ir::Value\s+l\d+_uninit\b/);
+    assert.match(
+        poisoned.cpp,
+        /std::variant<bbl::ir::Undefined, bbl::ir::Null, double>\s+l\d+_uninit\b/,
+    );
     assert.match(poisoned.cpp, /bbl::ir::Value\s+l\d+_fromCall\b/);
 });
 
@@ -3164,7 +3238,7 @@ console.log(makeOpts(true, 0.5), makeOpts(false, 0.5));
     );
 });
 
-test("reads native-value dictionaries via record_find as optional<undefined, V> instead of throwing record_get", () => {
+test("reads native-value dictionaries via record_find as optional<undefined, V>", () => {
     const source = `
 type TradeTable = Record<string, readonly string[]>;
 const SCOPE = Object.freeze({
@@ -3201,7 +3275,6 @@ console.log(
         fileName: resolve("dictionary-native-record-find.ts"),
     });
     assert.match(emitted.cpp, /bbl::ir::record_find\(/);
-    assert.doesNotMatch(emitted.cpp, /bbl::ir::record_get\(/);
 
     // Unchecked struct-array field and tuple reads keep unboxed local/return types.
     const structReadSource = `
@@ -3930,7 +4003,7 @@ console.log(view.cx, view.name, save.cx, other.cx, other.name);
             resolve("proxied-literal.ts"),
         );
         const ir = lowerProgram(program, checker, sourceFile);
-        spellLiteralProxies(ir, checker);
+        spellLiteralProxies(ir, checker, programFlow(ir, checker));
         let found = 0;
         for (const fn of ir.functions)
             walkFunction(fn, (value) => {

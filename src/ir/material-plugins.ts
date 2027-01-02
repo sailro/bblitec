@@ -14,7 +14,7 @@ import {
     type ExecutedArgument,
 } from "../compiler/executed-application-function.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
-import { recordFieldIsWritten } from "../compiler/record-observations.js";
+import { LIBRARY_CALL_FACTS } from "../compiler/library-call-facts.js";
 import type { SceneManifestRecorder } from "../compiler/scene-manifest.js";
 import {
     declaredSymbol,
@@ -29,8 +29,10 @@ import {
     propertyKey,
     unwrapExpression,
     yieldedOperands,
+    soleDeclaration,
 } from "../compiler/syntax.js";
-import type { Value } from "../compiler/types.js";
+import { holdsOnly, unionMembers } from "../compiler/type-facts.js";
+import type { ObjectFacts } from "../compiler/types.js";
 import { tryResolveFunctionDeclaration } from "../compiler/user-functions.js";
 import { isPbrMaterialValue } from "../compiler/values/model.js";
 import { writable } from "../compiler/writable.js";
@@ -56,7 +58,7 @@ import {
     withPathValues,
     type GenerationValue,
 } from "./engine.js";
-import type { IrExpression, IrFunction, IrLocal } from "./model.js";
+import type { IrExpression, IrFunction, IrLocal, IrProgram } from "./model.js";
 import { refuse } from "./refusal.js";
 import { closedRunContext } from "./shader-builders.js";
 import { walker, walkFunction } from "./walk.js";
@@ -69,7 +71,7 @@ export type MaterialPluginFamily = "standard" | "pbr";
  * (`MATERIAL_PLUGIN_FAMILY_REFUSAL`).
  */
 export function materialPluginFamily(
-    target: Value,
+    target: ObjectFacts,
 ): MaterialPluginFamily | undefined {
     if (isPbrMaterialValue(target)) return "pbr";
     return target.standardMaterial ? "standard" : undefined;
@@ -85,7 +87,7 @@ export const MATERIAL_PLUGIN_FAMILY_REFUSAL =
 /** A folded `material.plugins = [...]` right-hand side. */
 export interface FoldedMaterialPlugins {
     /** The plugin list, in the order the scene wrote it. */
-    manifests: MaterialPluginManifest[];
+    manifests: readonly MaterialPluginManifest[];
     /** Whether each plugin, in the scene's order, has a uniform writer. */
     writesUniforms: readonly boolean[];
 }
@@ -95,7 +97,8 @@ export interface FoldedMaterialPlugins {
  * composes (a PBR material's signature, on its scene row or as a state
  * write; a Standard material's plugin index, which the material then
  * carries to its meshes), and the signature or index its native attach
- * (`materialPluginsAttachCpp`) names.
+ * (`materialPluginsAttachCpp`) names. The target keeps the list, which a
+ * later append grows.
  */
 export function recordMaterialPluginList(
     sceneManifest: Pick<
@@ -105,9 +108,10 @@ export function recordMaterialPluginList(
         | "recordPbrStateWrite"
         | "recordStandardMaterialPlugins"
     >,
-    target: Value,
-    plugins: Pick<FoldedMaterialPlugins, "manifests">,
+    target: ObjectFacts,
+    plugins: FoldedMaterialPlugins,
 ): number {
+    writable(target).pluginList = plugins;
     if (isPbrMaterialValue(target)) {
         const signature = sceneManifest.pbrPluginSignature(plugins.manifests);
         // A scene material's list composes into its own row; another
@@ -131,13 +135,17 @@ export function recordMaterialPluginList(
     return index;
 }
 
-/** The native attach of a material's plugin list: its signature or index. */
+/**
+ * The native attach of a material's plugin list: its signature or index. A
+ * list appended to the material's own keeps what its earlier plugins bound.
+ */
 export function materialPluginsAttachCpp(
     engine: string,
     material: string,
     signature: number,
+    appended = false,
 ): string {
-    return `bbl::set_material_plugins(${engine}, ${material}, static_cast<std::uint8_t>(${signature}));`;
+    return `bbl::${appended ? "set_material_plugin_signature" : "set_material_plugins"}(${engine}, ${material}, static_cast<std::uint8_t>(${signature}));`;
 }
 
 /**
@@ -220,6 +228,11 @@ export interface RunTimePluginMember {
         readonly sampler: string;
     }[];
     readonly writes: boolean;
+    /**
+     * Of a plugin appended ahead of the material's own in the pin's plugin
+     * order: the textures and the uniform writers before its own.
+     */
+    readonly before?: { readonly textures: number; readonly writers: number };
 }
 
 /** The plugins of a folded list whose members the run calls, in the pin's plugin order. */
@@ -236,6 +249,50 @@ export function runTimePluginMembers(
 }
 
 /**
+ * The members the run calls of the plugins `added` appends to `existing`, by
+ * their index in `added`, each placed where the pin's order of the whole list
+ * puts it.
+ */
+export function appendedPluginMembers(
+    existing: FoldedMaterialPlugins,
+    added: FoldedMaterialPlugins,
+): readonly RunTimePluginMember[] {
+    const own = existing.manifests.length;
+    const members = runTimePluginMembers(appendedPlugins(existing, added));
+    const last = members.reduce(
+        (found, { index }, position) => (index < own ? position : found),
+        -1,
+    );
+    let textures = 0;
+    let writers = 0;
+    return members.flatMap((member, position) => {
+        const before = { textures, writers };
+        textures += member.samplers.length;
+        writers += member.writes ? 1 : 0;
+        return member.index < own
+            ? []
+            : [
+                  {
+                      ...member,
+                      index: member.index - own,
+                      ...(position < last ? { before } : {}),
+                  },
+              ];
+    });
+}
+
+/** The list `added` appended to `existing` makes. */
+export function appendedPlugins(
+    existing: FoldedMaterialPlugins,
+    added: FoldedMaterialPlugins,
+): FoldedMaterialPlugins {
+    return {
+        manifests: [...existing.manifests, ...added.manifests],
+        writesUniforms: [...existing.writesUniforms, ...added.writesUniforms],
+    };
+}
+
+/**
  * A folded list's native attach on `material` (`materialPluginsAttachCpp`),
  * then each member the run calls on the plugin objects the list `list`
  * (a `bbl::ir::Value`) holds: the textures its `bindTextures` binds,
@@ -248,10 +305,11 @@ export function pluginListAttachCpp(
     signature: number,
     members: readonly RunTimePluginMember[],
     list: string,
+    appended = false,
 ): string {
     return [
-        materialPluginsAttachCpp(engine, material, signature),
-        ...members.flatMap(({ index, samplers, writes }) => {
+        materialPluginsAttachCpp(engine, material, signature, appended),
+        ...members.flatMap(({ index, samplers, writes, before }) => {
             const plugin = `bbl::ir::element(${list}, ${index}.0)`;
             return [
                 ...(samplers.length > 0
@@ -261,12 +319,14 @@ export function pluginListAttachCpp(
                                   (each) =>
                                       `{${stringLiteral(each.texture)}, ${stringLiteral(each.sampler)}}`,
                               )
-                              .join(", ")}});`,
+                              .join(
+                                  ", ",
+                              )}}${before ? `, ${before.textures}` : ""});`,
                       ]
                     : []),
                 ...(writes
                     ? [
-                          `bbl::ir::add_material_plugin_writer(${engine}, ${material}, ${plugin});`,
+                          `bbl::ir::add_material_plugin_writer(${engine}, ${material}, ${plugin}${before ? `, ${before.writers}` : ""});`,
                       ]
                     : []),
             ];
@@ -277,7 +337,7 @@ export function pluginListAttachCpp(
 /** IR-native context for folding a material's plugin list. */
 export interface MaterialPluginFold {
     readonly checker: ts.TypeChecker;
-    readonly program: ts.Program;
+    readonly program: IrProgram;
     resolve(expression: ts.Expression): ts.Expression;
     knownValue(
         expression: ts.Expression,
@@ -349,7 +409,7 @@ function literalValue(expression: ts.Expression): GenerationValue | undefined {
  */
 export function materialPluginFold(
     checker: ts.TypeChecker,
-    program: ts.Program,
+    program: IrProgram,
     sites?: ReadonlyMap<ts.Node, PluginSite>,
 ): MaterialPluginFold {
     // The site the fold reads now: the one its last element resolved to,
@@ -520,7 +580,7 @@ export function appendedMaterialPlugins(
     const [first, ...rest] = array.elements;
     if (!first || !ts.isSpreadElement(first)) return undefined;
     // The list spread is the material's own, or nothing in its place.
-    const spread = yieldedOperands(first.expression, unwrapExpression).map(
+    const spread = yieldedOperands(first.expression).map(
         ({ operand }) => operand,
     );
     const holds = (operand: ts.Expression): boolean => {
@@ -859,6 +919,72 @@ function pluginFactoryObjectLiteral(
     return object;
 }
 
+/**
+ * Whether a store of the program may give a plugin object another `member`:
+ * one naming it, or whose names only the run knows, on a value whose type
+ * can hold the plugin. A store on a local declared with another object
+ * literal is not on the plugin.
+ */
+function pluginMemberIsStored(
+    { checker, program }: MaterialPluginFold,
+    plugin: ts.ObjectLiteralExpression,
+    member: string,
+): boolean {
+    const type = checker.getTypeAtLocation(plugin);
+    const mayBePlugin = (object: IrExpression): boolean => {
+        const holder = unview(object);
+        const declared =
+            holder.kind === "local" && !holder.local.reassigned
+                ? localInitializer(holder.local)
+                : undefined;
+        const literal = declared && unview(declared);
+        if (literal?.kind === "object" && literal.node !== plugin) return false;
+        return unionMembers(
+            checker.getBaseConstraintOfType(holder.type) ??
+                checker.getUnknownType(),
+        ).some(
+            (held) =>
+                checker.isTypeAssignableTo(type, held) ||
+                checker.isTypeAssignableTo(held, type),
+        );
+    };
+    let stored = false;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (stored) return;
+            if (
+                expression.kind === "assign" ||
+                expression.kind === "update" ||
+                expression.kind === "delete"
+            ) {
+                const { target } = expression;
+                if (target.kind === "property")
+                    stored =
+                        target.name === member && mayBePlugin(target.object);
+                else if (target.kind === "element") {
+                    const key = generationValue(target.index);
+                    stored =
+                        (key === UNKNOWN_AT_GENERATION ||
+                        (typeof key === "object" && key !== null)
+                            ? !holdsOnly(target.index.type, ["number"])
+                            : String(key) === member) &&
+                        mayBePlugin(target.object);
+                }
+            } else if (
+                expression.kind === "call" &&
+                expression.callee.kind === "intrinsic" &&
+                LIBRARY_CALL_FACTS.get(expression.callee.name)?.arguments ===
+                    "writes-first"
+            ) {
+                const [target] = expression.arguments;
+                stored =
+                    target !== undefined &&
+                    (target.spread === true || mayBePlugin(target.value));
+            }
+        });
+    return stored;
+}
+
 /** One `MaterialPlugin` object literal, inline or from a bounded factory. */
 function foldMaterialPlugin(
     fold: MaterialPluginFold,
@@ -910,8 +1036,7 @@ function foldMaterialPlugin(
         if (refusal !== undefined) {
             refuse(
                 property,
-                `MaterialPlugin.${member} ${refusal}, and no corpus scene ` +
-                    "reaches it.",
+                `MaterialPlugin.${member} ${refusal}, which is not lowered yet.`,
             );
         }
         if (member === "name") {
@@ -936,16 +1061,7 @@ function foldMaterialPlugin(
                 );
             }
             priority = known;
-            if (
-                recordFieldIsWritten(
-                    { checker: fold.checker, program: fold.program },
-                    fold.checker.getTypeAtLocation(object),
-                    member,
-                    false,
-                    object,
-                    { value: priority },
-                )
-            ) {
+            if (pluginMemberIsStored(fold, object, member)) {
                 refuse(property, "MaterialPlugin.priority must be constant.");
             }
             continue;
@@ -1509,17 +1625,13 @@ function foldTexturePushes(
     const walk = (statements: readonly ts.Statement[]): void => {
         for (const statement of statements) {
             if (ts.isForOfStatement(statement)) {
-                if (
-                    isSuspensionPoint(statement) ||
-                    !ts.isVariableDeclarationList(statement.initializer) ||
-                    statement.initializer.declarations.length !== 1
-                ) {
+                const variable = soleDeclaration(statement.initializer);
+                if (isSuspensionPoint(statement) || !variable) {
                     refuse(
                         statement,
                         "Plugin texture iteration requires one local binding.",
                     );
                 }
-                const variable = statement.initializer.declarations[0]!;
                 if (!ts.isIdentifier(variable.name)) {
                     refuse(
                         variable,
@@ -1765,7 +1877,7 @@ export function foldExecutedMaterialPlugins(
             if (refusal !== undefined) {
                 refuse(
                     site,
-                    `MaterialPlugin.${key} ${refusal}, and no corpus scene reaches it.`,
+                    `MaterialPlugin.${key} ${refusal}, which is not lowered yet.`,
                 );
             }
         }

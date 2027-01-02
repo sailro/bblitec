@@ -40,7 +40,7 @@ import {
     effectWrapperRecord,
 } from "../compiler/intrinsics/effect.js";
 import {
-    compileRenderTextureValue,
+    checkRenderTextureSlot,
     type RenderTextureSlot,
 } from "../compiler/intrinsics/engine-options.js";
 import {
@@ -56,7 +56,6 @@ import {
 import {
     type DecidedPbrMaterialOptions,
     PBR_MATERIAL_OPTION_NAMES,
-    PBR_WHITE_FALLBACK_CPP,
     pbrMaterialOptionsCpp,
     type PbrMaterialOptionValues,
     pbrMaterialSettings,
@@ -64,10 +63,12 @@ import {
 } from "../compiler/intrinsics/material-options.js";
 import type { PinnedOptionKind } from "../compiler/intrinsics/pinned-options.js";
 import {
+    descriptorOptions,
     decidePostProcessComposite,
     decidePostProcessTask,
     type TaskDescriptor,
     type TaskSpellings,
+    viewportCpp,
 } from "../compiler/intrinsics/post-process-options.js";
 import { decideScreenSpaceTask } from "../compiler/intrinsics/screen-space-options.js";
 import { SSAO_OUTPUT_TEXTURE } from "../compiler/intrinsics/ssao-options.js";
@@ -136,7 +137,7 @@ import type {
     PostProcessCompositeManifest,
     PostProcessOptionValue,
     SplatFragmentManifest,
-    Value,
+    ObjectFacts,
 } from "../compiler/types.js";
 import {
     shaderVariantFacts,
@@ -146,11 +147,12 @@ import {
     CONDITIONAL_OPTIONS,
     selectConditionalOptions,
 } from "../conditional-options.js";
+import { readOften } from "../cpp-in-place.js";
 import { doubleLiteral, floatLiteral, stringLiteral } from "../cpp-literals.js";
 import {
     clearColorCpp,
     conditionalTestCpp,
-    EFFECT_CLEAR_COLOR_DEFAULT,
+    effectRendererClearColorCpp,
     effectRendererOptionsCpp,
     ENGINE_OPERATIONS,
     engineOperation,
@@ -200,8 +202,9 @@ import {
     postProcessComposite,
     postProcessEffect,
 } from "../post-process-effects.js";
+import { noteComposedOption } from "./built-materials.js";
 import { callSiteArgument } from "./case-split.js";
-import { hasEffects } from "./effects.js";
+import { hasEffects, type AccessorReads } from "./effects.js";
 import { storedTextureOperandCpp } from "./emit-engine-args.js";
 import { evaluatedOnceCpp, STORE_SPELLING_KIND } from "./engine-dispatch.js";
 import {
@@ -238,15 +241,17 @@ import {
     type GenerationValue,
     isGenerationList,
     isGenerationRecord,
-    isReadOnlyLiteral,
+    givesDeclared,
     knownOptionRecord,
     literalOf,
+    keepsDeclaredElements,
     localInitializer,
     numberLanes,
     objectField,
     objectFields,
     type OptionLiteral,
     programCallee,
+    readsAsDeclared,
     UNKNOWN_AT_GENERATION,
     unview,
     unwrittenField,
@@ -272,16 +277,8 @@ export interface RuntimeShaderDefault {
     /** When set, `index` names a spread element whose runtime list holds the uniform at `spreadIndex`. */
     readonly spreadIndex?: number;
     readonly name: string;
-    readonly components: number;
     readonly lifted: boolean;
 }
-
-/**
- * A scene-local shader material's program from options generation knows
- * (`reachSceneShaderProgram`); the options
- * the reach does not follow yet (samplers, external textures, storage
- * buffers, an explicit blend) refuse.
- */
 
 /** Whether evaluating `expression` reads any property whose type declares a getter, or an element / super property. */
 function mayInvokeGetter(
@@ -308,10 +305,30 @@ function mayInvokeGetter(
     return getter;
 }
 
+/** Refuses `operation`'s options held by a local whose literal the program may change before the call: the call reads them then. */
+function refuseChangedOptions(
+    operation: string,
+    options: IrExpression,
+    names: Iterable<string>,
+): void {
+    if (options.kind !== "local") return;
+    for (const name of names)
+        if (!readsAsDeclared(options.local, undefined, name))
+            refuse(
+                options.node,
+                `${operation}'s '${name}' may change after its options' literal, which is not reached yet.`,
+            );
+}
+
+/**
+ * A scene-local shader material's program (`reachSceneShaderProgram`) from
+ * options generation knows, its samplers, external textures, storage
+ * buffers and blend among them.
+ */
 export function sceneShaderMaterial(
     sceneManifest: SceneManifestRecorder,
     value: IrExpression,
-    reads: boolean,
+    reads: AccessorReads,
     checker: ts.TypeChecker,
     call?: IrExpression,
 ): {
@@ -340,6 +357,7 @@ export function sceneShaderMaterial(
             "createShaderMaterial's options are an object literal here.",
         );
     const fail = (message: string): never => refuse(site, message);
+    refuseChangedOptions("createShaderMaterial", rawOptions, fields.keys());
     const known: Record<string, GenerationValue> = {};
     /** The uniforms literal's entries whose `defaultValue` only the run knows (flattened index -> original element location). */
     const runtimeDefaultEntries = new Map<
@@ -380,7 +398,11 @@ export function sceneShaderMaterial(
         if (knownPart === UNKNOWN_AT_GENERATION)
             return refuse(
                 part.node,
-                `createShaderMaterial's ${fieldName} is not a value generation knows here.`,
+                `createShaderMaterial's ${fieldName} is not a value generation knows here.${
+                    checker.isArrayType(part.type)
+                        ? " A list grown under a condition only the run knows is one: create a material for each case, its condition a constant."
+                        : ""
+                }`,
             );
         known[fieldName] = knownPart;
     }
@@ -450,7 +472,6 @@ export function sceneShaderMaterial(
                     ? { spreadIndex: runtimeLocation.spreadIndex }
                     : {}),
                 name,
-                components,
                 lifted: liftedEntries.has(index),
             });
         else if (defaultValue !== undefined) {
@@ -464,7 +485,13 @@ export function sceneShaderMaterial(
                 fail(
                     `Shader uniform default '${name}' is ${components} number(s) generation knows here.`,
                 );
-            uniformDefaults.push({ name, values });
+            uniformDefaults.push({
+                name,
+                values,
+                ...(components === 1 && Array.isArray(defaultValue)
+                    ? { form: "list" as const }
+                    : {}),
+            });
         }
         return signature;
     });
@@ -669,7 +696,9 @@ function spreadUniformArray(
     if (node.kind === "array") return node;
     if (node.kind === "local" && !node.local.reassigned) {
         const init = localInitializer(node.local);
-        return init ? spreadUniformArray(init, checker, depth + 1) : undefined;
+        return init && keepsDeclaredElements(node.local)
+            ? spreadUniformArray(init, checker, depth + 1)
+            : undefined;
     }
     if (node.kind === "conditional") {
         const test = closedGenerationValue(node.test, checker);
@@ -830,14 +859,14 @@ export function selectedMaterial(
     if (!variants.length) return undefined;
     return {
         kind: "material",
-        value: { kind: "material", cpp: "", ...shaderVariantFacts(variants) },
+        value: { ...shaderVariantFacts(variants) },
     };
 }
 
 /**
  * A `createEffectWrapper` descriptor's record from a descriptor generation
- * knows (`effectWrapperRecord`, `effectBindings`); an explicit blend and a
- * custom vertex stage refuse.
+ * knows (`effectWrapperRecord`, `effectBindings`), its blend among it; a
+ * custom vertex stage refuses.
  */
 export function effectWrapperDescriptor(
     value: IrExpression,
@@ -870,6 +899,7 @@ export function effectWrapperDescriptor(
             return fail(
                 "createEffectWrapper's descriptor is not an object generation knows here.",
             );
+        refuseChangedOptions("createEffectWrapper", raw, fields.keys());
         known = {};
         for (const [fieldName, part] of fields) {
             if (!allowed.includes(fieldName as (typeof allowed)[number]))
@@ -1010,7 +1040,7 @@ export function effectRendererOptions(value: IrExpression): string {
     return effectRendererOptionsCpp(
         typeof clear === "boolean" ? String(clear) : "true",
         clearColor === undefined
-            ? EFFECT_CLEAR_COLOR_DEFAULT
+            ? effectRendererClearColorCpp()
             : `bbl::Color4{${channel("r", "0.0f")}, ${channel("g", "0.0f")}, ` +
                   `${channel("b", "0.0f")}, ${channel("a", "1.0f")}}`,
     );
@@ -1477,7 +1507,7 @@ export function spelledTaskDescriptor(
 }
 
 /** The light's shadow generator, where a store gave it one. */
-export function lightShadowGenerator(light: Value): Reached | undefined {
+export function lightShadowGenerator(light: ObjectFacts): Reached | undefined {
     const index = light.lightIdentity?.shadowGeneratorIndex;
     return index === undefined
         ? undefined
@@ -1729,11 +1759,11 @@ function pbrBaseColorFactor(
     };
     const chosen = unview(factor);
     // A local never reassigned declared with one, which no read changes
-    // (`isReadOnlyLiteral`): the array the pin keeps holds its channels.
+    // (`givesDeclared`): the array the pin keeps holds its channels.
     const declared =
         chosen.kind === "local" &&
         !chosen.local.reassigned &&
-        isReadOnlyLiteral(chosen.local)
+        givesDeclared(chosen.local)
             ? localInitializer(chosen.local)
             : undefined;
     const literal = declared ? unview(declared) : chosen;
@@ -1751,7 +1781,7 @@ function pbrBaseColorFactor(
         );
     const color = (channels: readonly string[]) =>
         `bbl::Color4{${channels.join(", ")}}`;
-    const value = generationValue(factor);
+    const value = generationValue(declared ?? factor);
     const known =
         value === UNKNOWN_AT_GENERATION ? undefined : numberLanes(value, 4);
     if (known && isFourChannels(known) && known.every(Number.isFinite))
@@ -1823,9 +1853,8 @@ function isFourChannels(
 /**
  * A created PBR material: the props emission evaluates at run time bound
  * first, in source order, as the props evaluate before the call; the
- * creation from the decided options, a slot whose texture attaches after
- * it taking the neutral white (`pbrMaterialOptionsCpp`); then its textures
- * attached and its own settings (`pbrMaterialSettings`).
+ * creation from the decided options (`pbrMaterialOptionsCpp`); then its
+ * textures attached and its own settings (`pbrMaterialSettings`).
  */
 export function createdPbrMaterialCpp(
     engine: string,
@@ -1838,15 +1867,7 @@ export function createdPbrMaterialCpp(
     attach?: (engine: string, material: string) => string,
 ): string {
     const { textures } = runTime;
-    const creation = create(
-        pbrMaterialOptionsCpp(
-            decided,
-            textures.baseColor === undefined
-                ? PBR_WHITE_FALLBACK_CPP
-                : undefined,
-            textures.orm === undefined ? PBR_WHITE_FALLBACK_CPP : undefined,
-        ),
-    );
+    const creation = create(pbrMaterialOptionsCpp(decided));
     // A run-time binding is a field of the props, so props are present.
     const bindings =
         runTime.bindings.length === 0 || props === undefined
@@ -2310,7 +2331,7 @@ export function pixelsTexture(
         fail,
         opName,
     );
-    state.prepared.set(options, pixelsTextureOptionsCpp(named, fail));
+    state.prepared.set(options, pixelsTextureOptionsCpp(named, fail, opName));
     return source(named);
 }
 
@@ -2463,9 +2484,8 @@ export function ssaoGeometryInput(
 }
 
 /**
- * A render-texture slot's value (`describe`), checked as
- * `compileRenderTextureValue` checks it: a render target, or
- * a texture a task publishes (`taskTextures`).
+ * A render-texture slot's value (`describe`): a render target or a texture
+ * a task publishes, of those the slot takes (`checkRenderTextureSlot`).
  */
 export function renderTextureSlot(
     state: ReachState,
@@ -2484,14 +2504,11 @@ export function renderTextureSlot(
             value.node,
             `${describe} is a render target or a texture a task publishes here.`,
         );
-    compileRenderTextureValue(
-        { fail: refuse },
-        value.node,
-        texture
-            ? { kind: "render-texture", cpp: "", ...texture.facts }
-            : { kind: "render-target", cpp: "" },
+    checkRenderTextureSlot(
+        texture?.facts ?? { renderTextureSource: "render-target" },
         describe,
         slot,
+        (message) => refuse(value.node, message),
     );
 }
 
@@ -2530,12 +2547,7 @@ export function namedTargets(
     );
 }
 
-/**
- * A render target's descriptor generation knows
- * (`renderTargetOptionsCpp` over the shared tables): fixed
- * extents or the engine's surface, and a sample count of 1 or 4 generation knows, a colour format
- * named or the engine's own (`engine.format`), a depth format.
- */
+/** The spellings of what only the run knows of a render target's descriptor. */
 export interface RenderTargetRuntimeSpellings {
     readonly extent?: (name: "width" | "height") => string | undefined;
     readonly runtimeSize?: (
@@ -2546,6 +2558,13 @@ export interface RenderTargetRuntimeSpellings {
     readonly colorFormat?: () => string;
 }
 
+/**
+ * A render target's descriptor generation knows
+ * (`renderTargetOptionsCpp` over the shared tables): fixed
+ * extents or the engine's surface, and a sample count of 1 or 4 generation knows, a colour format
+ * named or the engine's own (`engine.format`), a depth format. `runTime`
+ * spells the parts only the run knows.
+ */
 export function renderTargetDescriptor(
     state: ReachState,
     bag: IrExpression,
@@ -2963,6 +2982,26 @@ export function postProcessCall(
     };
 }
 
+/** The options `customPostProcessCall` reads; `descriptorOptions` refuses any other. */
+const CUSTOM_POST_PROCESS_OPTIONS: ReadonlySet<string> = new Set([
+    "name",
+    "sourceTexture",
+    "sourceSamplingMode",
+    "targetTexture",
+    "alphaMode",
+    "viewport",
+    "clear",
+    "fragmentWGSL",
+    "uniformWGSL",
+    "uniformByteLength",
+    "writeUniforms",
+    "extraTextureWGSL",
+    "extraTextures",
+    "vertexOutputWGSL",
+    "vertexMainWGSL",
+    "fragmentWrapperWGSL",
+]);
+
 /**
  * `createCustomPostProcessTask(config, engine, scene?)`: records a custom
  * post-process pass whose WGSL is composed by the pinned `post-process-task.js`
@@ -2982,6 +3021,11 @@ export function customPostProcessCall(
     reachFeature(state, "renderer:post-process", call.node);
     const descriptor = reachedTaskDescriptor(options, (value, enumName) =>
         pinnedEnumArgument(state, value, enumName),
+    );
+    descriptorOptions(
+        descriptor,
+        { module: "src/post-process/custom.ts", factory: name },
+        CUSTOM_POST_PROCESS_OPTIONS,
     );
     const sourceField = objectField(options, "sourceTexture");
     if (!sourceField) refuse(call.node, `${name} requires sourceTexture.`);
@@ -3051,6 +3095,7 @@ export function customPostProcessCall(
     const hasWriteUniforms =
         objectField(options, "writeUniforms") !== undefined;
     const hasClear = descriptor.property("clear") !== undefined;
+    const hasViewport = descriptor.property("viewport") !== undefined;
     const customSpec = {
         fragmentWGSL,
         ...(extraTextureWGSL !== undefined ? { extraTextureWGSL } : {}),
@@ -3123,7 +3168,7 @@ export function customPostProcessCall(
                 const passCpp =
                     `bbl::PostProcessPassOptions{${stringLiteral(taskName)}, ` +
                     `${shaderIndex}u, ${source}, ${target}, ${samplingCpp}, ` +
-                    `${alphaMode}u, false, bbl::NormalizedViewport{}, ${clear}, ` +
+                    `${alphaMode}u, ${viewportCpp(hasViewport, spelled)}, ${clear}, ` +
                     `{${extraCpp}}, bbl::CameraHandle{}, {}, bbl::RenderTargetHandle{}, ` +
                     `true, ${writerCpp}, ${uniformFloats}u}`;
                 return postProcessTaskCpp(
@@ -3305,12 +3350,18 @@ export function pbrMaterialValues(
     // A uniform the material's block reads (`decidePbrMaterialOptions`):
     // generation's number, or one bound at run time from its field, which
     // the composition row then leaves to the pin's default.
-    const uniform = (name: string) => {
+    const uniform = (name: string, precision: "float" | "double" = "float") => {
         const value = field(name);
         if (!value) return undefined;
         const known = generationValue(value);
         if (typeof known === "number" && Number.isFinite(known))
-            return { cpp: floatLiteral(known), value: known };
+            return {
+                cpp:
+                    precision === "float"
+                        ? floatLiteral(known)
+                        : doubleLiteral(known),
+                value: known,
+            };
         if (
             known !== UNKNOWN_AT_GENERATION ||
             !holdsOnly(value.type, ["number"])
@@ -3325,7 +3376,10 @@ export function pbrMaterialValues(
             statement: (spelled) =>
                 `const double ${local} = ${spelled.number?.() ?? spelled.fail(`createPbrMaterial's ${name} is not held as a number here.`)};`,
         });
-        return { cpp: `static_cast<float>(${local})`, value: undefined };
+        return {
+            cpp: precision === "float" ? `static_cast<float>(${local})` : local,
+            value: undefined,
+        };
     };
     const flag = (name: string) => {
         const value = field(name);
@@ -3356,8 +3410,8 @@ export function pbrMaterialValues(
               }
             : {}),
         ...(baseColorFactor ? { baseColorFactor } : {}),
-        metallicFactor: uniform("metallicFactor"),
-        roughnessFactor: uniform("roughnessFactor"),
+        metallicFactor: uniform("metallicFactor", "double"),
+        roughnessFactor: uniform("roughnessFactor", "double"),
         directIntensity: uniform("directIntensity"),
         environmentIntensity,
         // The props' own number, which the material keeps for a read.
@@ -3416,7 +3470,7 @@ export function pbrMaterialPlugins(
     state: ReachState,
     call: IrExpression,
     plugins: { readonly list: IrExpression; readonly held: string },
-    material: Value,
+    material: ObjectFacts,
 ): (engine: string, created: string) => string {
     const { list, held } = plugins;
     const array = unview(list);
@@ -3438,7 +3492,7 @@ export function pbrMaterialPlugins(
         sites.set(unwrapExpression(element.value.node as ts.Expression), site);
     }
     const folded = foldMaterialPluginList(
-        materialPluginFold(state.checker, state.compilerProgram, sites),
+        materialPluginFold(state.checker, state.program, sites),
         list.node as ts.Expression,
         "pbr",
     );
@@ -4140,6 +4194,7 @@ export function localCubemapCall(
 ): Reached | undefined {
     if (atRunTime || state.registered || state.started)
         return refuse(call.node, LOCAL_CUBEMAP.order);
+    noteComposedOption(state, args[0], call, LOCAL_CUBEMAP.order);
     const failAt =
         (node: ts.Node) =>
         (message: string): never =>
@@ -4290,18 +4345,16 @@ function holdEnvironment(
         preparedCall(
             preparedKey("loadEnvironment-held", environment.initializer),
             (engine, [scene]) => {
-                const load = spellEngineOperation(
-                    ENGINE_OPERATIONS.loadEnvironment,
-                    engine,
-                    ["scene", environment.initializer],
-                );
-                return `[&](auto&& scene) { return bbl::ir::hold_environment(scene, ${load}); }(${
+                return readOften(
                     scene?.cpp ??
-                    refuse(
-                        environment.call.node,
-                        "loadEnvironment takes its scene.",
-                    )
-                })`;
+                        refuse(
+                            environment.call.node,
+                            "loadEnvironment takes its scene.",
+                        ),
+                    "scene",
+                    (read) =>
+                        `bbl::ir::hold_environment(${read}, ${spellEngineOperation(ENGINE_OPERATIONS.loadEnvironment, engine, [read, environment.initializer])})`,
+                );
             },
         ),
     );

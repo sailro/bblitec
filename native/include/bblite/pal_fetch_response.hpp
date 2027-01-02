@@ -1261,11 +1261,6 @@ inline bool http_response_ok(const HttpResponse& response) {
     return response->status >= 200 && response->status < 300;
 }
 
-/** `response.bodyUsed`. */
-inline bool http_response_body_used(const HttpResponse& response) {
-    return response->body && response->body->shared_state()->disturbed;
-}
-
 /** `response.body`: the same stream object on every read, or null. */
 inline js::Nullable<BodyStream> http_response_body(const HttpResponse& response) {
     return response->body ? js::Nullable<BodyStream>(*response->body) : js::Nullable<BodyStream>();

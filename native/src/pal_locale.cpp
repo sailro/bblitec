@@ -95,16 +95,29 @@ bool unicode_language_prefix(std::string_view tag) {
     return true;
 }
 
+/** The option `property` of `service`, what the program called, is none it takes. */
+[[noreturn]] void throw_option(const std::string& value, const char* service,
+                               const char* property) {
+    throw js::NamedError("RangeError", "Value " + value + " out of range for " + service +
+                                           " options property " + property);
+}
+
+void require_option(const std::string& value, const char* service, const char* property,
+                    std::initializer_list<std::string_view> allowed) {
+    if (std::ranges::find(allowed, value) == allowed.end())
+        throw_option(value, service, property);
+}
+
 std::string locale_id(const std::string& locale) {
     if (!unicode_language_prefix(locale))
-        throw std::runtime_error("Invalid language tag.");
+        throw js::NamedError("RangeError", "Incorrect locale information provided");
     const auto length = icu_length(locale.size());
     int32_t parsed = 0;
     auto result = icu_buffer<char>([&](char* output, int32_t capacity, UErrorCode* status) {
         return uloc_forLanguageTag(locale.c_str(), output, capacity, &parsed, status);
     });
     if (length == 0 || parsed != length)
-        throw std::runtime_error("Invalid language tag.");
+        throw js::NamedError("RangeError", "Incorrect locale information provided");
     return result;
 }
 
@@ -186,17 +199,17 @@ void validate_collation(const std::string& value) {
     for (const char character : value) {
         if (character == '-') {
             if (length < 3 || length > 8)
-                throw std::runtime_error("Invalid collation type.");
+                throw js::NamedError("RangeError", "Invalid collation : " + value);
             length = 0;
         } else if ((character >= 'a' && character <= 'z') ||
                    (character >= 'A' && character <= 'Z') ||
                    (character >= '0' && character <= '9')) {
             ++length;
         } else
-            throw std::runtime_error("Invalid collation type.");
+            throw js::NamedError("RangeError", "Invalid collation : " + value);
     }
     if (length < 3 || length > 8)
-        throw std::runtime_error("Invalid collation type.");
+        throw js::NamedError("RangeError", "Invalid collation : " + value);
 }
 
 /** The ICU locale a request list resolves to, and the requested tag that selected it. */
@@ -206,15 +219,15 @@ struct ResolvedLocale {
 };
 
 ResolvedLocale resolve_locale(const std::vector<std::string>& locales,
-                              const std::optional<std::string>& locale_matcher) {
+                              const std::optional<std::string>& locale_matcher,
+                              const char* service) {
     // Canonicalize every requested tag before selection: an invalid later
     // entry still throws even when an earlier locale is supported.
     std::vector<std::string> requested;
     for (const auto& locale : locales)
         requested.push_back(locale_id(locale));
     const auto matcher = locale_matcher.value_or("best fit");
-    if (matcher != "lookup" && matcher != "best fit")
-        throw std::runtime_error("Invalid locale matcher.");
+    require_option(matcher, service, "localeMatcher", {"lookup", "best fit"});
     for (const auto& locale : requested) {
         auto matched = match_locale(locale, matcher == "lookup");
         if (!matched.empty())
@@ -223,17 +236,15 @@ ResolvedLocale resolve_locale(const std::vector<std::string>& locales,
     return {uloc_getDefault(), {}};
 }
 
-IcuCollator open_collator(const std::vector<std::string>& locales,
-                          const CollationOptions& options) {
-    auto [id, selected] = resolve_locale(locales, options.locale_matcher);
+IcuCollator open_collator(const std::vector<std::string>& locales, const CollationOptions& options,
+                          const char* service) {
+    auto [id, selected] = resolve_locale(locales, options.locale_matcher, service);
     const auto usage = options.usage.value_or("sort");
-    if (usage != "sort" && usage != "search")
-        throw std::runtime_error("Invalid collation usage.");
+    require_option(usage, service, "usage", {"sort", "search"});
     if (options.collation)
         validate_collation(*options.collation);
-    if (options.case_first && *options.case_first != "upper" && *options.case_first != "lower" &&
-        *options.case_first != "false")
-        throw std::runtime_error("Invalid collation caseFirst.");
+    if (options.case_first)
+        require_option(*options.case_first, service, "caseFirst", {"upper", "lower", "false"});
     // Only ECMA-402's supported Unicode extension keys affect a Collator.
     for (const auto* key : {"colnumeric", "colcasefirst"}) {
         const auto value = keyword(selected, key);
@@ -257,9 +268,7 @@ IcuCollator open_collator(const std::vector<std::string>& locales,
     const auto strength = sensitivity == "base" || sensitivity == "case" ? UCOL_PRIMARY
                           : sensitivity == "accent"                      ? UCOL_SECONDARY
                                                                          : UCOL_TERTIARY;
-    if (sensitivity != "base" && sensitivity != "case" && sensitivity != "accent" &&
-        sensitivity != "variant")
-        throw std::runtime_error("Invalid collation sensitivity.");
+    require_option(sensitivity, service, "sensitivity", {"base", "case", "accent", "variant"});
     ucol_setAttribute(collator.get(), UCOL_STRENGTH, strength, &status);
     ucol_setAttribute(collator.get(), UCOL_CASE_LEVEL, sensitivity == "case" ? UCOL_ON : UCOL_OFF,
                       &status);
@@ -284,13 +293,17 @@ IcuCollator open_collator(const std::vector<std::string>& locales,
 
 using IcuNumberFormat = std::unique_ptr<UNumberFormat, decltype(&unum_close)>;
 
+[[noreturn]] void throw_digits(const char* property) {
+    throw js::NamedError("RangeError", std::string(property) + " value is out of range.");
+}
+
 /** ECMA-402 DefaultNumberOption: absent is `fallback`, otherwise an integer in range. */
 int32_t digit_option(const std::optional<double>& value, int32_t minimum, int32_t maximum,
-                     int32_t fallback) {
+                     int32_t fallback, const char* property) {
     if (!value)
         return fallback;
     if (std::isnan(*value) || *value < minimum || *value > maximum)
-        throw std::runtime_error("Number format digit option is out of range.");
+        throw_digits(property);
     return static_cast<int32_t>(std::floor(*value));
 }
 
@@ -317,20 +330,23 @@ DigitSettings digit_settings(const std::optional<double>& minimum_integer_digits
                              const std::optional<double>& maximum_significant_digits,
                              int32_t default_maximum_fraction) {
     DigitSettings digits;
-    digits.minimum_integer = digit_option(minimum_integer_digits, 1, 21, 1);
+    digits.minimum_integer = digit_option(minimum_integer_digits, 1, 21, 1, "minimumIntegerDigits");
     digits.significant = minimum_significant_digits || maximum_significant_digits;
     digits.maximum = default_maximum_fraction;
     if (digits.significant) {
-        digits.minimum = digit_option(minimum_significant_digits, 1, 21, 1);
-        digits.maximum = digit_option(maximum_significant_digits, digits.minimum, 21, 21);
+        digits.minimum =
+            digit_option(minimum_significant_digits, 1, 21, 1, "minimumSignificantDigits");
+        digits.maximum = digit_option(maximum_significant_digits, digits.minimum, 21, 21,
+                                      "maximumSignificantDigits");
     } else if (minimum_fraction_digits || maximum_fraction_digits) {
-        const auto fraction = [](const std::optional<double>& value) -> std::optional<int32_t> {
+        const auto fraction = [](const std::optional<double>& value,
+                                 const char* property) -> std::optional<int32_t> {
             if (!value)
                 return std::nullopt;
-            return digit_option(value, 0, 100, 0);
+            return digit_option(value, 0, 100, 0, property);
         };
-        const auto lower = fraction(minimum_fraction_digits);
-        const auto upper = fraction(maximum_fraction_digits);
+        const auto lower = fraction(minimum_fraction_digits, "minimumFractionDigits");
+        const auto upper = fraction(maximum_fraction_digits, "maximumFractionDigits");
         if (!lower) {
             digits.minimum = std::min(digits.minimum, *upper);
             digits.maximum = *upper;
@@ -338,7 +354,7 @@ DigitSettings digit_settings(const std::optional<double>& minimum_integer_digits
             digits.minimum = *lower;
             digits.maximum = std::max(digits.maximum, *lower);
         } else if (*lower > *upper) {
-            throw std::runtime_error("Number format fraction digits are out of range.");
+            throw_digits("maximumFractionDigits");
         } else {
             digits.minimum = *lower;
             digits.maximum = *upper;
@@ -348,8 +364,8 @@ DigitSettings digit_settings(const std::optional<double>& minimum_integer_digits
 }
 
 IcuNumberFormat open_number_format(const std::vector<std::string>& locales,
-                                   const NumberFormatOptions& options) {
-    auto [id, selected] = resolve_locale(locales, options.locale_matcher);
+                                   const NumberFormatOptions& options, const char* service) {
+    auto [id, selected] = resolve_locale(locales, options.locale_matcher, service);
     // The only Unicode extension key ECMA-402 gives a NumberFormat is nu.
     const auto numbers = keyword(selected, "numbers");
     if (!numbers.empty() && simple_numbering_system(numbers))
@@ -357,8 +373,7 @@ IcuNumberFormat open_number_format(const std::vector<std::string>& locales,
     const auto style = options.style.value_or("decimal");
     if (style == "currency" || style == "unit")
         throw std::runtime_error("Number format style '" + style + "' is not supported natively.");
-    if (style != "decimal" && style != "percent")
-        throw std::runtime_error("Invalid number format style.");
+    require_option(style, service, "style", {"decimal", "percent"});
     const auto digits =
         digit_settings(options.minimum_integer_digits, options.minimum_fraction_digits,
                        options.maximum_fraction_digits, options.minimum_significant_digits,
@@ -370,8 +385,7 @@ IcuNumberFormat open_number_format(const std::vector<std::string>& locales,
     auto grouping = options.use_grouping.value_or("auto");
     if (grouping == "true" || grouping == "false")
         grouping = "auto";
-    if (!grouping.empty() && grouping != "always" && grouping != "auto" && grouping != "min2")
-        throw std::runtime_error("Invalid number format useGrouping.");
+    require_option(grouping, service, "useGrouping", {"", "always", "auto", "min2"});
     UErrorCode status = U_ZERO_ERROR;
     IcuNumberFormat format(unum_open(style == "percent" ? UNUM_PERCENT : UNUM_DECIMAL, nullptr, 0,
                                      id.c_str(), nullptr, &status),
@@ -403,13 +417,14 @@ IcuNumberFormat open_number_format(const std::vector<std::string>& locales,
 // cached one and keep it open past its eviction.
 template <typename Options, typename Handle> class LocaleCache {
 public:
-    /** The handle `open` resolved for `locales` and `options`; a throwing `open` caches nothing. */
+    /** The handle `open` resolved for `locales` and `options`, which `service` was given; a throwing `open` caches nothing. */
     template <typename Open>
-    const Handle& get(const std::vector<std::string>& locales, const Options& options, Open open) {
+    const Handle& get(const std::vector<std::string>& locales, const Options& options,
+                      const char* service, Open open) {
         for (const auto& entry : entries_)
             if (entry.locales == locales && entry.options == options)
                 return entry.handle;
-        auto handle = open(locales, options);
+        auto handle = open(locales, options, service);
         if (entries_.size() == 8)
             entries_.pop_front();
         entries_.push_back({locales, options, std::move(handle)});
@@ -426,15 +441,17 @@ private:
 };
 
 const std::shared_ptr<UCollator>& cached_collator(const std::vector<std::string>& locales,
-                                                  const CollationOptions& options) {
+                                                  const CollationOptions& options,
+                                                  const char* service) {
     thread_local LocaleCache<CollationOptions, std::shared_ptr<UCollator>> cache;
-    return cache.get(locales, options, open_collator);
+    return cache.get(locales, options, service, open_collator);
 }
 
 const std::shared_ptr<UNumberFormat>& cached_number_format(const std::vector<std::string>& locales,
-                                                           const NumberFormatOptions& options) {
+                                                           const NumberFormatOptions& options,
+                                                           const char* service) {
     thread_local LocaleCache<NumberFormatOptions, std::shared_ptr<UNumberFormat>> cache;
-    return cache.get(locales, options, open_number_format);
+    return cache.get(locales, options, service, open_number_format);
 }
 
 std::string format_double(const UNumberFormat* format, double value) {
@@ -448,13 +465,14 @@ std::string format_double(const UNumberFormat* format, double value) {
 
 std::string format_number(double value, const std::vector<std::string>& locales,
                           const NumberFormatOptions& options) {
-    return format_double(cached_number_format(locales, options).get(), value);
+    return format_double(
+        cached_number_format(locales, options, "Number.prototype.toLocaleString").get(), value);
 }
 
 NumberFormat make_number_format(const std::vector<std::string>& locales,
                                 const NumberFormatOptions& options) {
     return js::make_ref<NumberFormatState>(
-        std::shared_ptr<void>(cached_number_format(locales, options)));
+        std::shared_ptr<void>(cached_number_format(locales, options, "Intl.NumberFormat")));
 }
 
 std::string number_format_format(const NumberFormat& format, double value) {
@@ -463,10 +481,10 @@ std::string number_format_format(const NumberFormat& format, double value) {
 
 PluralRules make_plural_rules(const std::vector<std::string>& locales,
                               const PluralRulesOptions& options) {
-    const auto id = resolve_locale(locales, options.locale_matcher).id;
+    const char* service = "Intl.PluralRules";
+    const auto id = resolve_locale(locales, options.locale_matcher, service).id;
     const auto type = options.type.value_or("cardinal");
-    if (type != "cardinal" && type != "ordinal")
-        throw std::runtime_error("Invalid plural rules type.");
+    require_option(type, service, "type", {"cardinal", "ordinal"});
     const auto digits =
         digit_settings(options.minimum_integer_digits, options.minimum_fraction_digits,
                        options.maximum_fraction_digits, options.minimum_significant_digits,
@@ -518,13 +536,12 @@ std::string plural_rules_select(const PluralRules& rules, double value) {
 
 ListFormat make_list_format(const std::vector<std::string>& locales,
                             const ListFormatOptions& options) {
-    const auto id = resolve_locale(locales, options.locale_matcher).id;
+    const char* service = "Intl.ListFormat";
+    const auto id = resolve_locale(locales, options.locale_matcher, service).id;
     const auto type = options.type.value_or("conjunction");
     const auto style = options.style.value_or("long");
-    if (type != "conjunction" && type != "disjunction" && type != "unit")
-        throw std::runtime_error("Invalid list format type.");
-    if (style != "long" && style != "short" && style != "narrow")
-        throw std::runtime_error("Invalid list format style.");
+    require_option(type, service, "type", {"conjunction", "disjunction", "unit"});
+    require_option(style, service, "style", {"long", "short", "narrow"});
     UErrorCode status = U_ZERO_ERROR;
     std::shared_ptr<void> format(
         ulistfmt_openForType(id.c_str(),
@@ -562,14 +579,15 @@ std::string list_format_format(const ListFormat& format, const js::Array<std::st
 namespace {
 
 /** One component option: its value's skeleton letters, or a throw for a value outside `allowed`. */
-std::string component_skeleton(const std::optional<std::string>& value, const char* name,
+std::string component_skeleton(const char* service, const std::optional<std::string>& value,
+                               const char* name,
                                std::initializer_list<std::pair<const char*, const char*>> allowed) {
     if (!value)
         return {};
     for (const auto& [option, letters] : allowed)
         if (*value == option)
             return letters;
-    throw std::runtime_error(std::string("Invalid date-time option ") + name + ".");
+    throw_option(*value, service, name);
 }
 
 using IcuDateFormat = std::unique_ptr<UDateFormat, decltype(&udat_close)>;
@@ -585,33 +603,52 @@ struct DateFormatKey {
  * by default) and the proleptic Gregorian calendar; throws on invalid options.
  */
 IcuDateFormat open_date_format(const std::vector<std::string>& locales,
-                               const DateFormatKey& format_key) {
+                               const DateFormatKey& format_key, const char* service) {
     const auto& [options, components] = format_key;
-    auto [id, selected] = resolve_locale(locales, options.locale_matcher);
+    auto [id, selected] = resolve_locale(locales, options.locale_matcher, service);
     // ECMA-402 reads the calendar and numbering system extension keys.
     for (const auto* key : {"calendar", "numbers"}) {
         const auto value = keyword(selected, key);
         if (!value.empty())
             set_keyword(id, key, value);
     }
-    auto weekday = component_skeleton(options.weekday, "weekday",
+    UErrorCode status = U_ZERO_ERROR;
+    std::u16string zone;
+    if (options.time_zone) {
+        const auto requested = js::string_code_units(*options.time_zone);
+        // This ICU call takes no preflight: a zone ID fits a fixed buffer.
+        UBool system = false;
+        zone.assign(128, u'\0');
+        const auto length =
+            ucal_getCanonicalTimeZoneID(requested.data(), icu_length(requested.size()), zone.data(),
+                                        icu_length(zone.size()), &system, &status);
+        if (U_FAILURE(status) || !system)
+            throw js::NamedError("RangeError",
+                                 "Invalid time zone specified: " + *options.time_zone);
+        zone.resize(static_cast<std::size_t>(length));
+    } else
+        zone = js::string_code_units(*js::make_date_time_format());
+    auto weekday = component_skeleton(service, options.weekday, "weekday",
                                       {{"narrow", "EEEEE"}, {"short", "EEE"}, {"long", "EEEE"}});
-    const auto era = component_skeleton(options.era, "era",
+    const auto era = component_skeleton(service, options.era, "era",
                                         {{"narrow", "GGGGG"}, {"short", "G"}, {"long", "GGGG"}});
-    auto year = component_skeleton(options.year, "year", {{"numeric", "y"}, {"2-digit", "yy"}});
-    auto month = component_skeleton(options.month, "month",
+    auto year =
+        component_skeleton(service, options.year, "year", {{"numeric", "y"}, {"2-digit", "yy"}});
+    auto month = component_skeleton(service, options.month, "month",
                                     {{"numeric", "M"},
                                      {"2-digit", "MM"},
                                      {"narrow", "MMMMM"},
                                      {"short", "MMM"},
                                      {"long", "MMMM"}});
-    auto day = component_skeleton(options.day, "day", {{"numeric", "d"}, {"2-digit", "dd"}});
+    auto day =
+        component_skeleton(service, options.day, "day", {{"numeric", "d"}, {"2-digit", "dd"}});
     const char* hour_letter = !options.hour12 ? "j" : *options.hour12 ? "h" : "H";
-    auto hour = component_skeleton(options.hour, "hour", {{"numeric", "1"}, {"2-digit", "2"}});
-    auto minute =
-        component_skeleton(options.minute, "minute", {{"numeric", "m"}, {"2-digit", "mm"}});
-    auto second =
-        component_skeleton(options.second, "second", {{"numeric", "s"}, {"2-digit", "ss"}});
+    auto hour =
+        component_skeleton(service, options.hour, "hour", {{"numeric", "1"}, {"2-digit", "2"}});
+    auto minute = component_skeleton(service, options.minute, "minute",
+                                     {{"numeric", "m"}, {"2-digit", "mm"}});
+    auto second = component_skeleton(service, options.second, "second",
+                                     {{"numeric", "s"}, {"2-digit", "ss"}});
     // ToDateTimeOptions: with none of the required components, add the defaults.
     const bool has_date = !weekday.empty() || !year.empty() || !month.empty() || !day.empty();
     const bool has_time = !hour.empty() || !minute.empty() || !second.empty();
@@ -626,7 +663,6 @@ IcuDateFormat open_date_format(const std::vector<std::string>& locales,
         hour = std::string(hour == "2" ? 2 : 1, hour_letter[0]);
     const auto skeleton = era + year + month + weekday + day + hour + minute + second;
     const std::u16string skeleton_units(skeleton.begin(), skeleton.end());
-    UErrorCode status = U_ZERO_ERROR;
     const std::unique_ptr<UDateTimePatternGenerator, decltype(&udatpg_close)> generator(
         udatpg_open(id.c_str(), &status), &udatpg_close);
     check_icu(status);
@@ -637,20 +673,6 @@ IcuDateFormat open_date_format(const std::vector<std::string>& locales,
     });
     // V8 spells CLDR's narrow no-break space before a day period as a space.
     std::replace(pattern.begin(), pattern.end(), static_cast<char16_t>(0x202F), u' ');
-    std::u16string zone;
-    if (options.time_zone) {
-        const auto requested = js::string_code_units(*options.time_zone);
-        // This ICU call takes no preflight: a zone ID fits a fixed buffer.
-        UBool system = false;
-        zone.assign(128, u'\0');
-        const auto length =
-            ucal_getCanonicalTimeZoneID(requested.data(), icu_length(requested.size()), zone.data(),
-                                        icu_length(zone.size()), &system, &status);
-        if (U_FAILURE(status) || !system)
-            throw std::runtime_error("Invalid time zone specified.");
-        zone.resize(static_cast<std::size_t>(length));
-    } else
-        zone = js::string_code_units(*js::make_date_time_format());
     IcuDateFormat format(udat_open(UDAT_PATTERN, UDAT_PATTERN, id.c_str(), zone.data(),
                                    icu_length(zone.size()), pattern.data(),
                                    icu_length(pattern.size()), &status),
@@ -676,8 +698,12 @@ std::string format_date_time(const js::Date& date, const std::vector<std::string
         return "Invalid Date";
     // A cached format keeps the host zone it opened in, as local time does.
     thread_local LocaleCache<DateFormatKey, IcuDateFormat> cache;
+    const char* service =
+        components == DateTimeComponents::date   ? "Date.prototype.toLocaleDateString"
+        : components == DateTimeComponents::time ? "Date.prototype.toLocaleTimeString"
+                                                 : "Date.prototype.toLocaleString";
     const auto* format =
-        cache.get(locales, DateFormatKey{options, components}, open_date_format).get();
+        cache.get(locales, DateFormatKey{options, components}, service, open_date_format).get();
     return js::string_from_code_units(
         icu_buffer<char16_t>([&](UChar* output, int32_t capacity, UErrorCode* status) {
             return udat_format(format, time, output, capacity, nullptr, status);
@@ -711,7 +737,8 @@ std::string normalize_string(const std::string& value, const std::string& form) 
                              : form == "NFKD" ? unorm2_getNFKDInstance(&status)
                                               : nullptr;
     if (!normalizer)
-        throw std::runtime_error("Invalid normalization form.");
+        throw js::NamedError("RangeError",
+                             "The normalization form should be one of NFC, NFD, NFKC, NFKD.");
     check_icu(status);
     const auto input = js::string_code_units(value);
     const auto length = icu_length(input.size());
@@ -792,7 +819,8 @@ double collate(const UCollator* collator, const std::string& left, const std::st
 Collator make_collator(const std::vector<std::string>& locales, const CollationOptions& options) {
     // The constructor resolves its locale and options, throwing where they
     // are invalid; the collator they resolve to serves every compare.
-    return js::make_ref<CollatorState>(std::shared_ptr<void>(cached_collator(locales, options)));
+    return js::make_ref<CollatorState>(
+        std::shared_ptr<void>(cached_collator(locales, options, "Intl.Collator")));
 }
 
 double collator_compare(const Collator& collator, const std::string& left,
@@ -802,7 +830,8 @@ double collator_compare(const Collator& collator, const std::string& left,
 
 double compare_strings(const std::string& left, const std::string& right,
                        const std::vector<std::string>& locales, const CollationOptions& options) {
-    return collate(cached_collator(locales, options).get(), left, right);
+    return collate(cached_collator(locales, options, "String.prototype.localeCompare").get(), left,
+                   right);
 }
 
 } // namespace bbl::pal

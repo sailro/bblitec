@@ -29,6 +29,7 @@ import {
 import {
     vec3MemberBindings,
     lowerPinnedFunction,
+    numberParameters,
     type PinnedFunctionParameter,
     lowerMat4InvertCpp,
     lowerTupleComponents,
@@ -100,11 +101,7 @@ function lowerBuildLightViewMatrix(context: LoweringContext): string {
         context,
         baseModule,
         "buildLightViewMatrix",
-        ["dirX", "dirY", "dirZ", "px", "py", "pz"].map((pinned) => ({
-            pinned,
-            kind: "number" as const,
-            cpp: pinned,
-        })),
+        numberParameters(["dirX", "dirY", "dirZ", "px", "py", "pz"]),
         {
             cppName: "build_light_view_matrix",
             inline: true,
@@ -132,11 +129,7 @@ function lowerShadowLightView(context: LoweringContext): string {
                 cpp: "light",
                 cppType: "LightRecord",
             },
-            ...["offX", "offY", "offZ"].map((pinned) => ({
-                pinned,
-                kind: "number" as const,
-                cpp: pinned,
-            })),
+            ...numberParameters(["offX", "offY", "offZ"]),
         ],
         {
             cppName: "shadow_light_view",
@@ -1359,49 +1352,9 @@ ${directions}
 #include <cstdint>
 
 #include <bblite/runtime.hpp>
+#include <bblite/units/esm_shadow_types.hpp>
 
 namespace bbl::upstream {
-
-/**
- * The formats the pinned ESM factory asked for. Only these two appear
- * because only these two were recorded; a pin that used another fails at
- * generation rather than being mapped onto a neighbour here.
- */
-enum class EsmTextureFormat {
-    rgba16_float,
-    depth32_float,
-};
-
-/** One texture the pinned ESM factory built, with its own descriptor. */
-struct EsmTextureDescriptor {
-    std::uint32_t width;
-    std::uint32_t height;
-    EsmTextureFormat format;
-};
-
-/** The filters \`getBilinearSampler\`'s descriptor named. */
-enum class EsmFilter {
-    nearest,
-    linear,
-};
-
-/**
- * One generator's resources, in the pinned factory's own creation order:
- * the ESM colour map, its depth buffer, and the two blur halves. The
- * receiver samples the LAST of them, which is what \`sg._depthTexture\` is.
- */
-struct EsmShadowResources {
-    std::array<EsmTextureDescriptor, 4> textures;
-    /** \`blurHData\` then \`blurVData\`: one texel step per pass. */
-    std::array<std::array<float, 4>, 2> blur_directions;
-    /** The one colour target \`blurPipeline\` declares. */
-    EsmTextureFormat blur_target_format;
-    /** \`getBilinearSampler\`'s magnify and minify filters. */
-    struct {
-        EsmFilter magnify;
-        EsmFilter minify;
-    } blur_sampler;
-};
 
 inline constexpr std::array<EsmShadowResources, ${shadows.length}>
     esm_shadow_resources{{
@@ -1599,6 +1552,7 @@ export function pinnedShadowHeader(
 #include <bblite/js_data.hpp>
 #include <bblite/runtime.hpp>
 #include <bblite/features/shadows_csm.hpp>
+#include <bblite/units/pinned_shadow_types.hpp>
 #include <bblite/upstream/pinned_world_transform.hpp>
 #include <bblite/upstream/pinned_matrix.hpp>
 #include <bblite/upstream/light_matrix.hpp>
@@ -1652,16 +1606,6 @@ inline constexpr float shadow_map_depth_clear = ${floatLiteral(target.clear)};
 /** \`samples\` on that same descriptor. */
 inline constexpr std::uint32_t shadow_map_samples = ${target.samples}u;
 
-/**
- * The receiver block the composed fragment declares
- * (\`shadowInfo_NUniforms\`), mirrored field for field over the pinned
- * writer's own float order.
- */
-struct ShadowInfoUniforms {
-    std::array<float, 16> lightMatrix{};
-    std::array<float, 4> depthValues{};
-    std::array<float, 4> shadowsInfo{};
-};
 static_assert(sizeof(ShadowInfoUniforms) == 96);
 
 ${features.includes("shadow:csm") ? csmShadowUniforms(context) : ""}
@@ -1707,35 +1651,6 @@ inline constexpr double esm_default_ortho_min_z = ${context.doubleLiteral(
 inline constexpr double esm_default_ortho_max_z = ${context.doubleLiteral(
         esm.orthoMaxZ,
     )};
-
-/** What \`_computeSpotLightMatrix\` returns. */
-struct ShadowLightMatrix {
-    std::array<float, 16> view{};
-    std::array<float, 16> view_projection{};
-    double near_plane = 0.0;
-    double far_plane = 0.0;
-};
-
-/**
- * One caster, as \`computeDirectionalLightMatrix\` reads it.
- *
- * The pin walks \`Mesh\` objects; composing a mesh's world matrix is the
- * PAL's, so the PAL fills this carrier and the fold stays the pin's.
- */
-struct ShadowCaster {
-    /**
-     * The caster's \`mesh.worldMatrix\`, kept at the composition's
-     * own DOUBLE width, unlike the narrowed world every GPU consumer takes.
-     * The fit's first act is to subtract the eye from cell 12, and
-     * \`MeshRecord::position\` is a \`Vec3d\` precisely so that large-minus-
-     * large happens at full width; narrowing first would round the large
-     * coordinate, which at five million units is half a unit of
-     * shadow-volume placement.
-     */
-    std::array<double, 16> world{};
-    std::array<double, 3> bounds_min{};
-    std::array<double, 3> bounds_max{};
-};
 
 /** The pin's own \`mesh.boundMin ?? [...]\` fallback, for a caster with none. */
 inline constexpr std::array<float, 3> shadow_caster_bounds_fallback_min{
@@ -1913,8 +1828,8 @@ inline std::uint64_t shadow_caster_version_sum(
 struct ShadowRefreshGate {
     std::uint64_t last_caster_version = 0;
     std::uint64_t last_caster_packet_version = 0;
-    Vec3 last_light_position{};
-    Vec3 last_light_direction{};
+    Vec3d last_light_position{};
+    Vec3d last_light_direction{};
     std::array<float, 16> last_light_matrix{};
     double last_light_angle = 0.0;
     double last_light_parameter_version = 0.0;
@@ -1932,19 +1847,6 @@ struct ShadowRefreshGate {
      *  generator the walk has not visited renders rather than skips. */
     bool due = true;
 };
-
-/**
- * The CSM gate's camera terms — \`_cameraChangeKey(camera)\` and the
- * fitted aspect. Mutable camera matrix bytes do not change this key.
- */
-struct CsmCameraKey;
-#if BBLITE_SHADOWS_CSM
-struct CsmCameraKey {
-    double change_key = 0.0;
-    double aspect = 0.0;
-    const CameraRecord* camera = nullptr;
-};
-#endif
 
 /**
  * The pinned render gate: whether this generator's map must re-render.
@@ -2112,19 +2014,6 @@ ${features.includes("shadow:csm") ? "#include <bblite/upstream/csm_shadow.hpp>\n
 }
 
 /**
- * The native shadow surface: the generator factory, its caster-input
- * registration, and the scene registration that installs the task.
- *
- * The pin's `ShadowTask` is a scheduler over per-generator `RenderTask`s
- * (`ensurePcfShadowTaskState` builds one depth-only task per generator and
- * adds each caster through its material's own no-colour view), and this
- * repository already carries that render task. So what is emitted is the
- * same construction: a depth-only target over the generator's map, a task
- * naming the generator, and one caster mesh per no-colour view — added
- * ahead of the scene's own tasks the way `ensureShadowTask` unshifts the
- * scheduler.
- */
-/**
  * One generator factory, as the three pinned families spell it.
  *
  * They differ in the light kind they demand, the options struct they take,
@@ -2175,6 +2064,19 @@ ${spec.tail === undefined ? "" : `${spec.tail}\n`}\
 `;
 }
 
+/**
+ * The native shadow surface: the generator factory, its caster-input
+ * registration, and the scene registration that installs the task.
+ *
+ * The pin's `ShadowTask` is a scheduler over per-generator `RenderTask`s
+ * (`ensurePcfShadowTaskState` builds one depth-only task per generator and
+ * adds each caster through its material's own no-colour view), and this
+ * repository already carries that render task. So what is emitted is the
+ * same construction: a depth-only target over the generator's map, a task
+ * naming the generator, and one caster mesh per no-colour view — added
+ * ahead of the scene's own tasks the way `ensureShadowTask` unshifts the
+ * scheduler.
+ */
 export function shadowFactorySource(
     context: LoweringContext,
     // The scene's own feature list, asked directly rather than through one
@@ -2436,6 +2338,7 @@ export function shadowFactorySource(
 ${csmCache ? "#include <bblite/upstream/csm_static_cache.hpp>\n" : ""}\
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <unordered_set>
 #include <utility>
@@ -2447,14 +2350,17 @@ ${shadowGeneratorFactory({
     options: "PcfSpotShadowOptions",
     article: "A PCF spotlight shadow generator",
     lightKind: "spot",
-    fields: ["map_size", "bias", "darkness", "near_plane", "far_plane"],
+    fields: ["map_size", "bias", "darkness", "near_plane"],
     // A first fit before any frame. The pin leaves `_lightMatrix` zero until
     // `renderPcfShadowMap` runs, so this is this port's own eagerness rather
     // than the factory's -- harmless because the refresh runs before the
     // first draw, and taken at the zero offset because a camera that has not
     // moved is the zero offset in either mode.
-    tail: `    upstream::update_pcf_spot_shadow(
-        generator, ${recordAt("engine.lights", "light")}, Vec3d{});`,
+    tail: `    const LightRecord& spot = ${recordAt("engine.lights", "light")};
+    generator.far_plane = options.far_plane.value_or(
+        spot.range == std::numeric_limits<double>::max()
+            ? upstream::pcf_spot_unbounded_far : spot.range);
+    upstream::update_pcf_spot_shadow(generator, spot, Vec3d{});`,
 })}
 ${
     !pcfDirectionalShadows
@@ -2905,7 +2811,10 @@ void register_scene_with_shadow_support(Scene& scene) {
 export function csmShadowHeader(context: LoweringContext): string {
     const csm = csmDefaults(context);
     return pinnedHeader(
-        ["<bblite/upstream/pinned_shadow.hpp>"],
+        [
+            "<bblite/units/csm_shadow_types.hpp>",
+            "<bblite/upstream/pinned_shadow.hpp>",
+        ],
         `
 /** Defaults read from createCsmDirectionalShadowGenerator's own config. */
 inline constexpr std::uint32_t csm_default_map_size = ${csm.mapSize}u;
@@ -2922,38 +2831,6 @@ inline constexpr double csm_default_frustum_edge_falloff = ${context.doubleLiter
         )};
 
 ${pinnedCsmFunctions(context)}
-
-/** The source options accepted by the native generator's public factory. */
-inline CsmConfig csm_config(const ShadowGeneratorRecord& generator) {
-    return {
-        static_cast<double>(generator.csm_num_cascades),
-        generator.csm_lambda,
-        generator.csm_cascade_blend_percentage,
-        generator.csm_stabilize_cascades,
-        generator.csm_shadow_max_z,
-        generator.bias,
-        generator.csm_world_space_bias,
-        generator.darkness,
-        generator.frustum_edge_falloff,
-        static_cast<double>(generator.map_size),
-        generator.force_refresh_every_frame,
-    };
-}
-
-template <auto Member>
-struct CsmCascadeColumn {
-    const std::vector<ShadowCascade>& cascades;
-    std::size_t size() const { return cascades.size(); }
-    decltype(auto) operator[](std::size_t index) const {
-        return (cascades[index].*Member);
-    }
-};
-
-struct CsmReceiverColumns {
-    CsmCascadeColumn<&ShadowCascade::transform> _transforms;
-    CsmCascadeColumn<&ShadowCascade::view_frustum_z> _viewFrustumZ;
-    CsmCascadeColumn<&ShadowCascade::frustum_length> _frustumLengths;
-};
 
 // ${context.provenance(csmHooksModule, "_writeCsmUbo")}
 /**
@@ -2979,32 +2856,34 @@ inline ShadowReceiverBlock csm_receiver_block(const ShadowGeneratorRecord& gener
     return shadow_receiver_bytes(csm_info_block(generator));
 }
 
-/** Native camera/caster carriers around the pinned cascade computation. */
-inline void update_csm_cascades(
-    ShadowGeneratorRecord& generator,
+/** Native camera/caster carriers around the pinned cascade computation, into \`cascades\`. */
+inline void csm_fit_cascades(
+    std::vector<ShadowCascade>& cascades,
+    const ShadowGeneratorRecord& generator,
     const LightRecord& light,
     const CameraRecord& camera,
     double aspect,
-    const std::vector<ShadowCaster>& casters) {
+    const std::vector<ShadowCaster>& casters,
+    double radius_scale = csm_default_radius_scale) {
     const std::size_t count = generator.csm_num_cascades;
     CsmCascadeScratch scratch(count);
     const CsmConfig cfg = csm_config(generator);
-    const CsmCascades& cascades = csm_compute_cascades(
+    const CsmCascades& computed = csm_compute_cascades(
         aspect, camera, light, cfg, casters, scratch,
         [](const CameraRecord& fitted_camera, double fitted_aspect) {
             return build_view_projection(fitted_camera, fitted_aspect);
-        });
-    generator.csm_cascades.resize(count);
+        }, radius_scale);
+    cascades.resize(count);
 
     for (std::size_t index = 0; index < count; ++index) {
-        ShadowCascade& fitted = generator.csm_cascades[index];
-        fitted.transform = cascades._transforms[index];
-        fitted.view = cascades._views[index];
-        fitted.view_frustum_z = cascades._viewFrustumZ[index];
-        fitted.frustum_length = cascades._frustumLengths[index];
+        ShadowCascade& fitted = cascades[index];
+        fitted.transform = computed._transforms[index];
+        fitted.view = computed._views[index];
+        fitted.view_frustum_z = computed._viewFrustumZ[index];
+        fitted.frustum_length = computed._frustumLengths[index];
         fitted.caster_view_projection = fitted.transform;
         csm_bias_view_projection(
-            fitted.caster_view_projection, csm_caster_clip_bias(cfg, cascades, index));
+            fitted.caster_view_projection, csm_caster_clip_bias(cfg, computed, index));
     }
 }
 `,

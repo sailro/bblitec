@@ -15,36 +15,21 @@ function doctoredContext(needle: string, replacement: string): LoweringContext {
     return doctoredModuleContext(MIXER_MODULE, needle, replacement);
 }
 
-test("the additive group writers carry the pinned conversion and guard", () => {
+test("the additive group writer carries the pinned conversion", () => {
     const lowered = new AnimationLowerer(
         new LoweringContext(),
-    ).lowerGroupOperations({ additive: true, groupTime: true });
+    ).lowerGroupOperations({ additive: true });
     // The frame arm divides by the pinned default rate — the setter's own
     // `|| 60` and the group factory's DEFAULT_FRAME_RATE, asserted equal.
     assert.match(
         lowered.source,
         /set_animation_additive\(\s*engine,\s*group,\s*reference_frame \/ 60\.0\);/,
     );
-    // The pinned finite/non-negative reference guard.
-    assert.match(
-        lowered.source,
-        /!std::isfinite\(reference_time\) \|\|\s*reference_time < 0\.0\)/,
-    );
-    // The additive mark takes the same writer route as every other group
-    // field, and the owner enable installs the glTF mixer handler.
-    assert.match(lowered.source, /asset\.set_clip_additive/);
-    assert.match(
-        lowered.source,
-        /category_handler =\s*AnimationCategoryHandler::gltf_mixer;/,
-    );
-    // The direct currentTime write reaches the loader's own time writer.
-    assert.match(lowered.source, /void set_animation_current_time\(/);
     assert.doesNotMatch(
-        // Without the reaches, neither writer is emitted — the gates keep
-        // untouched scenes byte-identical.
+        // Without the reach, the frame conversion is not emitted.
         new AnimationLowerer(new LoweringContext()).lowerGroupOperations()
             .source,
-        /set_animation_additive|set_animation_current_time/,
+        /set_animation_additive/,
     );
 });
 

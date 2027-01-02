@@ -11,213 +11,120 @@ import {
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { discoverDevelopmentTools } from "../src/development-tools.js";
-import { asObject } from "../src/json-fields.js";
+import { inventoriedRuntimeFeatures } from "../src/feature-activation.js";
 import {
     copyPackageNotices,
-    linkedPortNotices,
+    linkedPorts,
+    noticeName,
     packageNotices,
-    type NoticePlatform,
     type NoticeRequest,
 } from "../src/package-notices.js";
 import { cppSection } from "./native-fixture.js";
 
-// Ports that install no code into the shipped executable: build-system
-// helpers. Everything else the manifest names is linkable, so the notice
-// table must name it on the platforms where it links.
-const NOTICE_EXEMPT: ReadonlySet<string> = new Set([
-    "vcpkg-cmake",
-    "vcpkg-cmake-config",
-]);
+const tools = discoverDevelopmentTools();
 
-/** Every dependency `native/vcpkg.json` names, with the platforms it links on. */
-function manifestDependencies(): { name: string; platform?: string }[] {
-    const manifest = asObject(
-        JSON.parse(readFileSync("native/vcpkg.json", "utf8")),
+/** The dependencies native/dependency-features.cmake selects for each scene of `scenes`. */
+function selectedDependencies(
+    cmake: string,
+    root: string,
+    scenes: readonly (readonly string[])[],
+): string[][] {
+    const native = resolve("native").replaceAll("\\", "/");
+    const output = join(root, "selected.txt").replaceAll("\\", "/");
+    const script = join(root, "select.cmake");
+    writeFileSync(
+        script,
+        [
+            "cmake_minimum_required(VERSION 3.24)",
+            `set(BBLITE_NATIVE_ROOT "${native}")`,
+            "set(BBLITE_MINSIZE ON)",
+            "set(BBLITE_SDL_TRIMMED ON)",
+            'set(BBLITE_IMAGE_CODECS "")',
+            `file(WRITE "${output}" "")`,
+            ...scenes.flatMap((features) => [
+                `set(BBLITE_RUNTIME_FEATURES "${features.join(";")}")`,
+                `include("${native}/dependency-features.cmake")`,
+                `file(APPEND "${output}" "=\${BBLITE_DEPENDENCIES}\\n")`,
+            ]),
+            "",
+        ].join("\n"),
     );
-    if (!manifest) assert.fail("native/vcpkg.json must contain an object.");
-    const entries: { name: string; platform?: string }[] = [];
-    const collect = (value: unknown): void => {
-        if (!Array.isArray(value)) return;
-        for (const item of value) {
-            const entry = asObject(item);
-            const name = typeof item === "string" ? item : entry?.name;
-            if (typeof name !== "string")
-                assert.fail("A vcpkg.json dependency must be named.");
-            const platform = entry?.platform;
-            entries.push({
-                name,
-                ...(typeof platform === "string" ? { platform } : {}),
-            });
-        }
-    };
-    collect(manifest.dependencies);
-    for (const feature of Object.values(asObject(manifest.features) ?? {}))
-        collect(asObject(feature)?.dependencies);
-    return entries;
+    const result = spawnSync(cmake, ["-P", script], { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    return readFileSync(output, "utf8")
+        .trimEnd()
+        .split(/\r?\n/)
+        .map((line) => line.slice(1).split(";").filter(Boolean));
 }
 
-const everyFeature = [
-    "loader:gltf",
-    "physics:world",
-    "navigation:recast",
-    "ui:rml",
-    "ui:inline-svg",
-    "text:layout",
-    "data:locale",
-    "platform:http",
-    "platform:compression",
-    "platform:meshopt",
-    "storage:indexeddb",
-    "audio:engine",
-];
+test(
+    "the dependencies every runtime feature selects are the ones its package owes notices for",
+    { skip: !tools.cmake },
+    (t) => {
+        mkdirSync("artifacts", { recursive: true });
+        const root = mkdtempSync(resolve("artifacts", "notice-features-"));
+        t.after(() => rmSync(root, { recursive: true, force: true }));
+        const selected = selectedDependencies(tools.cmake!, root, [
+            ...inventoriedRuntimeFeatures.map((feature) => [feature]),
+            ["ui:rml", "ui:inline-svg"],
+        ]);
+        assert.equal(selected.length, inventoriedRuntimeFeatures.length + 1);
+        const json = ["nlohmann-json", "yyjson"];
+        const expected = new Map<string, readonly string[]>([
+            ["data:json", json],
+            ["environment:env", json],
+            ["export:gltf", json],
+            ["loader:babylon", json],
+            ["loader:gltf", json],
+            ["loader:gltf-runtime", json],
+            ["data:locale", ["icu"]],
+            ["navigation:crowd", ["recastnavigation"]],
+            ["navigation:recast", ["recastnavigation"]],
+            ["navigation:tile-cache", ["recastnavigation"]],
+            ["physics:world", ["bullet3"]],
+            ["platform:compression", ["zlib", "libdeflate"]],
+            ["platform:http", ["curl"]],
+            ["platform:meshopt", ["meshoptimizer"]],
+            ["storage:indexeddb", ["sqlite3"]],
+            ["text:layout", ["harfbuzz"]],
+            ["ui:rml", ["freetype"]],
+        ]);
+        for (const [index, feature] of inventoriedRuntimeFeatures.entries())
+            assert.deepEqual(
+                linkedPorts("linux", selected[index]!),
+                expected.get(feature) ?? [],
+                feature,
+            );
+        assert.deepEqual(linkedPorts("linux", selected.at(-1)!), [
+            "freetype",
+            "lunasvg",
+        ]);
+    },
+);
 
-test("the notice table names every linkable dependency on every platform it links on", () => {
-    const platforms: NoticePlatform[] = [
-        "windows",
-        "linux",
-        "macos",
-        "android",
-        "ios",
-    ];
-    const named = new Map(
-        platforms.map((platform) => [
-            platform,
-            new Set(
-                linkedPortNotices({
-                    platform,
-                    cache: { BBLITE_VISUAL_CAPTURE: "ON" },
-                    runtime: everyFeature,
-                    codecs: ["png", "jpeg", "webp"],
-                }).map((notice) => notice.port),
-            ),
-        ]),
+test("linked ports follow the platform expressions of the vcpkg manifest", () => {
+    // Windows supplies ICU and WinHTTP itself.
+    assert.deepEqual(linkedPorts("windows", ["http", "locale", "sdl"]), [
+        "sdl3",
+    ]);
+    assert.deepEqual(linkedPorts("macos", []), ["boost-charconv"]);
+    assert.deepEqual(linkedPorts("android", ["sdl", "ui"]), [
+        "sdl3",
+        "boost-charconv",
+        "freetype",
+    ]);
+    assert.throws(
+        () => linkedPorts("windows", ["unknown"]),
+        /'unknown', which is no feature of native\/vcpkg\.json/,
     );
-    const linksOn = (expression: string | undefined, platform: string) => {
-        if (expression === undefined) return true;
-        const token = {
-            windows: "windows",
-            linux: "linux",
-            macos: "osx",
-            android: "android",
-            ios: "ios",
-        }[platform];
-        // The manifest's expressions: `!a & !b`, `a | b`, `!a`, `a`.
-        if (expression.includes("|"))
-            return expression.split("|").some((part) => part.trim() === token);
-        return expression
-            .split("&")
-            .every((part) =>
-                part.trim().startsWith("!")
-                    ? part.trim().slice(1) !== token
-                    : part.trim() === token,
-            );
-    };
-    for (const { name, platform } of manifestDependencies()) {
-        if (NOTICE_EXEMPT.has(name)) continue;
-        for (const target of platforms) {
-            if (!linksOn(platform, target)) continue;
-            assert.ok(
-                named.get(target)!.has(name),
-                `The notice table names no notice for '${name}' on ${target}; add it to linkedPortNotices (src/package-notices.ts).`,
-            );
-        }
-    }
+    assert.equal(noticeName("freetype"), "FreeType.txt");
+    assert.equal(noticeName("zlib"), "zlib.txt");
     // PAL font/control compatibility code retains its upstream notices.
     for (const notice of ["Skia", "Chromium"])
         assert.match(
             readFileSync(`native/notices/${notice}.txt`, "utf8"),
             /Redistribution and use/,
         );
-});
-
-test("notices follow the reached features, the trimmed SDL and the codecs the build links", () => {
-    const request = (
-        runtime: string[],
-        codecs: string[] = [],
-        cache: Record<string, string> = {},
-    ): NoticeRequest => ({
-        platform: "windows",
-        cache: {
-            BBLITE_VISUAL_CAPTURE: "OFF",
-            BBLITE_MINSIZE: "ON",
-            BBLITE_SDL_DIR: "/trimmed",
-            ...cache,
-        },
-        runtime,
-        codecs,
-    });
-    const names = (value: NoticeRequest) =>
-        [
-            ...new Set(linkedPortNotices(value).map((notice) => notice.name)),
-        ].sort();
-    // A trimmed SDL carries its own notices; vcpkg's covers only its build.
-    assert.deepEqual(names(request([])), []);
-    assert.deepEqual(names(request([], [], { BBLITE_SDL_DIR: "" })), [
-        "SDL3.txt",
-    ]);
-    // JSON links only where the native build links nlohmann-json.
-    const cmake = readFileSync("native/CMakeLists.txt", "utf8");
-    const linked =
-        /\nif\(\s*"export:gltf" IN_LIST[\s\S]*?find_package\(nlohmann_json/.exec(
-            cmake,
-        )?.[0] ?? "";
-    const jsonFeatures = [
-        ...linked.matchAll(/"([a-z]+:[a-z-]+)" IN_LIST/g),
-    ].map((match) => match[1]!);
-    assert.deepEqual(jsonFeatures, [
-        "export:gltf",
-        "loader:gltf",
-        "loader:gltf-runtime",
-        "loader:babylon",
-        "environment:env",
-        "data:json",
-    ]);
-    for (const feature of jsonFeatures)
-        assert.deepEqual(names(request([feature])), [
-            "nlohmann-json.txt",
-            "yyjson.txt",
-        ]);
-    assert.deepEqual(names(request(["renderer:scene"])), []);
-    // Codecs, and PNG whenever capture can write screenshots.
-    const common = ["SDL3_image.txt"];
-    assert.deepEqual(
-        names(request([], ["jpeg"])),
-        [...common, "libjpeg-turbo.txt"].sort(),
-    );
-    assert.deepEqual(
-        names(request([], ["webp"])),
-        [...common, "libwebp.txt"].sort(),
-    );
-    assert.deepEqual(
-        names(request([], ["jpeg"], { BBLITE_VISUAL_CAPTURE: "ON" })),
-        [...common, "libjpeg-turbo.txt", "libpng.txt", "zlib.txt"].sort(),
-    );
-    assert.throws(
-        () => names(request([], ["unknown"])),
-        /Unknown BBLITE_IMAGE_CODECS/,
-    );
-    // A shipping UI links LunaSVG only for inline SVG; development always does.
-    assert.deepEqual(names(request(["ui:rml"])), ["FreeType.txt"]);
-    assert.deepEqual(names(request(["ui:rml", "ui:inline-svg"])), [
-        "FreeType.txt",
-        "LunaSVG.txt",
-        "PlutoVG.txt",
-    ]);
-    assert.deepEqual(
-        names(request(["ui:rml"], [], { BBLITE_MINSIZE: "OFF" })),
-        ["FreeType.txt", "LunaSVG.txt", "PlutoVG.txt"],
-    );
-    // Colour fonts pull PNG into Unix FreeType.
-    assert.deepEqual(names({ ...request(["ui:rml"]), platform: "linux" }), [
-        "FreeType.txt",
-        "libpng.txt",
-        "zlib.txt",
-    ]);
-    // Compression streams link zlib and libdeflate on every platform.
-    assert.deepEqual(names(request(["platform:compression"])), [
-        "libdeflate.txt",
-        "zlib.txt",
-    ]);
 });
 
 test("package notices copy the artifacts' own notices and every transitive vcpkg port", (t) => {
@@ -298,6 +205,7 @@ test("package notices copy the artifacts' own notices and every transitive vcpkg
     write("labsound/libnyquist-COPYING.txt", "libnyquist copying");
     const request = (
         runtime: string[],
+        dependencies: string[],
         extra: Record<string, string> = {},
     ): NoticeRequest => ({
         platform: "windows",
@@ -311,13 +219,13 @@ test("package notices copy the artifacts' own notices and every transitive vcpkg
             BBLITE_MINSIZE: "ON",
             BBLITE_VISUAL_CAPTURE: "OFF",
             BBLITE_AUDIO_CAPTURE: "OFF",
+            BBLITE_DEPENDENCIES: ["png", "jpeg", ...dependencies].join(";"),
             ...extra,
         },
         runtime,
-        codecs: ["png", "jpeg"],
     });
     const notices = packageNotices(
-        request(["loader:gltf", "ui:rml", "audio:engine"]),
+        request(["loader:gltf", "ui:rml", "audio:engine"], ["json", "ui"]),
     );
     assert.deepEqual(
         notices.map((notice) => notice.name),
@@ -348,25 +256,34 @@ test("package notices copy the artifacts' own notices and every transitive vcpkg
     assert.equal(readdirSync(licenses).length, notices.length);
     // Decoded audio links libnyquist and owes its notices.
     const decoded = packageNotices(
-        request(["audio:engine", "audio:decoded-buffer"]),
+        request(["audio:engine", "audio:decoded-buffer"], []),
     ).map((notice) => notice.name);
     assert.ok(decoded.includes("libnyquist-LICENSE.txt"));
     assert.ok(decoded.includes("libnyquist-COPYING.txt"));
     // A linked port the install lacks, or a missing artifact notice, refuses.
     assert.throws(
-        () => packageNotices(request(["physics:world"])),
+        () => packageNotices(request(["physics:world"], ["physics"])),
         /links vcpkg port 'bullet3', which the install/,
     );
     assert.throws(
         () =>
             packageNotices(
-                request(["ui:rml"], { BBLITE_RMLUI_DIR: join(root, "none") }),
+                request(["ui:rml"], ["ui"], {
+                    BBLITE_RMLUI_DIR: join(root, "none"),
+                }),
             ),
         /Notice RmlUi\.txt not found/,
     );
     assert.throws(
-        () => packageNotices(request([], { BBLITE_BACKEND: "DAWN" })),
+        () => packageNotices(request([], [], { BBLITE_BACKEND: "DAWN" })),
         /records no BBLITE_DAWN_DIR/,
+    );
+    // A build configured without the record of its dependencies refuses.
+    const unrecorded = request([], []);
+    const { BBLITE_DEPENDENCIES: _, ...cache } = unrecorded.cache;
+    assert.throws(
+        () => packageNotices({ ...unrecorded, cache }),
+        /records no BBLITE_DEPENDENCIES/,
     );
     // A Dawn build owes its licence; the APK also records its provenance.
     write("dawn/LICENSE.txt", "Dawn licence");
@@ -376,13 +293,13 @@ test("package notices copy the artifacts' own notices and every transitive vcpkg
         BBLITE_BACKEND: "DAWN",
         BBLITE_DAWN_DIR: join(root, "dawn"),
     };
-    const desktopDawn = packageNotices(request([], dawn)).map(
+    const desktopDawn = packageNotices(request([], [], dawn)).map(
         (notice) => notice.name,
     );
     assert.ok(desktopDawn.includes("Dawn.txt"));
     assert.equal(desktopDawn.includes("Dawn-provenance.json"), false);
     const android = packageNotices({
-        ...request([], dawn),
+        ...request([], [], dawn),
         platform: "android",
         ndk: join(root, "ndk"),
     }).map((notice) => notice.name);
@@ -395,14 +312,14 @@ test("package notices copy the artifacts' own notices and every transitive vcpkg
     // A transitive port whose file list is missing refuses, not guesses.
     rmSync(join(installed, "vcpkg", "info", `brotli_1.0_${triplet}.list`));
     assert.throws(
-        () => packageNotices(request(["ui:rml"])),
+        () => packageNotices(request(["ui:rml"], ["ui"])),
         /vcpkg file list not found for 'brotli'/,
     );
 });
 
 test(
     "the trimmed SDL composes the notices of the code it compiles",
-    { skip: !discoverDevelopmentTools().powershell },
+    { skip: !tools.powershell },
     (t) => {
         mkdirSync("artifacts", { recursive: true });
         const root = mkdtempSync(resolve("artifacts", "sdl-notices-"));
@@ -432,7 +349,7 @@ test(
                 `$ErrorActionPreference = 'Stop'\nImport-Module '${resolve("tools/bblite-tools.psm1")}' -Force\n$source = '${source}'\n$output = '${output}'\n$sdlVersion = '${(JSON.parse(readFileSync("native/vcpkg-overlay-ports/sdl3/vcpkg.json", "utf8")) as { version: string }).version}'\n$EnableGamepad = $${gamepad}\n${composition}`,
             );
             const result = spawnSync(
-                discoverDevelopmentTools().powershell!,
+                tools.powershell!,
                 ["-NoProfile", "-File", script],
                 { encoding: "utf8" },
             );

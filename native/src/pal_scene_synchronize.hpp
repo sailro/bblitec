@@ -6,7 +6,6 @@
 // GPU operations; nothing here names an API.
 #pragma once
 
-#include <bblite/features/has_text.hpp>
 #include <bblite/features/mesh_attribute_update.hpp>
 #include <bblite/features/mesh_geometry_update.hpp>
 #include <bblite/features/refreshed_task_overrides.hpp>
@@ -48,10 +47,6 @@
 #include "pal_gpu_pipeline.hpp"
 #include "pal_pass_camera.hpp"
 #include "pal_runtime_trace.hpp"
-#if BBLITE_HAS_TEXT
-#include <bblite/text_gpu.hpp>
-#include "pal_text_scene.hpp"
-#endif
 
 namespace bbl::pal {
 
@@ -246,7 +241,6 @@ prepare_scene_textures(const Engine& engine, std::vector<const upstream::RenderP
         }
     };
     std::unordered_set<VisitedMaterialKey, VisitedMaterialKeyHash> visited_materials;
-    static const TextureData empty_texture{};
     const auto collect_material = [&](const MaterialRecord* material,
                                       upstream::RenderMaterialKind kind) {
         if (!material)
@@ -255,13 +249,10 @@ prepare_scene_textures(const Engine& engine, std::vector<const upstream::RenderP
             return;
         const bool standard = kind == upstream::RenderMaterialKind::standard;
         if (standard || kind == upstream::RenderMaterialKind::pbr)
-            for (const auto& slot : upstream::material_texture_slots)
-                if (slot.slot != upstream::material_texture_no_slot) {
-                    const auto* data = material_slot_texture(*material, slot.source, standard);
-                    const TextureData& image_data = data ? *data : empty_texture;
-                    add(image_data, material_slot_srgb(data, slot.fallback, material, standard),
-                        material_slot_fallback(slot.fallback, material, standard));
-                }
+            for_each_material_texture(material, standard,
+                                      [&](const ComposedMaterialTexture& texture) {
+                                          add(texture.image(), texture.srgb, texture.fallback);
+                                      });
         if (material->node_material) {
             for (const auto& texture : material->shader_textures)
                 add(texture.data, texture.data.srgb, {255, 255, 255, 255});
@@ -742,6 +733,9 @@ struct RenderMeshSourceKey {
     std::uint32_t material_generation = 0;
     upstream::RenderMaterialKind material_kind = upstream::RenderMaterialKind::standard;
     std::uint64_t material_build = 0;
+#if BBLITE_NODE_VARIANTS > 0
+    std::uint64_t environment_identity = 0;
+#endif
     bool operator==(const RenderMeshSourceKey&) const = default;
 };
 
@@ -755,6 +749,9 @@ struct RenderMeshSourceKeyHash {
         mix(key.material_generation);
         mix(static_cast<std::uint64_t>(key.material_kind));
         mix(key.material_build);
+#if BBLITE_NODE_VARIANTS > 0
+        mix(key.environment_identity);
+#endif
         return h;
     }
 };
@@ -762,8 +759,11 @@ struct RenderMeshSourceKeyHash {
 [[nodiscard]] inline RenderMeshSourceKey
 render_mesh_source_key(const upstream::RenderItem& item) noexcept {
     return RenderMeshSourceKey{
-        item.mesh.value,          item.mesh.generation, item.geometry,       item.material.value,
-        item.material.generation, item.material_kind,   item.material_build,
+        item.mesh.value,           item.mesh.generation, item.geometry,       item.material.value,
+        item.material.generation,  item.material_kind,   item.material_build,
+#if BBLITE_NODE_VARIANTS > 0
+        item.environment_identity,
+#endif
     };
 }
 
@@ -912,32 +912,6 @@ void sync_plan_mesh_rows(const Scene& scene, Engine& engine, const upstream::Ren
     }
 }
 
-#if BBLITE_HAS_TEXT
-/**
- * The text scene's per-frame update over the scene pass, the same on both
- * backends: the retained bindings' scene checks, the capture's frame, the
- * rebind a build since the last frame calls for, then the bindings' own
- * updates through the pass camera and extent.
- */
-template <class TextState>
-void update_scene_text(TextState& text, const Scene& scene, long frame,
-                       const PixelViewport& surface_extent, const PassCamera& pass) {
-    validate_text_scene(scene);
-    text.device->owner->capture.begin_frame(static_cast<std::uint64_t>(frame));
-    text.scene.follow(scene);
-    std::function<js::TypedArray<float>()> read_view_projection;
-    if constexpr (upstream::public_camera_matrix_caches) {
-        read_view_projection = [camera = pass.camera, aspect = pass.matrices.aspect] {
-            return upstream::get_camera_view_projection_matrix(*camera, aspect);
-        };
-    }
-    text.scene.update_for_pass(pass.camera, pass.matrices.live_view_projection,
-                               pass.matrices.aspect, static_cast<double>(surface_extent.width),
-                               static_cast<double>(surface_extent.height),
-                               std::move(read_view_projection));
-}
-#endif
-
 /** The run state one scene frame synchronizes, by reference. */
 template <class Mesh> struct SceneSyncState {
     Engine& engine;
@@ -982,8 +956,9 @@ struct SceneSyncOutcome {
  * `mark_uploaded()`, `settle_pass(outcome)` (the
  * frame's own copy of the pass, which the later steps and the encode read),
  * `stream_bone_palettes()`, `mark_capture(topology_updated)`,
- * `update_text(outcome)`,
- * `update_clustered_lights(outcome)`, `upload_billboards(outcome, delta_ms)`,
+ * `update_clustered_lights(outcome)`, `update_renderables(outcome, delta_ms)`
+ * (the billboards, sprite layers and text of the scene's own pass; the pass of
+ * a frame task updates its own),
  * `upload_splats(outcome)`, `capture_render_state()` and
  * `write_pass_blocks(outcome)`.
  */
@@ -1119,8 +1094,8 @@ SceneSyncOutcome synchronize_scene(SceneSyncState<Mesh>& sync, Backend& backend)
     // `prepareRenderTaskPass` runs the clustered updater before the
     // bindings' own updates.
     backend.update_clustered_lights(outcome);
-    backend.update_text(outcome);
-    backend.upload_billboards(outcome, renderable_delta_ms);
+    if (!scene.has_frame_passes())
+        backend.update_renderables(outcome, renderable_delta_ms);
     backend.upload_splats(outcome);
     backend.capture_render_state();
     backend.write_pass_blocks(outcome);

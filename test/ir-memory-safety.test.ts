@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
 import { compileIrSource } from "../src/ir/compile.js";
@@ -8,8 +7,9 @@ import {
     OBSERVE_CONSOLE_FLAGS,
     optionalNativeFixtureTools,
     runGeneratedProgram,
-    runNativeFixtureCompiler,
+    runHeaderFixture,
 } from "./native-fixture.js";
+import { nodeSettled } from "./language-construct-programs.js";
 
 test("IR memory safety fixture covers realm isolation, weak collections, weak engine, bounded shapes, slot recycling, coroutines and Value teardown", (t) => {
     const tools = optionalNativeFixtureTools(false);
@@ -17,28 +17,15 @@ test("IR memory safety fixture covers realm isolation, weak collections, weak en
         t.skip("Requires the Windows native fixture compiler.");
         return;
     }
-    const directory = resolve("artifacts/ir-memory-safety-check");
-    mkdirSync(directory, { recursive: true });
-    const executable = resolve(directory, "check.exe");
-    runNativeFixtureCompiler(tools, [
+    runHeaderFixture(tools, "ir-memory-safety-check", [
         "/DBBLITE_WORKERS=1",
         "/DBBLITE_OFFSCREEN_SURFACES=1",
         "/DBBLITE_SCENE_NODE_TRANSFORMS=0",
-        resolve("test/fixtures/ir-memory-safety-check.cpp"),
-        `/Fo${directory}/`,
-        `/Fe${executable}`,
+        "/DBBLITE_WEB_OBJECTS=1",
     ]);
-    const result = spawnSync(executable, {
-        encoding: "utf8",
-        timeout: 20000,
-        env: tools.environment,
-    });
-    if (result.error) throw result.error;
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout.trim(), "ok");
 });
 
-test("CPP-1 emitted globals, inline caches and lazy globals are realm-isolated and reset on realm exit", () => {
+test("emitted globals, inline caches and lazy globals are realm-isolated and reset on realm exit", () => {
     const source = `
 let count = 0;
 const items: number[] = [];
@@ -59,7 +46,7 @@ console.log(bump(dyn), items.length);
     assert.match(cpp, /bbl::ir::on_realm_exit\(\[\] \{/);
 });
 
-test("CPP-3 non-local Value arguments copy before binding to const Value& when callee mutates source storage", (t) => {
+test("non-local Value arguments copy before binding to const Value& when callee mutates source storage", (t) => {
     const source = `
 interface Holder {
     payload: unknown;
@@ -101,7 +88,78 @@ console.log(b);
     });
 });
 
-test("CPP-7 native/CMakePresets.json defines ASan+UBSan, TSan and Windows ASan presets", () => {
+for (const { program, keeps } of [
+    {
+        program: "replaced-closures",
+        keeps: "a closure keeps its captures while a call it makes replaces what holds it",
+    },
+    {
+        program: "removed-members",
+        keeps: "a loop keeps the member its body removes or replaces in the container",
+    },
+])
+    test(`${keeps}, under AddressSanitizer`, async (t) => {
+        const tools = optionalNativeFixtureTools(false);
+        if (!tools) {
+            t.skip("Requires the Windows native fixture compiler.");
+            return;
+        }
+        const fileName = resolve(`test/fixtures/memory-programs/${program}.ts`);
+        const source = readFileSync(fileName, "utf8");
+        const { stdout, uncaught } = await nodeSettled(source);
+        assert.equal(uncaught, undefined);
+        runGeneratedProgram(
+            tools,
+            `ir-memory-safety/${program}`,
+            compileIrSource(source, { fileName }).cpp,
+            {
+                flags: OBSERVE_CONSOLE_FLAGS,
+                expectedOutput: stdout,
+                asan: true,
+            },
+        );
+    });
+
+test("a terminated realm unwinds its program without running finally blocks or closing iterators", (t) => {
+    const { cpp } = compileIrSource(
+        `
+function* steps() { try { yield 1; yield 2; } finally { console.log("closed"); } }
+const custom: Iterable<number> = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { console.log("returned"); return { value: 0, done: true }; } }; } };
+const work = (): void => { console.log("work"); queueMicrotask(() => {}); console.log("ran on"); };
+function attempt(run: () => void): void { try { run(); } catch (error) { console.log("caught", error); } finally { console.log("finally"); } }
+attempt(() => { for (const _step of steps()) for (const _value of custom) work(); });
+`,
+        { fileName: "terminated-realm.ts" },
+    );
+    const tools = optionalNativeFixtureTools(false);
+    if (!tools) {
+        t.skip("Requires the Windows native fixture compiler.");
+        return;
+    }
+    // The program runs in a realm already told to end: it unwinds at the
+    // first host call that checks.
+    const main = "int main() { return bbl::ir::run(&bbl_program::entry); }";
+    assert.ok(cpp.includes(main));
+    runGeneratedProgram(
+        tools,
+        "ir-memory-safety/terminated-realm",
+        cpp.replace(
+            main,
+            `int main() {
+    const bbl::js::RealmScope realm;
+    bbl::pal::EventLoop loop;
+    loop.run([&] {
+        loop.inbox()->terminate();
+        bbl_program::entry();
+    });
+    return 0;
+}`,
+        ),
+        { expectedOutput: "work\n", flags: [...OBSERVE_CONSOLE_FLAGS] },
+    );
+});
+
+test("native/CMakePresets.json defines ASan+UBSan, TSan and Windows ASan presets", () => {
     const presets = JSON.parse(
         readFileSync(resolve("native/CMakePresets.json"), "utf8"),
     ) as {

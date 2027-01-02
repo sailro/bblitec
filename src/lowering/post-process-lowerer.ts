@@ -1,3 +1,4 @@
+import { pixelViewportResolverCpp } from "./pixel-viewport.js";
 import ts from "typescript";
 import { nativeTextureFormats } from "../native-texture-format.js";
 import {
@@ -186,27 +187,10 @@ export class PostProcessLowerer {
             );
         }
 
-        // The viewport rectangle. It is NOT the copy task's: the far edges
-        // round up here and down there, so the two cannot share a resolver.
         const { declaration: applyViewport } = this.context.functionDeclaration(
             TASK_MODULE,
             "applyViewport",
         );
-        for (const [name, expected] of [
-            ["x", "Math.floor(viewport.x * rt._width)"],
-            [
-                "y",
-                "Math.floor((1 - viewport.y - viewport.height) * rt._height)",
-            ],
-            ["w", "Math.ceil((viewport.x + viewport.width) * rt._width) - x"],
-            ["h", "Math.ceil((1 - viewport.y) * rt._height) - y"],
-        ] as const) {
-            this.context.assertExpressionShape(
-                this.context.variableInitializer(applyViewport, name),
-                expected,
-                `Post-process viewport '${name}'`,
-            );
-        }
         if (
             !this.context.hasNode(
                 applyViewport,
@@ -407,51 +391,16 @@ export class PostProcessLowerer {
         return `#pragma once
 
 #include <bblite/runtime.hpp>
+#include <bblite/units/post_process_pass.hpp>
 
 #include <cstdint>
 
 namespace bbl::upstream {
 
-/**
- * The rectangle a normalized post-process viewport covers. The type is the
- * frame graph's own; only the rounding differs from a copy task's, and that
- * difference is the pin's — the far edges round up here and down there.
- */
-PixelViewport resolve_post_process_viewport(
-    const NormalizedViewport& viewport,
-    std::uint32_t target_width,
-    std::uint32_t target_height);
-
-/** The blend an alpha mode selects, in the runtime's own factor vocabulary. */
-struct PostProcessBlend {
-    bool enabled = false;
-    BlendFactors factors{};
-};
-
-PostProcessBlend post_process_blend(std::uint32_t alpha_mode);
-
-/** The bytes a pass uploads, written by the effect's own pinned writer. */
-void write_post_process_uniforms(
-    const Engine& engine,
-    PostProcessPassOptions& task,
-    std::uint32_t output_width,
-    std::uint32_t output_height,
-    std::uint32_t source_width,
-    std::uint32_t source_height,
-    float* data);
-
-/**
- * The pin's refusals of a colourless or multisampled source, run where a
- * backend builds a pass's GPU state.
- */
-void require_post_process_source(
-    const Engine& engine,
-    const PostProcessPassOptions& pass);
-
 } // namespace bbl::upstream
 ${this.compositeDeclarations()}
 ${[...lifecycleHeaders].join("\n")}
-${sceneUbo ? `${sceneUbo.jitterHeader()}\n${sceneUbo.cacheHeader()}\n${sceneUbo.storageHeader()}\n${sceneUbo.packingHeader()}` : ""}`;
+${sceneUbo ? `${sceneUbo.jitterHeader()}\n${sceneUbo.cacheHeader()}\n${sceneUbo.storageHeader()}` : ""}`;
     }
 
     /**
@@ -538,6 +487,34 @@ void require_post_process_source(
             .join("");
     }
 
+    /** The rectangle `applyViewport` hands the pass. */
+    private viewportResolver(): string {
+        const { declaration } = this.context.functionDeclaration(
+            TASK_MODULE,
+            "applyViewport",
+        );
+        const [setViewport] = this.context.findNodes(
+            declaration,
+            (node): node is ts.CallExpression =>
+                ts.isCallExpression(node) &&
+                ts.isPropertyAccessExpression(node.expression) &&
+                node.expression.name.text === "setViewport",
+        );
+        if (!setViewport)
+            return this.context.contractError(
+                declaration,
+                "Expected the post-process viewport to set the pass's rectangle.",
+            );
+        return pixelViewportResolverCpp(this.context, {
+            cppName: "resolve_post_process_viewport",
+            scope: declaration,
+            viewport: "viewport",
+            target: "rt",
+            locals: ["x", "y", "w", "h"],
+            rectangle: setViewport.arguments.slice(0, 4),
+        });
+    }
+
     private source(effects: readonly PostProcessEffect[]): string {
         const provenance = this.context.provenance(
             TASK_MODULE,
@@ -559,27 +536,7 @@ void require_post_process_source(
 
 namespace bbl::upstream {
 
-PixelViewport resolve_post_process_viewport(
-    const NormalizedViewport& viewport,
-    std::uint32_t target_width,
-    std::uint32_t target_height) {
-    const double width = static_cast<double>(target_width);
-    const double height = static_cast<double>(target_height);
-    const std::int32_t x =
-        static_cast<std::int32_t>(std::floor(viewport.x * width));
-    const std::int32_t y = static_cast<std::int32_t>(
-        std::floor((1.0 - viewport.y - viewport.height) * height));
-    return PixelViewport{
-        x,
-        y,
-        static_cast<std::int32_t>(
-            std::ceil((viewport.x + viewport.width) * width)) -
-            x,
-        static_cast<std::int32_t>(
-            std::ceil((1.0 - viewport.y) * height)) -
-            y,
-    };
-}
+${this.viewportResolver()}
 
 PostProcessBlend post_process_blend(std::uint32_t alpha_mode) {
     switch (alpha_mode) {
@@ -622,76 +579,10 @@ ${this.uniformCases()}
 
 namespace bbl {
 
-void resolve_post_process_pass_output(
-    Engine& engine,
-    PostProcessPassOptions& pass) {
-    if (
-        pass.source.source == RenderTextureSource::render_target &&
-        pass.source.target.value >= engine.render_targets.size()) {
-        throw std::runtime_error("Post-process source is invalid.");
-    }
-    // prepareOutputTarget: the caller's target, or one made from the
-    // source's own descriptor at a single sample.
-    if (pass.target.value != invalid_handle) {
-        if (pass.target.value >= engine.render_targets.size()) {
-            throw std::runtime_error("Post-process target is invalid.");
-        }
-        pass.output_target = pass.target;
-        return;
-    }
-    if (pass.source.source != RenderTextureSource::render_target) {
-        throw std::runtime_error(
-            "A post-process pass with no target needs a render-target "
-            "source to size its own.");
-    }
-    const RenderTargetRecord& source =
-        ${recordAt("engine.render_targets", "pass.source.target")};
-    RenderTargetOptions internal;
-    internal.samples = 1u;
-    internal.has_color = true;
-    internal.has_depth = false;
-    internal.width = source.width;
-    internal.height = source.height;
-    internal.format = source.format;
-    internal.has_format = source.has_format;
-    pass.output_target = create_render_target(engine, internal);
-}
-
-TaskHandle create_post_process_task(
-    Engine& engine,
-    PostProcessTaskOptions options) {
-    if (options.passes.empty()) {
-        throw std::runtime_error("Post-process task records no pass.");
-    }
-    for (PostProcessPassOptions& pass : options.passes) {
-        resolve_post_process_pass_output(engine, pass);
-    }
-    options.output_target = options.passes.at(options.output_pass).output_target;
-    FrameTaskRecord task;
-    task.kind = FrameTaskKind::post_process;
-    task.post_process = std::move(options);
-    return append_frame_task(engine, std::move(task));
-}
-
-void update_post_process_uniforms(Engine& engine, TaskHandle handle) {
-    if (handle.value >= engine.frame_tasks.size()) {
-        throw std::runtime_error("Invalid frame task handle.");
-    }
-    FrameTaskRecord& task = ${recordAt("engine.frame_tasks", "handle")};
-    if (task.kind != FrameTaskKind::post_process) {
-        throw std::runtime_error(
-            "updateUniforms names a task that is not a post-process pass.");
-    }
-    // The pin's composite forwards to every sub-pass, and a plain effect is
-    // the same call over a list of one.
-    for (PostProcessPassOptions& pass : task.post_process.passes) {
-        pass.uniforms_dirty = true;
-    }
-}
-
 ${this.compositeFactories()}
 ${this.compositeAccessorDefinitions()}
 } // namespace bbl
+#include <bblite/detail/frame_graph_post_process_impl.inl>
 `;
     }
 
@@ -919,8 +810,12 @@ ${passes.join(",\n")},
     options.output_pass = ${composite.outputPass}u;
     options.source_tasks = std::move(inputs.source_tasks);
 ${
-    composite.taa
-        ? `    options.taa = std::make_shared<TaaPostProcessState>(
+    lines.length > 0
+        ? `    options.intermediates = {${composite.intermediates.map((_, slot) => intermediate(slot)).join(", ")}};\n`
+        : ""
+}${
+            composite.taa
+                ? `    options.taa = std::make_shared<TaaPostProcessState>(
         upstream::create_taa_post_process_state(${dvalue(composite.taa.factor)}, ${composite.taa.disableOnCameraMove}));
     upstream::initialize_taa_jitter(*options.taa, ${dvalue(composite.taa.samples)});
     FrameTaskRecord& source = ${recordAt("engine.frame_tasks", "options.source_tasks.at(0)")};
@@ -928,8 +823,8 @@ ${
         throw std::runtime_error("TAA source must retain its original render-task scene.");
     }
     if (!source.scene_uniforms) source.scene_uniforms = upstream::create_persistent_scene_uniforms();\n`
-        : ""
-}    return create_post_process_task(engine, std::move(options));
+                : ""
+        }    return create_post_process_task(engine, std::move(options));
 }`;
     }
 

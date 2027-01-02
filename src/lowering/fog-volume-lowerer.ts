@@ -1,0 +1,420 @@
+/**
+ * The volumetric fog's own functions, translated from their bodies: the
+ * check each frame makes of a volume, its transformed support, the froxels
+ * it covers, and the storage units and limits of the radiance. What a frame
+ * packs of them is the PAL's (`pal_gpu_volumetric_fog.hpp`).
+ */
+import ts from "typescript";
+import { sameSource } from "../compiler/syntax.js";
+import type { LoweringContext } from "./context.js";
+import {
+    lowerInvertMat4ToRefOrIdentityCpp,
+    lowerPinnedFunction,
+    type PinnedFunctionParameter,
+} from "./pinned-function-lowerer.js";
+import { pinnedHeader } from "./pinned-header.js";
+import type {
+    PinnedBinding,
+    PinnedNumericScope,
+} from "./pinned-numeric-lowerer.js";
+
+const volumeModule = "src/volumetric-fog/fog-volume.ts";
+const spatialModule = "src/volumetric-fog/fog-volume-spatial.ts";
+const gridModule = "src/render/volume/view-volume-grid.ts";
+const radianceModule = "src/volumetric-fog/volumetric-fog-radiance.ts";
+const environmentModule = "src/volumetric-fog/volumetric-fog-environment.ts";
+
+export const scalar = (cpp: string): PinnedBinding => ({ cpp, type: "scalar" });
+export const bool = (cpp: string): PinnedBinding => ({ cpp, type: "bool" });
+export const text = (cpp: string): PinnedBinding => ({ cpp, type: "string" });
+export const lanes = (cpp: string): PinnedBinding => ({
+    cpp,
+    type: "f64-buffer",
+});
+export const matrix = (cpp: string): PinnedBinding => ({ cpp, type: "f32" });
+
+const record = (
+    pinned: string,
+    annotation: string,
+    cppType: string,
+    mutableRecord = false,
+): PinnedFunctionParameter => ({
+    pinned,
+    cpp: pinned,
+    kind: "record",
+    annotation,
+    cppType,
+    binding: { cpp: pinned, type: "opaque" },
+    ...(mutableRecord ? { mutableRecord } : {}),
+});
+
+const VOLUME = record("volume", "FogVolume", "FogVolumeView");
+const CAMERA = record("camera", "Camera", "FogVolumeCamera");
+const GRID = record("grid", "ViewVolumeGrid", "Grid");
+const SPATIAL_ANNOTATION = "ReturnType<typeof createFogVolumeSpatial>";
+
+const nullable = (cpp: string, absentCpp: string): PinnedBinding => ({
+    ...lanes(cpp),
+    absentCpp,
+    absentValue: "null",
+});
+
+/** `FogVolume`'s members, over the lanes one record gives the bodies. */
+const volumeMembers = new Map<string, PinnedBinding>([
+    ["volume.shape", text("volume.record.shape")],
+    ["volume.space", text("volume.record.space")],
+    ["volume.enabled", bool("volume.record.enabled")],
+    ["volume.density", scalar("volume.record.density")],
+    ["volume.maxDensity", scalar("volume.record.max_density")],
+    ["volume.height", scalar("volume.record.height")],
+    ["volume.heightFalloff", scalar("volume.record.height_falloff")],
+    ["volume.edgeFade", scalar("volume.record.edge_fade")],
+    ["volume.blendMode", text("volume.record.blend_mode")],
+    ["volume.size", lanes("volume.size")],
+    ["volume.albedo", lanes("volume.albedo")],
+    [
+        "volume.distanceFade",
+        nullable(
+            "volume.record.distance_fade",
+            "!volume.record.has_distance_fade",
+        ),
+    ],
+    [
+        "volume.densitySource",
+        bool("!volume.record.density_source_name.empty()"),
+    ],
+    [
+        "volume.densityMask",
+        bool("volume.record.density_mask_texture.has_value()"),
+    ],
+    ["mask.tiling", lanes("volume.mask_tiling")],
+    ["mask.offset", lanes("volume.mask_offset")],
+    ["volume.bounds", bool("volume.record.has_bounds")],
+    ["volume.bounds.min", lanes("volume.bounds_min")],
+    ["volume.bounds.max", lanes("volume.bounds_max")],
+    ["volume.worldMatrix", matrix("volume.world")],
+    [
+        "volume.worldMatrixVersion",
+        scalar("static_cast<double>(volume.record.world_matrix_version)"),
+    ],
+]);
+
+const cameraMembers = new Map<string, PinnedBinding>([
+    ["camera.worldMatrix", matrix("camera.world")],
+    [
+        "camera.worldMatrixVersion",
+        scalar("static_cast<double>(camera.world_version)"),
+    ],
+    ["camera.ortho", bool("camera.orthographic")],
+]);
+
+/** `createFogVolumeSpatial()`'s record; both faces of each matrix are its one storage. */
+const spatialMembers = new Map<string, PinnedBinding>([
+    ["state.version", scalar("state.version")],
+    ["state.cameraVersion", scalar("state.camera_version")],
+    ["state.cameraSpace", bool("state.camera_space")],
+    ["state.shape", text("state.shape")],
+    ["state.changed", bool("state.changed")],
+    ["state.local", lanes("state.local")],
+    ["state.bounds", lanes("state.bounds")],
+    ["state.world", matrix("state.world")],
+    ["state.worldData", matrix("state.world")],
+    ["state.inverse", matrix("state.inverse")],
+    ...["minX", "minY", "minZ", "maxX", "maxY", "maxZ"].map(
+        (member): [string, PinnedBinding] => [
+            `state.${member}`,
+            scalar(
+                `state.${member.slice(0, 3)}_${member.at(-1)!.toLowerCase()}`,
+            ),
+        ],
+    ),
+]);
+
+export const gridMembers = new Map<string, PinnedBinding>([
+    ...(
+        [
+            ["targetWidth", "target_width"],
+            ["targetHeight", "target_height"],
+            ["tileSize", "tile_size"],
+            ["width", "width"],
+            ["height", "height"],
+            ["depth", "depth"],
+        ] as const
+    ).map(([pinned, cpp]): [string, PinnedBinding] => [
+        `grid.${pinned}`,
+        scalar(`static_cast<double>(grid.${cpp})`),
+    ]),
+    ["grid.nearDepth", scalar("grid.near_depth")],
+    ["grid.farDepth", scalar("grid.far_depth")],
+    [
+        "grid.depthMapping.kind",
+        text("fog_depth_mapping_name(grid.depth_mapping_kind)"),
+    ],
+    ["grid.depthMapping.offset", scalar("grid.depth_mapping_offset")],
+    ["grid.depthMapping.exponent", scalar("grid.depth_mapping_exponent")],
+]);
+
+export const call =
+    (name: string) =>
+    (args: readonly string[]): string =>
+        `${name}(${args.join(", ")})`;
+
+/** The slice a view depth falls in, with the pin's clamp and normalization. */
+function gridWriters(context: LoweringContext): string {
+    const number = (pinned: string): PinnedFunctionParameter => ({
+        pinned,
+        cpp: pinned === "min" || pinned === "max" ? `${pinned}imum` : pinned,
+        kind: "number",
+    });
+    const calls = new Map([
+        ["clamp", call("fog_depth_clamp")],
+        ["normalizeViewDepth", call("normalize_fog_view_depth")],
+    ]);
+    const templateParameters = ["typename Grid"];
+    // C++ does not see that the mapping's `switch` answers for every kind.
+    const closed = new Set<ts.Node>();
+    const statement: PinnedNumericScope["statement"] = (
+        node,
+        lowerer,
+        indent,
+    ) => {
+        if (!ts.isSwitchStatement(node) || closed.has(node)) return undefined;
+        closed.add(node);
+        return [
+            ...lowerer.statement(node, indent),
+            `${indent}throw std::logic_error("Unknown fog depth mapping.");`,
+        ];
+    };
+    return [
+        lowerPinnedFunction(
+            context,
+            gridModule,
+            "clamp",
+            [number("value"), number("min"), number("max")],
+            { cppName: "fog_depth_clamp", returns: "double", inline: true },
+        ),
+        ...(
+            [
+                ["normalizeViewDepth", "normalize_fog_view_depth"],
+                ["viewDepthToVolumeSlice", "fog_view_depth_to_slice"],
+            ] as const
+        ).map(([pinned, cppName]) =>
+            lowerPinnedFunction(
+                context,
+                gridModule,
+                pinned,
+                [GRID, number("viewDepth")],
+                {
+                    cppName,
+                    returns: "double",
+                    templateParameters,
+                    memberBindings: gridMembers,
+                    calls,
+                    statement,
+                },
+            ),
+        ),
+    ].join("\n\n");
+}
+
+/** `validateFogVolume`: a native mask holds a 3D texture by construction (`create_fog_volume`). */
+function volumeCheck(context: LoweringContext): string {
+    return lowerPinnedFunction(
+        context,
+        volumeModule,
+        "validateFogVolume",
+        [VOLUME],
+        {
+            cppName: "validate_fog_volume",
+            returns: "void",
+            inline: true,
+            memberBindings: volumeMembers,
+            expression: (node) =>
+                sameSource(node, 'mask.texture?.texture?.dimension !== "3d"')
+                    ? "false"
+                    : undefined,
+        },
+    );
+}
+
+function spatialWriters(context: LoweringContext): string {
+    const state = record("state", SPATIAL_ANNOTATION, "FogVolumeSpatial", true);
+    return [
+        lowerInvertMat4ToRefOrIdentityCpp(context, {
+            cppName: "invert_mat4_to_ref_or_identity",
+            fixedInput: true,
+        }),
+        lowerPinnedFunction(
+            context,
+            spatialModule,
+            "updateFogVolumeSpatial",
+            [VOLUME, CAMERA, state],
+            {
+                cppName: "update_fog_volume_spatial",
+                returns: "void",
+                inline: true,
+                memberBindings: new Map([
+                    ...volumeMembers,
+                    ...cameraMembers,
+                    ...spatialMembers,
+                ]),
+                calls: new Map([
+                    ["multiplyMat4IntoBuffer", call("mat4_multiply_into")],
+                    [
+                        "invertMat4ToRefOrIdentity",
+                        call("invert_mat4_to_ref_or_identity"),
+                    ],
+                ]),
+                expression: (node) =>
+                    sameSource(node, "state.camera !== camera")
+                        ? "(state.camera != camera.identity)"
+                        : undefined,
+                statement: (node, _lowerer, indent) =>
+                    ts.isExpressionStatement(node) &&
+                    sameSource(node.expression, "state.camera = camera")
+                        ? [`${indent}state.camera = camera.identity;`]
+                        : undefined,
+            },
+        ),
+        lowerPinnedFunction(
+            context,
+            spatialModule,
+            "projectFogVolume",
+            [
+                state,
+                CAMERA,
+                GRID,
+                { pinned: "radial", cpp: "radial", kind: "boolean" },
+                { pinned: "range", cpp: "range", kind: "number" },
+            ],
+            {
+                cppName: "project_fog_volume",
+                returns: "bool",
+                templateParameters: ["typename Grid"],
+                memberBindings: new Map([
+                    ...cameraMembers,
+                    ...spatialMembers,
+                    ...gridMembers,
+                ]),
+                matrixCalls: new Set([
+                    "getViewProjectionMatrix",
+                    "getViewMatrix",
+                ]),
+                calls: new Map([
+                    ["getEffectiveAspectRatio", () => "0.0"],
+                    ["getViewProjectionMatrix", () => "camera.view_projection"],
+                    ["getViewMatrix", () => "camera.view"],
+                    ["viewDepthToVolumeSlice", call("fog_view_depth_to_slice")],
+                ]),
+            },
+        ),
+    ].join("\n\n");
+}
+
+/**
+ * The radiance units of the stored volume, with the limits the pin refuses
+ * beyond, and the environment's phase bands. The PAL always hands the light's
+ * colour, black without a light. The ray-distance profile's own check follows
+ * from those limits.
+ */
+function radianceWriters(context: LoweringContext): string {
+    const parameter = (
+        pinned: string,
+        kind: "number" | "boolean" = "number",
+    ): PinnedFunctionParameter => ({ pinned, cpp: pinned, kind });
+    const rgb = (
+        pinned: string,
+        annotation = "OpticalRgb",
+    ): PinnedFunctionParameter => ({
+        pinned,
+        cpp: pinned,
+        kind: "numberList",
+        annotation,
+        cppType: "std::array<double, 3>",
+    });
+    const calls = new Map([
+        ["volumetricFogPhaseMaximum", call("volumetric_fog_phase_maximum")],
+    ]);
+    const writer = (
+        module: string,
+        pinned: string,
+        cppName: string,
+        parameters: readonly PinnedFunctionParameter[],
+    ): string =>
+        lowerPinnedFunction(context, module, pinned, parameters, {
+            cppName,
+            returns: "double",
+            inline: true,
+            calls,
+            memberBindings: new Map([
+                ["Math.PI", scalar("std::numbers::pi")],
+                [
+                    "sunColor?.[channel]",
+                    scalar("sunColor[static_cast<std::size_t>(channel)]"),
+                ],
+            ]),
+        });
+    return [
+        writer(
+            radianceModule,
+            "volumetricFogPhaseMaximum",
+            "volumetric_fog_phase_maximum",
+            [parameter("anisotropy")],
+        ),
+        writer(
+            radianceModule,
+            "volumetricFogRadianceScale",
+            "volumetric_fog_radiance_scale",
+            [
+                parameter("maxDensity"),
+                parameter("range"),
+                rgb("albedo"),
+                rgb("ambient"),
+                rgb("sunColor", "OpticalRgb | null"),
+                parameter("sunIntensity"),
+                parameter("anisotropy"),
+                parameter("phaseFree", "boolean"),
+                parameter("radial", "boolean"),
+                rgb("integratedAmbient"),
+            ],
+        ),
+        writer(environmentModule, "phaseBand1", "fog_env_phase_band1", [
+            parameter("g"),
+            parameter("g2"),
+        ]),
+        writer(environmentModule, "phaseBand2", "fog_env_phase_band2", [
+            parameter("g2"),
+        ]),
+    ].join("\n\n");
+}
+
+/** The generated header of a scene that reaches volumetric fog. */
+export function fogVolumeHeader(context: LoweringContext): string {
+    return pinnedHeader(
+        [
+            "<bblite/js_data.hpp>",
+            "<bblite/runtime.hpp>",
+            "<bblite/units/fog_volume.hpp>",
+            "<bblite/upstream/pinned_matrix.hpp>",
+            "<bblite/upstream/pinned_world_transform.hpp>",
+            "",
+            "<algorithm>",
+            "<array>",
+            "<cmath>",
+            "<cstdint>",
+            "<limits>",
+            "<numbers>",
+            "<stdexcept>",
+            "<string>",
+            "<string_view>",
+        ],
+        `${gridWriters(context)}
+
+${volumeCheck(context)}
+
+${spatialWriters(context)}
+
+${radianceWriters(context)}
+`,
+    );
+}

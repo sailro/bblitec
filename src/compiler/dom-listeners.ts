@@ -75,9 +75,12 @@ const pageLifecycleNames = new Set(["beforeunload", "pagehide"]);
  * input:dom, and whether its listeners need a Document or Window target.
  */
 const DOM_LISTENER_FAMILIES = {
+    // StorageEvent adds its key, values and storageArea, the realm's
+    // `localStorage`: another document shares no session's area.
     storage: {
         names: new Set(["storage"]),
         event: { cppType: "const bbl::PlatformStorageEvent&", baseView: true },
+        feature: "storage:local",
     },
     keyboard: {
         names: new Set(["keydown", "keyup"]),
@@ -174,7 +177,7 @@ export function domListenerEventCpp(family: DomListenerFamily): string {
 /**
  * A listener's native addition to a family (`bbl::on_dom_<family>`):
  * `prefix` its engine, target and type, then its identity, its callback,
- * its options and, under a signal, its lease (`listenerAddition`).
+ * and its options.
  */
 export function domListenerOnCpp(
     family: DomListenerFamily,
@@ -182,11 +185,10 @@ export function domListenerOnCpp(
     identity: string,
     listener: string,
     options: Pick<ListenerOptions, "capture" | "once" | "passive">,
-    lease = "",
 ): string {
     return (
         `bbl::on_dom_${family}(${prefix}, ${identity}, ${listener}, ` +
-        `${options.capture}, ${options.once}, ${options.passive}${lease})`
+        `${options.capture}, ${options.once}, ${options.passive})`
     );
 }
 

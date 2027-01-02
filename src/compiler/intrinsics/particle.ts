@@ -1,5 +1,5 @@
 import { writable } from "../writable.js";
-import type { LoweringServices } from "../lowering-services.js";
+import type { ReachServices } from "../reach-services.js";
 // The node-particle family records graph builds and source lifecycle calls.
 // Frozen systems execute the pin during generation, preserving V8-dependent
 // random sequences. Live pure-2D bindings and provider-backed systems lower
@@ -28,7 +28,10 @@ import type {
     NodeParticleManifest,
     PixelsTextureSource,
 } from "../types.js";
-import type { NodeParticleSprite2DRequest } from "../../pinned-node-particle.js";
+import {
+    type NodeParticleSprite2DRequest,
+    settledParticleSystems,
+} from "../../pinned-node-particle.js";
 // The pin's own bridge defaults, read from the one table
 // `node-particle-lowerer.ts` asserts against the pinned declarations —
 // so the values resolved here cannot drift from the pin unseen.
@@ -49,14 +52,7 @@ interface ParticleIntrinsicContext
         ObjectValidationContext,
         PositiveIntegerContext,
         StaticBooleanContext,
-        Pick<
-            LoweringServices,
-            | "sceneManifest"
-            | "compileStaticString"
-            | "objectProperty"
-            | "emit"
-            | "allocateTemporaryCppName"
-        > {}
+        Pick<ReachServices, "sceneManifest"> {}
 
 /** The options a node-particle build takes. */
 export const PARTICLE_BUILD_OPTIONS: readonly string[] = [
@@ -356,12 +352,13 @@ export type ParticleSprite2DOptions = Omit<
 
 /**
  * `registerNodeParticleSet2D` (`exact`: `...WithBlendModes`): one binding
- * per set. A set the scene never stepped or froze is live: the pin's
+ * per set. A system the scene never stepped or froze is live: the pin's
  * registrar animates it every frame from the renderer's hook, and the
  * lowering simulates it natively from the graph
  * (`src/lowering/node-particle-live-lowerer.ts`), its random draws the
- * pinned generator's. Its request index, which the native binding names
- * (`particleSprite2DCpp`).
+ * pinned generator's. The set is `live` when it, or a system pushed into
+ * it, is one; the bake tells its systems apart. Its request index, which
+ * the native binding names (`particleSprite2DCpp`).
  */
 export function recordParticleSprite2D(
     context: ParticleBakeContext,
@@ -382,18 +379,29 @@ export function recordParticleSprite2D(
             "This node-particle set already has a pure-2D " +
                 "binding; the bake carries one state per system.",
         );
+    const settled = settledParticleSystems(program);
+    const untouched = !settled.some((entry) => entry.set === set);
     const live =
-        !program.steps.some((step) => "set" in step && step.set === set) &&
-        !program.billboards.some((frozen) => frozen.set === set);
+        untouched ||
+        program.steps.some(
+            (step) =>
+                step.op === "push-system" &&
+                step.set === set &&
+                !settled.some(
+                    (entry) =>
+                        entry.set === step.fromSet &&
+                        entry.system === step.fromSystem,
+                ),
+        );
     const sheet = program.buffers.some(
         (buffer) => buffer.set === set && buffer.sheet,
     );
-    if (live && sheet)
+    if (untouched && sheet)
         context.fail(
             node,
             "A scene-supplied particle sprite sheet requires a frozen system; live sprite-sheet simulation is not lowered.",
         );
-    if (live && program.buffers.some((buffer) => buffer.set === set))
+    if (untouched && program.buffers.some((buffer) => buffer.set === set))
         context.fail(
             node,
             "A frozen particle buffer read cannot be combined with live particle simulation.",
@@ -421,7 +429,7 @@ export function particleSprite2DCpp(
 }
 
 /**
- * `bridge.originPx[axis] = value` on bridge `bridge` of a live pure-2D
+ * `bridge.originPx[axis] = value` on bridge `bridge` of a pure-2D
  * binding's request: the mapping the generated registrar's per-frame sync
  * reads, which upstream keeps as a mutable pair on the bridge record.
  */
@@ -434,14 +442,14 @@ export function particleSprite2DOriginCpp(
     return `bbl::upstream::set_node_particle_2d_origin(${request}, ${bridge}, ${axis}, ${value})`;
 }
 
-/** Why a live binding's bridge read, or its origin store (`particleSprite2DOriginCpp`), refuses. */
+/** Why a pure-2D binding's bridge read, or its origin store (`particleSprite2DOriginCpp`), refuses. */
 export const PARTICLE_2D_BRIDGE_REFUSALS = {
     index: "A pure-2D binding's bridges are indexed by a static non-negative integer.",
     operator: "A bridge origin takes a plain assignment.",
     axis: "A bridge origin has two components, indexed 0 and 1.",
 } as const;
 
-/** `bridge.system.buffer.alive` on a live pure-2D binding's bridge: the simulated count the generated registrar keeps. */
+/** `bridge.system.buffer.alive` on a pure-2D binding's bridge: the simulated count the generated registrar keeps. */
 export function particleSprite2DAliveCpp(
     request: number,
     bridge: number,

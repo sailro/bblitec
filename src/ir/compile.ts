@@ -52,7 +52,10 @@ import {
     type EngineEmission,
     type EngineEmissionOptions,
 } from "./emit-engine.js";
-import { STORE_SPELLING_KIND } from "./engine-dispatch.js";
+import {
+    installEngineReadsCpp,
+    STORE_SPELLING_KIND,
+} from "./engine-dispatch.js";
 import { engineReach, type EngineReach } from "./engine-reach.js";
 import { bakeBrowserTextureCalls } from "./browser-textures.js";
 import { specializeGenerics } from "./specialize.js";
@@ -65,14 +68,20 @@ import { spellRestTuples } from "./rest-tuples.js";
 import { spellPromises } from "./settled-promises.js";
 import { callLiteralMembers } from "./literal-accessors.js";
 import { spellLiteralProxies } from "./literal-proxies.js";
-import { mergeDefinedProperties } from "./defined-properties.js";
-import { foldThinInstanceUploads } from "./thin-instance-uploads.js";
+import {
+    mergeDefinedProperties,
+    propertyWrites,
+} from "./defined-properties.js";
+import { spellEmptyMarkupTests } from "./empty-markup.js";
+import { replaceHostProperties } from "./host-properties.js";
+import { refuseSceneListWrites } from "./scene-lists.js";
 import { bakeCanvasReadbackCalls } from "./canvas-readbacks.js";
 import {
     engineCallName,
     engineStage,
     irPrimaryCanvasContext,
     irReactionOrderContext,
+    withLiteralWrites,
     type EngineFacts,
     type IrEntryOptions,
 } from "./engine.js";
@@ -87,13 +96,13 @@ import {
     type IrRefusal,
     type RecordedRefusal,
 } from "./refusal.js";
-import { buildStorageFlow } from "./storage-flow.js";
+import { buildStorageFlow, programFlow } from "./storage-flow.js";
 import { analyzeStorage } from "./storage.js";
 import { validatePickInputs } from "./pick-discard.js";
 import { registerSourceFiles } from "./shader-builders.js";
 
 /** An entry through the IR pipeline before spelling: its program, storage, and result parts. */
-export interface IrCompilation {
+interface IrCompilation {
     readonly ir: IrProgram;
     readonly facts: EngineFacts;
     readonly storage: IrStorage;
@@ -115,23 +124,11 @@ export interface IrCompilation {
     readonly materialFunctions: string;
 }
 
-/**
- * Lowers an entry through the IR pipeline up to spelling: the checked
- * program to IR, what generation knows of the browser host and the
- * engine folded in, the engine reach recorded, storage decided for the
- * whole program.
- */
-export function lowerIrSource(
-    source: string,
-    options: CompileOptions = {},
-): IrCompilation {
-    return lowerIrProgram(irCompilerProgram(source, options), options);
-}
-
 /** The entry's program lowered to IR by the frontend. */
 function frontendProgram(
     compiler: CompilerProgram,
     options: CompileOptions,
+    workers?: WorkerCompilation,
 ): IrProgram {
     return lowerProgram(
         compiler.program,
@@ -140,10 +137,16 @@ function frontendProgram(
         options.hostPage?.hostUi,
         compiler.startupFiles,
         pageLoaderOf(compiler, options),
+        workers?.namespace !== undefined,
     );
 }
 
-/** {@link lowerIrSource} of a checked program; in a worker application, with its `workers`. */
+/**
+ * Lowers a checked entry through the IR pipeline up to spelling: the
+ * program to IR, what generation knows of the browser host and the engine
+ * folded in, the engine reach recorded, storage decided for the whole
+ * program. In a worker application, with its `workers`.
+ */
 function lowerIrProgram(
     compiler: CompilerProgram,
     options: CompileOptions,
@@ -152,7 +155,7 @@ function lowerIrProgram(
     return withRuntimeLocation((runtimeLocation) =>
         lowerIr(
             compiler,
-            frontendProgram(compiler, options),
+            frontendProgram(compiler, options, workers),
             options,
             runtimeLocation,
             workers,
@@ -202,6 +205,22 @@ function entryFileName(options: CompileOptions): string {
     return options.fileName ?? "input.ts";
 }
 
+/** Gives literals what the program reads through a proxy, a definition or a getter. */
+function rewriteLiterals(ir: IrProgram, checker: ts.TypeChecker): void {
+    const flow = programFlow(ir, checker);
+    // A proxy written as a literal is one nothing writes: the writes stay those of before.
+    const written = propertyWrites(ir, flow);
+    const rewritten = [
+        spellLiteralProxies(ir, checker, flow),
+        mergeDefinedProperties(ir, written),
+    ].includes(true);
+    callLiteralMembers(
+        ir,
+        checker,
+        rewritten ? programFlow(ir, checker) : flow,
+    );
+}
+
 /** The stages after the frontend, over its IR. */
 function lowerIr(
     { program, checker, sourceFile, localFiles }: CompilerProgram,
@@ -218,9 +237,7 @@ function lowerIr(
     loopOverEntries(ir, checker);
     fillDictionaries(ir, checker);
     createCallbacks(ir, checker);
-    spellLiteralProxies(ir, checker);
-    mergeDefinedProperties(ir, checker);
-    callLiteralMembers(ir, checker);
+    rewriteLiterals(ir, checker);
     const fileName = entryFileName(options);
     const resolved: IrEntryOptions = {
         ...entryOptions(options, fileName),
@@ -231,8 +248,6 @@ function lowerIr(
     const bakedTextures = refusalOrigin("engine", () =>
         bakeBrowserTextureCalls(ir, checker, fileName),
     );
-    // An application's thin-instance upload helper, the pin's upload.
-    foldThinInstanceUploads(ir, checker);
     // What generation knows of the browser host and the engine.
     const facts = refusalOrigin("engine", () =>
         engineStage(
@@ -267,6 +282,9 @@ function lowerIr(
             bakedReadbacks,
         ),
     );
+    refusalOrigin("browser", () => replaceHostProperties(ir, checker));
+    refusalOrigin("engine", () => refuseSceneListWrites(ir));
+    spellEmptyMarkupTests(ir, checker);
     spellPromises(ir, checker);
     const flow = buildStorageFlow(ir, checker);
     refusalOrigin("engine", () =>
@@ -352,13 +370,21 @@ export function compileIrSource(
     refusals: "throw" | "collect" = "throw",
 ): CompileResult {
     const compiler = irCompilerProgram(source, options);
+    const compile = (
+        frontend: CompilerProgram,
+        own: CompileOptions,
+        workers?: WorkerCompilation,
+    ) =>
+        withLiteralWrites(() =>
+            compileIrProgram(frontend, own, refusals, workers),
+        );
     // A worker application: the entry's program and each worker module's,
     // each its own realm (`compileWorkerApplication`).
     if (usesWorkers(compiler))
         return compileWorkerApplication(
             compiler,
             (frontend, workers) =>
-                compileIrProgram(
+                compile(
                     frontend,
                     frontend === compiler
                         ? options
@@ -366,12 +392,11 @@ export function compileIrSource(
                               options,
                               frontend.sourceFile.fileName,
                           ),
-                    refusals,
                     workers,
                 ),
             (node, message) => refuse(node, message),
         );
-    return compileIrProgram(compiler, options, refusals);
+    return compile(compiler, options);
 }
 
 /** A worker module's options: the application's, its own file, no host page. */
@@ -396,7 +421,7 @@ function compileIrProgram(
     const reached: { ir?: IrProgram } = {};
     const collected = withRuntimeLocation((runtimeLocation) =>
         collectRefusals(() => {
-            reached.ir = frontendProgram(compiler, options);
+            reached.ir = frontendProgram(compiler, options, workers);
             return compileLowered(
                 lowerIr(
                     compiler,
@@ -427,6 +452,9 @@ function compileLowered(lowered: IrCompilation): CompileResult {
         );
     const result = projectCompileResult({
         ...lowered.parts,
+        ...(lowered.facts.canvasReadyGate
+            ? { canvasReadyGate: true as const }
+            : {}),
         render: (features) => {
             const emitted = emitProgramUnits(
                 lowered.ir,
@@ -626,9 +654,16 @@ function engineProgram(
         keyedStores: lowered.reach.keyedStores,
         heldResults: lowered.reach.heldResults,
         shaderViewDerivations: lowered.reach.shaderViewDerivations,
+        heldViewDefinitions: lowered.reach.heldViewDefinitions,
         flatMarkup: (store) => {
             const spelling = lowered.reach.storeSpellings.get(store);
             return spelling?.kind === STORE_SPELLING_KIND.loweredFlat
+                ? spelling
+                : undefined;
+        },
+        foldedRead: (read) => {
+            const spelling = lowered.reach.storeSpellings.get(read);
+            return spelling?.kind === STORE_SPELLING_KIND.foldedRead
                 ? spelling
                 : undefined;
         },
@@ -774,6 +809,7 @@ function engineProgram(
                               lowered.reach.hostUi,
                               entry,
                               lowered.facts.engineLocal !== undefined,
+                              documentUrlCpp(window),
                           ),
                           waitForCanvasReady: lowered.facts.canvasReadyGate,
                           windowOptions: engineOptionsCpp(
@@ -821,11 +857,12 @@ function realmBody(
     document: readonly string[],
     entry: string,
     hasEngine: boolean,
+    documentUrl: string,
 ): string {
     return [
         // The renderer feature belongs to the whole binary, including worker modules.
         ...(hasEngine ? ["        realm.loop().await_engine_clock();"] : []),
-        "        static_cast<void>(bbl::ir::install_engine_object_reads(bbl::pal::window_document_engine()));",
+        `        static_cast<void>(${installEngineReadsCpp("bbl::pal::window_document_engine()", documentUrl)});`,
         ...document.map((line) => `        ${line}`),
         ...(document.length > 0
             ? [`        ${UPDATE_WINDOW_DOCUMENT_CPP}`]

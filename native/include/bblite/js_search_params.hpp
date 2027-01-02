@@ -135,18 +135,8 @@ inline std::string encode_uri_component(std::string_view input) {
     return uri_detail::encode(input, {});
 }
 
-/** `encodeURI`: as the component encoding, but URI reserved characters and '#' stay. */
-inline std::string encode_uri(std::string_view input) {
-    return uri_detail::encode(input, uri_detail::reserved);
-}
-
 inline std::string decode_uri_component(std::string_view input) {
     return uri_detail::decode(input, {});
-}
-
-/** `decodeURI`: escapes of URI reserved characters and '#' remain escaped. */
-inline std::string decode_uri(std::string_view input) {
-    return uri_detail::decode(input, uri_detail::reserved);
 }
 
 /** RFC 4648 base64 of `bytes`, padded. */
@@ -183,8 +173,8 @@ inline std::string string_to_base64(const std::string& input) {
 /** Forgiving-base64 decode into raw bytes, or an InvalidCharacterError. */
 inline std::vector<std::uint8_t> base64_to_bytes(std::string_view input) {
     const auto invalid = [] {
-        return NamedError("InvalidCharacterError",
-                          "The string to be decoded is not correctly encoded.");
+        return make_dom_exception("The string to be decoded is not correctly encoded.",
+                                  "InvalidCharacterError");
     };
     std::string data;
     data.reserve(input.size());
@@ -394,24 +384,4 @@ private:
     }
 };
 
-/** A URLSearchParams iterator: an index into the list as it is at each step. */
-template <typename Yield, MapPart Part> struct SearchParamsCursor {
-    SearchParams params;
-    std::size_t index = 0;
-    Nullable<Yield> operator()() {
-        const auto* entry = params.entry_at(index);
-        if (!entry)
-            return {};
-        ++index;
-        return map_part_yielded<Yield, Part>(entry->first, entry->second);
-    }
-    void gc_trace(const TraceVisitor& visitor) const { visitor(params); }
-};
-
-template <typename Yield, MapPart Part>
-[[nodiscard]] Iterator<Yield> search_params_iterator(const SearchParams& params) {
-    if (!params)
-        throw std::runtime_error("URLSearchParams receiver is absent.");
-    return Iterator<Yield>(SearchParamsCursor<Yield, Part>{params, 0});
-}
 } // namespace bbl::js

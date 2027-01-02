@@ -17,11 +17,13 @@
 #include <optional>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 
 // The backend-neutral scissor clamp all RmlUi consumers share.
 #include "pal_gpu_common.hpp"
 #include "pal_gpu_frame.hpp"
 #include "pal_gpu_ui.hpp"
+#include "pal_gpu_ui_overlay.hpp"
 #include "pal_dawn_shared.hpp"
 #include "pal_dawn_ui_backdrop.hpp"
 #include "pal_dawn_ui_filter.hpp"
@@ -87,6 +89,7 @@ struct SpriteUiDawnResources {
     std::unordered_map<std::uint64_t, UiCachedTexture<SpriteUiDawnTexture>> textures;
     std::uint64_t vertex_capacity = 0;
     std::uint64_t index_capacity = 0;
+    UiUploadedGeometry geometry;
 };
 
 /** The single-sample texture pipeline in the target's format. */
@@ -313,17 +316,20 @@ inline void ensure_sprite_ui_dawn_layer(DawnDevice& state, SpriteUiDawnResources
     }
 }
 
-inline void ensure_sprite_ui_dawn_buffer(WGPUDevice device, WGPUBuffer& buffer,
+/** Fits `buffer` to `required` bytes; true when it was replaced, and holds nothing yet. */
+inline bool ensure_sprite_ui_dawn_buffer(WGPUDevice device, WGPUBuffer& buffer,
                                          std::uint64_t& capacity, std::uint64_t required,
                                          WGPUBufferUsage usage) {
     if (buffer && capacity >= required)
-        return;
+        return false;
+    // The caller's slot is empty while its replacement is created, which can throw.
     if (buffer)
-        wgpuBufferRelease(buffer);
+        wgpuBufferRelease(std::exchange(buffer, nullptr));
     capacity = std::max<std::uint64_t>(4096, capacity);
     while (capacity < required)
         capacity *= 2;
     buffer = create_sprite_ui_dawn_buffer(device, usage, capacity);
+    return true;
 }
 
 /**
@@ -363,12 +369,15 @@ inline void render_sprite_ui_dawn_frame(DawnDevice& state, WGPUCommandEncoder en
     // geometry uploads verbatim -- no per-frame copy on this side.
     const std::uint64_t vertex_bytes = frame.vertices.size() * sizeof(UiRenderVertex);
     const std::uint64_t index_bytes = frame.indices.size() * sizeof(std::uint32_t);
-    ensure_sprite_ui_dawn_buffer(state.device, ui.vertices, ui.vertex_capacity, vertex_bytes,
-                                 WGPUBufferUsage_Vertex);
-    ensure_sprite_ui_dawn_buffer(state.device, ui.indices, ui.index_capacity, index_bytes,
-                                 WGPUBufferUsage_Index);
-    DawnGpuDevice{state.queue}.write_buffer(ui.vertices, 0, frame.vertices.data(), vertex_bytes);
-    DawnGpuDevice{state.queue}.write_buffer(ui.indices, 0, frame.indices.data(), index_bytes);
+    const bool vertices_replaced = ensure_sprite_ui_dawn_buffer(
+        state.device, ui.vertices, ui.vertex_capacity, vertex_bytes, WGPUBufferUsage_Vertex);
+    const bool indices_replaced = ensure_sprite_ui_dawn_buffer(
+        state.device, ui.indices, ui.index_capacity, index_bytes, WGPUBufferUsage_Index);
+    if (ui.geometry.advance(frame, vertices_replaced || indices_replaced)) {
+        DawnGpuDevice{state.queue}.write_buffer(ui.vertices, 0, frame.vertices.data(),
+                                                vertex_bytes);
+        DawnGpuDevice{state.queue}.write_buffer(ui.indices, 0, frame.indices.data(), index_bytes);
+    }
     const std::array<float, 4> screen{static_cast<float>(frame.width),
                                       static_cast<float>(frame.height), 0, 0};
     DawnGpuDevice{state.queue}.write_buffer(ui.screen, 0, screen.data(), sizeof(screen));

@@ -9,7 +9,7 @@ import {
 } from "./pinned-numeric-lowerer.js";
 import { recordAt } from "../compiler/record-access.js";
 import { retainedMeshResizeWrappers } from "./mesh-cpu-streams.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../compiler/syntax.js";
 
 const module = "src/mesh/mesh-factories.ts";
 
@@ -108,18 +108,7 @@ ${refCount("retain")}
 static bool release_mesh_geometry_owner(ModelGeometry& geometry) {
 ${refCount("release")}
 }
-${ownInvalidation}// CPU attributes/bounds are retained by upload_mesh_geometry_data. Native GPU
-// generations own submitted buffers until topology rematching releases them.
-// retainMeshGeometry rewrites boundMin/boundMax from the new positions,
-// present when they fold a finite box.
-static void retain_replacement_geometry_bounds(Engine& engine, MeshHandle mesh, bool has_bounds) {
-    auto& record=${recordAt("engine.meshes", "mesh")};
-    record.has_bounds=has_bounds;
-    record.bounds_min_override={};
-    record.bounds_max_override={};
-    record.cpu_streams.reset();
-}
-// ${context.provenance(module, "resizeMeshGeometry")}
+${ownInvalidation}// ${context.provenance(module, "resizeMeshGeometry")}
 void resize_mesh_geometry(Engine& engine, MeshHandle mesh, ${parameters}) {
 ${lower("resizeMeshGeometry")}
 }
@@ -276,11 +265,8 @@ function lowerMeshFactoryFunction(
             return undefined;
         },
         statement(node, lowerer, indent) {
-            if (
-                ts.isVariableStatement(node) &&
-                node.declarationList.declarations.length === 1
-            ) {
-                const declaration = node.declarationList.declarations[0]!;
+            const declaration = soleDeclaration(node);
+            if (declaration) {
                 if (
                     !ts.isIdentifier(declaration.name) ||
                     !declaration.initializer

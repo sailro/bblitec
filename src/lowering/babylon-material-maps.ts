@@ -2,7 +2,7 @@ import ts from "typescript";
 import { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import { memberElement, type PinnedBinding } from "./pinned-numeric-lowerer.js";
-import { soleBindingName } from "../compiler/syntax.js";
+import { soleBindingName, soleDeclaration } from "../compiler/syntax.js";
 
 /** JSON map entries retain the pin's iteration order and replacement semantics. */
 export function lowerBabylonMaterialMaps(context: LoweringContext): string {
@@ -42,23 +42,22 @@ export function lowerBabylonMaterialMaps(context: LoweringContext): string {
     const materialStatements = materialLoop.statement.statements;
     const first = materialStatements[0],
         last = materialStatements.at(-1);
+    const created = soleDeclaration(first);
     if (
         !first ||
-        !ts.isVariableStatement(first) ||
-        first.declarationList.declarations.length !== 1 ||
         !last ||
         !ts.isExpressionStatement(last) ||
         !ts.isCallExpression(last.expression) ||
         !context.expressionMatchesShape(
             last.expression.expression,
             "materialMap.set",
-        )
+        ) ||
+        !created
     )
         context.contractError(
             materialLoop,
             "Expected material creation, hydration and map publication.",
         );
-    const created = first.declarationList.declarations[0]!;
     if (
         !ts.isIdentifier(created.name) ||
         !created.initializer ||

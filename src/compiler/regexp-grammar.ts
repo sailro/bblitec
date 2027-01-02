@@ -9,7 +9,6 @@ type RegExpToken =
     | { readonly kind: "class" }
     | {
           readonly kind: "open";
-          readonly capturing: boolean;
           /** A negative lookaround: its captures never participate. */
           readonly negative: boolean;
       }
@@ -43,7 +42,6 @@ function scanRegExpSource(
             const head = pattern.slice(index + 1, index + 4);
             visit({
                 kind: "open",
-                capturing: !head.startsWith("?") || /^\?<[^=!]/.test(head),
                 negative: head.startsWith("?!") || head.startsWith("?<!"),
             });
         } else if (character === ")") {

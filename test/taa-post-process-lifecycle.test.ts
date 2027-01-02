@@ -360,7 +360,7 @@ test("TAA lifecycle consumes changed pinned reset arithmetic and refuses new dev
                     "blend.record(); unknownDeviceOperation();",
                 ),
             ),
-        /TAA record resource prefix changed/,
+        /TAA record resource prefix statement 5 changed/,
     );
     assert.throws(
         () =>

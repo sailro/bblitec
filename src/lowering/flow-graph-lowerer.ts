@@ -261,6 +261,7 @@ type Val =
           env: FgEnv;
           file: ts.SourceFile;
           module: string;
+          thisValue: Val | undefined;
       }
     | {
           k: "function";
@@ -1453,6 +1454,7 @@ class Interpreter implements ValueModel<Val, Binding> {
             env: frame.env,
             file: frame.file,
             module: frame.module,
+            thisValue: frame.thisValue,
         };
     }
 
@@ -1464,6 +1466,7 @@ class Interpreter implements ValueModel<Val, Binding> {
                 env: value.env,
                 file: value.file,
                 module: value.module,
+                thisValue: value.thisValue,
             };
         }
         if (value.k === "function") {
@@ -1818,7 +1821,6 @@ class Interpreter implements ValueModel<Val, Binding> {
         method: string,
         args: () => Val[],
         node: ts.CallExpression,
-        frame: Frame<Val, Binding>,
     ): Val | undefined {
         if (owner.k === "opaque" && owner.tag === "math") {
             return this.mathCall(method, args(), node);
@@ -1873,17 +1875,10 @@ class Interpreter implements ValueModel<Val, Binding> {
                 method,
                 args(),
                 node,
-                frame,
             );
         }
         if (owner.k === "array") {
-            return this.arrayMethod(
-                owner.elements,
-                method,
-                args(),
-                node,
-                frame,
-            );
+            return this.arrayMethod(owner.elements, method, args(), node);
         }
         if (owner.k === "record") {
             const member = owner.members.get(method);
@@ -1919,14 +1914,12 @@ class Interpreter implements ValueModel<Val, Binding> {
         method: string,
         args: Val[],
         node: ts.CallExpression,
-        frame: Frame<Val, Binding>,
     ): Val {
         const predicate = (element: Val, index: number): boolean => {
             const result = this.evaluator.invoke(
                 args[0]!,
                 [element, staticNumber(index)],
                 node,
-                frame,
                 method,
             );
             const known = this.evaluator.truthiness(result, node);
@@ -1960,7 +1953,6 @@ class Interpreter implements ValueModel<Val, Binding> {
                         args[0]!,
                         [element, staticNumber(index)],
                         node,
-                        frame,
                         method,
                     ),
                 );
@@ -2616,12 +2608,6 @@ struct FlowGraphPointerEvent {
     double controller_index = ${controllerIndex};
 };
 
-/** What a graph's accessors resolve against: the engine and its asset. */
-struct FlowGraphHost {
-    Engine& engine;
-    AssetHandle asset;
-};
-
 /**
  * One attached graph (the pin's FgRuntime): its own state plus the drive
  * the scene coordinator and the pointer bridge call.
@@ -2670,6 +2656,7 @@ struct FlowGraphRuntime {
 // ${this.context.provenance(POINTER_MODULE, "enableFlowGraphPointerPicking")}
 #include <bblite/upstream/flow_graph.hpp>
 #include <bblite/pal.hpp>
+#include <bblite/units/flow_graph.hpp>
 
 #include <bblite/js_data.hpp>
 
@@ -2686,23 +2673,13 @@ struct FlowGraphRuntime {
 #include <vector>
 
 namespace bbl {
+using namespace flow_graph_detail;
 
 namespace {
 
 // The accessors a graph resolves against (\`gltf_node_visible\`,
 // \`set_gltf_node_visible\`, \`gltf_base_color_transform\`) are the loader
 // unit's, beside the node and material tables it fills.
-
-// BBLITE_RUNTIME_TRACE, read the way the PAL reads it: the attach, each
-// pick the bridge takes and each node it dispatches print a line, so an
-// input replay can assert what a tap selected by name.
-bool flow_graph_trace_enabled() {
-    static const bool enabled = [] {
-        const std::string text = pal::environment_variable("BBLITE_RUNTIME_TRACE");
-        return !text.empty() && text != "0" && text != "false" && text != "off";
-    }();
-    return enabled;
-}
 
 ${graphs.map((graph) => graph.source).join("\n\n")}
 
@@ -2711,11 +2688,6 @@ ${graphs.map((graph) => graph.source).join("\n\n")}
 ${lowerFlowGraphMembership(this.context)}
 ${lowerGltfFlowGraphLifecycle(this.context)}
 
-struct FlowGraphAssetGraphs {
-    const char* asset;
-    std::vector<FlowGraphFactory> factories;
-};
-
 // The graphs generation parsed, by the packaged asset the loader reads,
 // built on first use: the factory lists allocate.
 const auto& flow_graph_assets() {
@@ -2723,51 +2695,6 @@ const auto& flow_graph_assets() {
 ${table.join("\n")}
     };
     return graphs;
-}
-
-struct FlowGraphPress {
-    double x;
-    double y;
-};
-
-// mesh._gltfNodeIndex and mesh._flowGraphAssetScope: the asset a mesh was
-// loaded from and its node, through the loader's own node-then-primitive
-// mesh order.
-struct FlowGraphMeshNode {
-    AssetHandle asset;
-    std::size_t node;
-};
-
-std::optional<FlowGraphMeshNode> flow_graph_mesh_node(const Scene& scene, MeshHandle mesh) {
-    for (const auto& runtime : scene.state->flow_graphs) {
-        const AssetRecord& asset = ${recordAt("scene.engine->assets", "runtime->asset_scope")};
-        for (std::size_t index = 0; index < asset.meshes.size() && index < asset.mesh_nodes.size(); ++index) {
-            if (asset.meshes[index] == mesh && asset.mesh_nodes[index] != std::numeric_limits<std::size_t>::max()) {
-                return FlowGraphMeshNode{runtime->asset_scope, asset.mesh_nodes[index]};
-            }
-        }
-    }
-    return std::nullopt;
-}
-
-// runtimesForMesh: the pointer-receiving graphs of the mesh's own asset,
-// visited in place.
-template <typename Visit>
-void for_each_pointer_runtime(const Scene& scene, AssetHandle asset, const Visit& visit) {
-    for (const auto& runtime : scene.state->flow_graphs) {
-        if (runtime->uses_pointer_event() && runtime->asset_scope == asset) visit(*runtime);
-    }
-}
-
-// ${this.context.provenance(POINTER_MODULE, "isFlowGraphMeshSelectable")}
-bool is_flow_graph_mesh_selectable(const Scene& scene, const FlowGraphMeshNode& owner) {
-    bool any = false;
-    bool selectable = true;
-    for_each_pointer_runtime(scene, owner.asset, [&](const FlowGraphRuntime& runtime) {
-        any = true;
-        if (!runtime.node_selectable(owner.node)) selectable = false;
-    });
-    return any && selectable;
 }
 
 // ${this.context.provenance(POINTER_MODULE, "dispatchFlowGraphPointerPick")}

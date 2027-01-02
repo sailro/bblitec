@@ -424,15 +424,6 @@ export function requirePinnedModule<T>(relativePath: string): T {
 }
 
 /**
- * A geometry task's attachment names as the pin's own enum values.
- *
- * All three material families compose an MRT arm from the same manifest
- * names, and the enum that resolves them is the pin's
- * `frame-graph/geometry-types.ts` — so the lookup and its refusal live here
- * rather than once per family. The import is memoized above, so asking three
- * times costs one read.
- */
-/**
  * Attachments whose pinned writer only supports PBR materials
  * (`createEnvironmentSpecularTextureDescription` throws `#1475` for Standard
  * and Node materials). Multi-mode apps can carry both a PBR geometry task with
@@ -444,6 +435,15 @@ export function geometryAttachmentsPbrOnly(names: readonly string[]): boolean {
     return names.includes("ENVIRONMENT_SPECULAR");
 }
 
+/**
+ * A geometry task's attachment names as the pin's own enum values.
+ *
+ * All three material families compose an MRT arm from the same manifest
+ * names, and the enum that resolves them is the pin's
+ * `frame-graph/geometry-types.ts` — so the lookup and its refusal live here
+ * rather than once per family. The import is memoized above, so asking three
+ * times costs one read.
+ */
 export async function geometryAttachmentTypes(
     names: readonly string[],
 ): Promise<readonly number[]> {
@@ -907,34 +907,4 @@ export function assertPinnedSync<T>(value: T, what: string): T {
         );
     }
     return value;
-}
-
-/**
- * Extracts one top-level `fn` definition from composed WGSL, verbatim.
- *
- * Used to take a helper the renderer would otherwise transcribe — the coat's
- * `getR0RemappedForClearCoat` was the first — straight out of the pin's own
- * composed fragment, so a changed formula arrives here instead of drifting.
- * Braces nest only through the body, so a depth scan is enough.
- */
-export function extractWgslFunction(source: string, name: string): string {
-    const start = source.indexOf(`fn ${name}(`);
-    if (start < 0) {
-        throw new Error(`Pinned composed WGSL declares no function '${name}'.`);
-    }
-    let depth = 0;
-    let seenBody = false;
-    for (let index = start; index < source.length; index++) {
-        const character = source[index];
-        if (character === "{") {
-            depth++;
-            seenBody = true;
-        } else if (character === "}") {
-            depth--;
-            if (seenBody && depth === 0) {
-                return source.slice(start, index + 1);
-            }
-        }
-    }
-    throw new Error(`Pinned composed WGSL function '${name}' is unterminated.`);
 }

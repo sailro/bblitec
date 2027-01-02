@@ -11,7 +11,6 @@ import type {
     PostProcessOptionValue,
     SsaoLiveSetting,
     SsaoTaskManifest,
-    Value,
 } from "../types.js";
 import { recordAt } from "../record-access.js";
 import { SSAO_MODULE, ssaoPbrPluginManifest } from "../../pinned-ssao.js";
@@ -36,9 +35,10 @@ const HANDLE_OPTIONS = new Set([
 /**
  * The records an SSAO task publishes: the task itself, `task.temporal`, and
  * the settings `enableSsaoHalfResolution` and `enableSsaoMotionPruning`
- * return. A record other than the task is a `task-record` value naming it.
+ * return.
  */
-export type SsaoRecord = "task" | NonNullable<Value["taskRecord"]>;
+export type SsaoRecord =
+    "task" | "temporal" | "half-resolution" | "motion-pruning";
 
 /** One setting a record publishes, as the native record holds it. */
 export interface SsaoRecordField {

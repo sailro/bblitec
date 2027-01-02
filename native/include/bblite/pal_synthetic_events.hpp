@@ -1,37 +1,9 @@
 #pragma once
 
 #include <bblite/features/has_ui.hpp>
-#include <bblite/features/workers.hpp>
 #include <bblite/pal_custom_events.hpp>
 
 namespace bbl {
-
-template <typename Event>
-[[nodiscard]] std::shared_ptr<DomEventState> dom_event_identity(const Event& event) {
-    static_cast<void>(dom_event_state(event));
-    return event.dom;
-}
-
-[[nodiscard]] inline js::Nullable<std::string> input_event_data(const PlatformMouseEvent& event) {
-    const auto& data = event.input_payload().input_data;
-    return data ? js::Nullable<std::string>{*data} : js::Nullable<std::string>{};
-}
-
-/**
- * An init holding members its event's dictionary declares but the native event does not
- * represent (`unrepresented`): one present refuses, as generation refuses one it sees.
- */
-[[nodiscard]] inline js::JsonValue
-require_event_options(js::JsonValue options, std::string_view event,
-                      std::initializer_list<std::string_view> unrepresented) {
-    if (options.is_null() || options.is_undefined())
-        return options;
-    for (const auto key : unrepresented)
-        if (!options.get(key).is_undefined())
-            throw std::runtime_error(std::string(event) + " option '" + std::string(key) +
-                                     "' is not represented.");
-    return options;
-}
 
 /** The modifier keys an event's init dictionary gives. */
 inline void read_modifier_keys(PlatformModifierKeys& keys, const js::JsonValue& options) {
@@ -187,17 +159,15 @@ synthetic_keyboard_event_from_options(std::string type, const js::JsonValue& opt
         throw std::logic_error("Element dispatch requires retained UI.");
 #endif
     }
-    const auto invoke = [](auto& callback, const auto& value) {
-#if BBLITE_WORKERS
-        pal::EventLoop::current().dispatch_synchronous_callback([&] { callback(value); });
-#else
-        callback(value);
-#endif
-    };
     if (keyboard)
-        dom_input(engine).keyboard.dispatch(*keyboard, invoke, &engine);
+        dom_input(engine).keyboard.dispatch(*keyboard, &engine);
+    else if (event.dom->type == "click" &&
+             (event.event().payload_kind == OwnedDomEvent::Kind::Mouse ||
+              event.event().payload_kind == OwnedDomEvent::Kind::Pointer))
+        // Only a MouseEvent's click activates what it reaches, and a wheel's is none to Chromium.
+        dispatch_dom_click(engine, event.event());
     else
-        dom_input(engine).pointer.dispatch(event.event(), invoke, &engine);
+        dom_input(engine).pointer.dispatch(event.event(), &engine);
     return !event.is_default_prevented();
 }
 

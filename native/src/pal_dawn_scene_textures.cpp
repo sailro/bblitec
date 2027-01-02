@@ -181,35 +181,14 @@ WGPUTexture upload_material_texture(DawnState& state, const TextureData& texture
 
 WGPUTexture upload_reflection_cube(DawnState& state,
                                    const std::array<TextureData, 6>& texture_data) {
-    std::array<DecodedImage, 6> images;
-    int width = 1;
-    int height = 1;
-    for (std::size_t index = 0; index < images.size(); ++index) {
-        if (!texture_data[index].bytes.empty()) {
-            images[index] = decode_image(std::span<const std::uint8_t>{
-                texture_data[index].bytes.data(), texture_data[index].bytes.size()});
-        } else {
-            images[index].width = 1;
-            images[index].height = 1;
-            images[index].rgba = {0, 0, 0, 255};
-        }
-        if (index == 0) {
-            width = images[index].width;
-            height = images[index].height;
-        } else if (images[index].width != width || images[index].height != height) {
-            throw std::runtime_error("Cube texture faces must have matching dimensions.");
-        }
-    }
-    const std::uint32_t mip_count =
-        full_mip_chain(static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height));
+    const std::array<DecodedImage, 6> images = decode_cube_faces(&texture_data);
+    const auto width = static_cast<std::uint32_t>(images[0].width);
+    const auto height = static_cast<std::uint32_t>(images[0].height);
+    const std::uint32_t mip_count = full_mip_chain(width, height);
     WGPUTextureDescriptor descriptor = WGPU_TEXTURE_DESCRIPTOR_INIT;
     descriptor.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_RenderAttachment |
                        WGPUTextureUsage_CopyDst;
-    descriptor.size = {
-        static_cast<std::uint32_t>(width),
-        static_cast<std::uint32_t>(height),
-        6,
-    };
+    descriptor.size = {width, height, 6};
     descriptor.format = WGPUTextureFormat_RGBA8Unorm;
     descriptor.mipLevelCount = mip_count;
     DawnTexture texture{wgpuDeviceCreateTexture(state.device, &descriptor)};
@@ -221,13 +200,9 @@ WGPUTexture upload_reflection_cube(DawnState& state,
         destination.texture = texture;
         destination.origin = {0, 0, face};
         WGPUTexelCopyBufferLayout layout{};
-        layout.bytesPerRow = static_cast<std::uint32_t>(width) * 4;
-        layout.rowsPerImage = static_cast<std::uint32_t>(height);
-        const WGPUExtent3D size{
-            static_cast<std::uint32_t>(width),
-            static_cast<std::uint32_t>(height),
-            1,
-        };
+        layout.bytesPerRow = width * 4;
+        layout.rowsPerImage = height;
+        const WGPUExtent3D size{width, height, 1};
         DawnGpuDevice{state.queue}.write_texture(&destination, image.rgba.data(), image.rgba.size(),
                                                  &layout, &size);
         generate_mipmaps(state, texture, WGPUTextureFormat_RGBA8Unorm, mip_count,
@@ -270,11 +245,9 @@ WGPUTexture create_environment_texture(WGPUDevice device, WGPUQueue queue,
             const std::uint8_t* source_bytes = nullptr;
             std::size_t byte_size = 0;
             if (environment.specular_rgba16f) {
-                byte_size = static_cast<std::size_t>(mip_width) * mip_width * 8;
-                if (face_data.bytes.size() != byte_size) {
-                    throw std::runtime_error("Compiled HDR cubemap face has an invalid size.");
-                }
-                source_bytes = face_data.bytes.data();
+                const auto texels = compiled_cube_face_texels(face_data, mip_width);
+                source_bytes = texels.data();
+                byte_size = texels.size();
             } else {
                 int face_width = 0;
                 int face_height = 0;
@@ -302,21 +275,22 @@ WGPUTexture create_environment_texture(DawnState& state, const EnvironmentState&
     return create_environment_texture(state.device, state.queue, environment, layers);
 }
 
-void upload_environment(DawnState& state, const EnvironmentState& environment) {
-    const auto texture = create_environment_texture(state, environment);
-    if (!texture)
-        return;
-    if (state.environment_cube_view) {
-        wgpuTextureViewRelease(state.environment_cube_view);
-    }
-    if (state.environment_cube) {
-        wgpuTextureRelease(state.environment_cube);
-    }
-    state.environment_cube = texture;
+WGPUTextureView dawn_cube_view(WGPUTexture texture) {
     WGPUTextureViewDescriptor view_descriptor = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
     view_descriptor.dimension = WGPUTextureViewDimension_Cube;
     view_descriptor.arrayLayerCount = 6;
-    state.environment_cube_view = create_dawn_texture_view(texture, &view_descriptor);
+    return create_dawn_texture_view(texture, &view_descriptor);
+}
+
+void upload_environment(DawnState& state, DawnSceneEnvironment& uploaded,
+                        const EnvironmentState& environment) {
+    uploaded.cube = create_environment_texture(state, environment);
+    if (!uploaded.cube)
+        uploaded.cube = create_solid_texture(state, std::vector<std::uint8_t>(8, 0),
+                                             WGPUTextureFormat_RGBA16Float, 6);
+    uploaded.cube_view = dawn_cube_view(uploaded.cube);
+    uploaded.brdf = create_brdf_texture(state.device, state.queue, environment);
+    uploaded.brdf_view = create_dawn_texture_view(uploaded.brdf, nullptr);
 }
 #endif
 
@@ -324,32 +298,32 @@ void upload_environment(DawnState& state, const EnvironmentState& environment) {
 DawnState::LocalCubemap* ensure_local_cubemap(DawnState& state, const MaterialRecord* material) {
     if (!material || !material->local_environment)
         return nullptr;
-    const auto& source = material->local_environment;
-    if (const auto found = state.local_cubemaps.find(source.get());
-        found != state.local_cubemaps.end())
-        return found->second.get();
-    auto gpu = std::make_unique<DawnState::LocalCubemap>();
-    gpu->source = source;
-    gpu->texture =
-        create_environment_texture(state, local_cubemap_texture(*source), source->layers);
-    if (!gpu->texture)
-        dawn_error("Local cubemap texture upload failed.");
-    WGPUTextureViewDescriptor view = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
-    view.dimension = WGPUTextureViewDimension_CubeArray;
-    view.arrayLayerCount = source->layers;
-    gpu->array_view = create_dawn_texture_view(gpu->texture, &view);
-    if (source->overrides_environment) {
-        view.dimension = WGPUTextureViewDimension_Cube;
-        view.arrayLayerCount = 6;
-        gpu->cube_view = create_dawn_texture_view(gpu->texture, &view);
-    }
-    gpu->uniform = create_buffer(state, WGPUBufferUsage_Uniform, source->uniform_data.data(),
-                                 source->uniform_data.size() * sizeof(std::uint32_t));
-    gpu->grid = create_buffer(state, WGPUBufferUsage_Storage, source->grid_data.data(),
-                              source->grid_data.size() * sizeof(std::uint32_t));
-    auto* result = gpu.get();
-    state.local_cubemaps.emplace(source.get(), std::move(gpu));
-    return result;
+    return &cached_source_upload<DawnState::LocalCubemap, LocalCubemapRecord>(
+        state.local_cubemaps, material->local_environment,
+        [&state](const std::shared_ptr<const LocalCubemapRecord>& source) {
+            auto gpu = std::make_unique<DawnState::LocalCubemap>();
+            gpu->source = source;
+            gpu->texture =
+                create_environment_texture(state, local_cubemap_texture(*source), source->layers);
+            if (!gpu->texture)
+                dawn_error("Local cubemap texture upload failed.");
+            WGPUTextureViewDescriptor view = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+            view.dimension = WGPUTextureViewDimension_CubeArray;
+            view.arrayLayerCount = source->layers;
+            gpu->array_view = create_dawn_texture_view(gpu->texture, &view);
+            if (source->overrides_environment) {
+                view.dimension = WGPUTextureViewDimension_Cube;
+                view.arrayLayerCount = 6;
+                gpu->cube_view = create_dawn_texture_view(gpu->texture, &view);
+            }
+            gpu->uniform =
+                create_buffer(state, WGPUBufferUsage_Uniform, source->uniform_data.data(),
+                              source->uniform_data.size() * sizeof(std::uint32_t));
+            gpu->grid = create_buffer(state, WGPUBufferUsage_Storage, source->grid_data.data(),
+                                      source->grid_data.size() * sizeof(std::uint32_t));
+            return gpu;
+        },
+        [](const auto&) {});
 }
 #endif
 
@@ -360,14 +334,10 @@ WGPUTexture create_brdf_texture(WGPUDevice device, WGPUQueue queue,
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     if (environment.brdf_lut_rgba16f) {
-        const std::size_t expected_size =
-            static_cast<std::size_t>(environment.brdf_lut_width) * environment.brdf_lut_width * 8;
-        if (environment.brdf_lut_width == 0 || environment.brdf_lut.bytes.size() != expected_size) {
-            throw std::runtime_error("Compiled BRDF LUT has invalid RGBA16F dimensions.");
-        }
+        const std::span<const std::uint8_t> texels = compiled_brdf_lut_texels(environment);
         width = height = environment.brdf_lut_width;
-        half_pixels.resize(expected_size / 2);
-        std::memcpy(half_pixels.data(), environment.brdf_lut.bytes.data(), expected_size);
+        half_pixels.resize(texels.size() / sizeof(std::uint16_t));
+        std::memcpy(half_pixels.data(), texels.data(), texels.size());
     } else {
         // No empty-bytes guard: the shared decode's own empty arm yields
         // the 1x1 {0,0,0,1} half texel, so a build with no LUT samples
@@ -384,15 +354,6 @@ WGPUTexture create_brdf_texture(WGPUDevice device, WGPUQueue queue,
         half_pixels.data(), half_pixels.size() * sizeof(std::uint16_t), width * 8, "brdf");
 }
 
-void upload_brdf(DawnState& state, const EnvironmentState& environment) {
-    const auto texture = create_brdf_texture(state.device, state.queue, environment);
-    if (state.brdf_view)
-        wgpuTextureViewRelease(state.brdf_view);
-    if (state.brdf_texture)
-        wgpuTextureRelease(state.brdf_texture);
-    state.brdf_texture = texture;
-    state.brdf_view = create_dawn_texture_view(texture, nullptr);
-}
 #endif
 
 #if (BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER) && BBLITE_RECT_AREA_LIGHTS
@@ -540,30 +501,27 @@ void prepare_area_lighting(DawnState& state, const Scene& scene, const Engine& e
 namespace bbl::pal {
 
 #if (BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER) && BBLITE_PINNED_BACKGROUNDS
-WGPUTexture upload_dawn_dds_skybox(DawnState& state, const EnvironmentState& environment) {
-    const TextureData& data = environment.skybox_texture;
-    if (environment.skybox_width == 0 || environment.skybox_mip_count == 0 ||
-        environment.skybox_data_offset >= data.bytes.size()) {
-        throw std::runtime_error("DDS skybox metadata is incomplete.");
-    }
+WGPUTexture upload_dawn_dds_skybox(DawnState& state, const SceneBackground& background) {
+    const TextureData& data = background.skybox_texture;
+    require_dds_skybox(background);
     WGPUTextureDescriptor descriptor = WGPU_TEXTURE_DESCRIPTOR_INIT;
     descriptor.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
     descriptor.size = {
-        environment.skybox_width,
-        environment.skybox_width,
+        background.skybox_width,
+        background.skybox_width,
         6,
     };
     descriptor.format = WGPUTextureFormat_RGBA16Float;
-    descriptor.mipLevelCount = environment.skybox_mip_count;
+    descriptor.mipLevelCount = background.skybox_mip_count;
     DawnTexture texture{wgpuDeviceCreateTexture(state.device, &descriptor)};
     if (!texture) {
         dawn_error("wgpuDeviceCreateTexture DDS skybox");
     }
     // The face/mip/offset walk and its truncation guard are the shared half;
     // only the queue write below is this backend's.
-    for_each_dds_skybox_level(environment, [&](std::uint32_t face, std::uint32_t mip,
-                                               std::uint32_t mip_size, std::size_t offset,
-                                               std::size_t byte_size) {
+    for_each_dds_skybox_level(background, [&](std::uint32_t face, std::uint32_t mip,
+                                              std::uint32_t mip_size, std::size_t offset,
+                                              std::size_t byte_size) {
         WGPUTexelCopyTextureInfo destination = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
         destination.texture = texture;
         destination.mipLevel = mip;
@@ -578,13 +536,6 @@ WGPUTexture upload_dawn_dds_skybox(DawnState& state, const EnvironmentState& env
     return texture.release();
 }
 
-WGPUTextureView dawn_cube_view(WGPUTexture texture) {
-    WGPUTextureViewDescriptor view_descriptor = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
-    view_descriptor.dimension = WGPUTextureViewDimension_Cube;
-    view_descriptor.arrayLayerCount = 6;
-    return create_dawn_texture_view(texture, &view_descriptor);
-}
-
 WGPUVertexFormat dawn_vertex_format(upstream::PinnedVertexFormat format) {
     switch (format) {
     case upstream::PinnedVertexFormat::float32x2:
@@ -597,22 +548,12 @@ WGPUVertexFormat dawn_vertex_format(upstream::PinnedVertexFormat format) {
     throw std::runtime_error("Unmapped pinned vertex format.");
 }
 
-void initialize_dawn_backgrounds(DawnState& state, const EnvironmentState& environment,
-                                 std::vector<PinnedBackgroundArmBuffers> arms) {
-    for (auto& [kind, data] : arms) {
-        const upstream::PinnedBackgroundArm& arm = upstream::pinned_background_arm(kind);
-        DawnBackgroundArm resources;
-        resources.arm = &arm;
-        const std::span<const upstream::PinnedVariantBinding> rows(
-            upstream::pinned_background_bindings.data() + arm.first_binding, arm.binding_count);
-        const DawnLayoutKey key{DawnLayoutFamily::background, static_cast<std::size_t>(kind)};
-        WGPUBindGroupLayout group_layout = state.layouts.group(state.device, key, [&] {
-            return reflected_group_layout_entries(
-                {}, rows, [](const upstream::PinnedVariantBinding&) { return false; });
-        });
-        WGPUPipelineLayout pipeline_layout = state.layouts.pipeline(state.device, key, [&] {
-            return std::vector<WGPUBindGroupLayout>{pinned_frame_layout_for(state), group_layout};
-        });
+/** An arm's pipeline for `target`, its vertex layouts, rasterizer, depth write and blend its own. */
+static const DawnRenderPipeline& background_arm_pipeline(DawnState& state,
+                                                         DawnBackgroundArm& resources,
+                                                         const DawnPassTarget& target) {
+    return resources.pipelines.get(target, [&](const DawnPassTarget& signature) {
+        const upstream::PinnedBackgroundArm& arm = *resources.arm;
         DawnShaderModule vertex{load_wgsl_module(state, std::string(arm.vertex_stem))};
         DawnShaderModule fragment{load_wgsl_module(state, std::string(arm.fragment_stem))};
         std::vector<WGPUVertexAttribute> attributes;
@@ -642,7 +583,7 @@ void initialize_dawn_backgrounds(DawnState& state, const EnvironmentState& envir
             buffers[slot].attributes = attributes.data() + first;
         }
         WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-        descriptor.layout = pipeline_layout;
+        descriptor.layout = resources.layout;
         descriptor.vertex.module = vertex;
         descriptor.vertex.bufferCount = buffers.size();
         descriptor.vertex.buffers = buffers.data();
@@ -651,15 +592,16 @@ void initialize_dawn_backgrounds(DawnState& state, const EnvironmentState& envir
         descriptor.primitive.cullMode =
             arm.cull == upstream::RenderCullMode::back ? WGPUCullMode_Back : WGPUCullMode_None;
         WGPUDepthStencilState depth_stencil = WGPU_DEPTH_STENCIL_STATE_INIT;
-        depth_stencil.format = WGPUTextureFormat_Depth24PlusStencil8;
+        depth_stencil.format = signature.depth;
         depth_stencil.depthWriteEnabled =
             arm.depth_write ? WGPUOptionalBool_True : WGPUOptionalBool_False;
-        depth_stencil.depthCompare = dawn_depth_compare(upstream::pinned_depth_compare);
-        descriptor.depthStencil = &depth_stencil;
-        descriptor.multisample.count = state.sample_count;
+        depth_stencil.depthCompare = dawn_depth_compare(signature.depth_compare);
+        if (signature.depth != WGPUTextureFormat_Undefined)
+            descriptor.depthStencil = &depth_stencil;
+        descriptor.multisample.count = signature.samples;
         descriptor.multisample.mask = ~0u;
         WGPUColorTargetState color_target = WGPU_COLOR_TARGET_STATE_INIT;
-        color_target.format = state.frame_color_format;
+        color_target.format = signature.color;
         const WGPUBlendState blend = blend_state_from(arm.blend_factors);
         if (arm.blend)
             color_target.blend = &blend;
@@ -668,12 +610,33 @@ void initialize_dawn_backgrounds(DawnState& state, const EnvironmentState& envir
         fragment_state.targetCount = 1;
         fragment_state.targets = &color_target;
         descriptor.fragment = &fragment_state;
-        resources.pipeline = wgpuDeviceCreateRenderPipeline(state.device, &descriptor);
-        if (!resources.pipeline) {
+        DawnRenderPipeline pipeline{wgpuDeviceCreateRenderPipeline(state.device, &descriptor)};
+        if (!pipeline)
             dawn_error(
                 ("background pipeline " + std::string(arm.fragment_stem) + " creation failed.")
                     .c_str());
-        }
+        return pipeline;
+    });
+}
+
+void create_dawn_background_arms(DawnState& state, const SceneState& scene,
+                                 std::vector<PinnedBackgroundArmBuffers> arms,
+                                 const std::vector<DawnPassTarget>& targets) {
+    SceneBackgrounds<DawnBackgroundArm>& drawn = state.environments.of(scene).backgrounds;
+    for (auto& [kind, background, data] : arms) {
+        const upstream::PinnedBackgroundArm& arm = upstream::pinned_background_arm(kind);
+        DawnBackgroundArm resources;
+        resources.arm = &arm;
+        const std::span<const upstream::PinnedVariantBinding> rows(
+            upstream::pinned_background_bindings.data() + arm.first_binding, arm.binding_count);
+        const DawnLayoutKey key{DawnLayoutFamily::background, static_cast<std::size_t>(kind)};
+        WGPUBindGroupLayout group_layout = state.layouts.group(state.device, key, [&] {
+            return reflected_group_layout_entries(
+                {}, rows, [](const upstream::PinnedVariantBinding&) { return false; });
+        });
+        resources.layout = state.layouts.pipeline(state.device, key, [&] {
+            return std::vector<WGPUBindGroupLayout>{pinned_frame_layout_for(state), group_layout};
+        });
         for (std::vector<std::uint8_t>& bytes : data.vertex) {
             resources.vertex_buffers.emplace_back(
                 create_padded_buffer(state, WGPUBufferUsage_Vertex, std::move(bytes)));
@@ -691,7 +654,7 @@ void initialize_dawn_backgrounds(DawnState& state, const EnvironmentState& envir
         case upstream::PinnedBackgroundArmKind::ground:
         case upstream::PinnedBackgroundArmKind::ground_dither: {
             std::uint32_t ground_mips = 1;
-            resources.texture = upload_material_texture(state, environment.ground_texture, false,
+            resources.texture = upload_material_texture(state, background->ground_texture, false,
                                                         {255, 255, 255, 255}, ground_mips);
             resources.texture_view = create_dawn_texture_view(resources.texture, nullptr);
             view = resources.texture_view;
@@ -700,17 +663,17 @@ void initialize_dawn_backgrounds(DawnState& state, const EnvironmentState& envir
         }
         case upstream::PinnedBackgroundArmKind::dds_skybox:
         case upstream::PinnedBackgroundArmKind::dds_skybox_no_dither:
-            resources.texture = upload_dawn_dds_skybox(state, environment);
+            resources.texture = upload_dawn_dds_skybox(state, *background);
             resources.texture_view = dawn_cube_view(resources.texture);
             view = resources.texture_view;
             sampler = state.clamp_sampler;
             break;
         case upstream::PinnedBackgroundArmKind::hdr_skybox:
-            view = state.environment_cube_view;
+            view = state.environments.of(scene, background->skybox_environment->identity).cube_view;
             sampler = state.clamp_sampler;
             break;
         case upstream::PinnedBackgroundArmKind::image_skybox:
-            resources.texture = upload_reflection_cube(state, environment.image_skybox_faces);
+            resources.texture = upload_reflection_cube(state, background->image_skybox_faces);
             resources.texture_view = dawn_cube_view(resources.texture);
             view = resources.texture_view;
             sampler = state.default_sampler;
@@ -746,13 +709,15 @@ void initialize_dawn_backgrounds(DawnState& state, const EnvironmentState& envir
             dawn_error(("background group " + std::string(arm.fragment_stem) + " creation failed.")
                            .c_str());
         }
-        state.background_arms.push_back(std::move(resources));
+        for (const DawnPassTarget& target : targets)
+            static_cast<void>(background_arm_pipeline(state, resources, target));
+        drawn.push_back(std::move(resources));
     }
 }
 
-void draw_dawn_background_arm(WGPURenderPassEncoder pass, const DawnBackgroundArm& arm,
-                              WGPUBindGroup frame_group) {
-    wgpuRenderPassEncoderSetPipeline(pass, arm.pipeline);
+void draw_dawn_background_arm(DawnState& state, WGPURenderPassEncoder pass, DawnBackgroundArm& arm,
+                              const DawnPassTarget& target, WGPUBindGroup frame_group) {
+    wgpuRenderPassEncoderSetPipeline(pass, background_arm_pipeline(state, arm, target));
     wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_group, 0, nullptr);
     wgpuRenderPassEncoderSetBindGroup(pass, 1, arm.group, 0, nullptr);
     for (std::size_t slot = 0; slot < arm.vertex_buffers.size(); ++slot) {

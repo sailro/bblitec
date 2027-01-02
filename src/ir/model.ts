@@ -1,5 +1,5 @@
 import ts from "typescript";
-import type { HandleKind } from "../compiler/data-types/model.js";
+import type { HandleKind } from "../compiler/data-types/handle-kinds.js";
 import type { ResourceKind } from "../compiler/data-types/handles.js";
 import { babylonPackages } from "../compiler/symbols.js";
 import { PINNED_SUBPATH_OPERATIONS } from "../engine-operations.js";
@@ -88,6 +88,16 @@ export const ITERATOR_FIELD = "@@iterator";
 /** The name a property has as a field: the checker names `Symbol.iterator`'s after the symbol (`__@iterator@12`). */
 export function fieldNameOf(property: string): string {
     return property.startsWith("__@iterator@") ? ITERATOR_FIELD : property;
+}
+
+/** Whether the checker names a property after a symbol. */
+export function isSymbolKey(property: string): boolean {
+    return property.startsWith("__@");
+}
+
+/** Whether the checker names a property after a symbol the program makes (`[brand]`): only the run time knows its key. */
+export function isProgramSymbolKey(property: string): boolean {
+    return isSymbolKey(property) && fieldNameOf(property) === property;
 }
 
 /** Whether a field is no string key of the object: its slot alone tells whether the object has it. */
@@ -198,6 +208,12 @@ export function classMethod(
         if (method) return method;
     }
     return undefined;
+}
+
+/** Whether `cls` is `base` or a class extending it. */
+export function extendsClass(cls: IrClass | undefined, base: IrClass): boolean {
+    for (let up = cls; up; up = up.base) if (up === base) return true;
+    return false;
 }
 
 /**
@@ -352,6 +368,8 @@ export type IrStatement =
            * each value awaited), each step's result awaited.
            */
           readonly await: boolean;
+          /** Whether it passes over the holes of the array it iterates (`flat`). */
+          readonly skipsHoles?: true;
       }
     | {
           readonly kind: "for-in";
@@ -612,14 +630,12 @@ export type IrExpression = IrNode &
           }
         /**
          * `tag`a${x}b``: calls `callee` with the site's strings array (one frozen
-         * array per site, the same each evaluation, `raw` its raw strings)
-         * and then `values`.
+         * array per site, the same each evaluation) and then `values`.
          */
         | {
               readonly kind: "tagged-template";
               readonly callee: IrCallee;
               readonly strings: readonly string[];
-              readonly raw: readonly string[];
               readonly values: readonly IrExpression[];
           }
         /**
@@ -797,11 +813,13 @@ export type IrRepresentation =
       }
     | {
           readonly kind: "array";
+          /** Resolved to find a type that holds itself, which is dynamic (`representationOf`). */
           readonly element: IrRepresentation;
           readonly absent: "none" | "null" | "undefined" | "both";
       }
     | {
           readonly kind: "function";
+          /** Resolved as an array's `element` is. */
           readonly parameters: readonly IrRepresentation[];
           readonly result: IrRepresentation;
           readonly absent: "none" | "null" | "undefined" | "both";
@@ -829,7 +847,7 @@ export type IrRepresentation =
           readonly absent: "none" | "null" | "undefined" | "both";
       }
     /**
-     * An object literal storage holds natively (plan step 4): a struct of
+     * An object literal storage holds natively: a struct of
      * its group's fields (`IrStorage.nativeStructs`), by reference; null
      * where it may be absent (one absent kind).
      */
@@ -841,7 +859,6 @@ export type IrRepresentation =
     /** An array storage holds natively: a typed array of its elements. */
     | {
           readonly kind: "typed-array";
-          readonly id: number;
           readonly element: IrRepresentation;
       }
     /** A closure storage holds natively: the cells of the program's function at index `function`, called directly. */
@@ -880,13 +897,11 @@ export type IrRepresentation =
     /** A typed array storage holds natively, of C++ elements `type`. */
     | {
           readonly kind: "typed-numbers";
-          readonly id: number;
           readonly type: string;
       }
     /** A `Map` or `WeakMap` storage holds natively: its keys' and values' kinds. */
     | {
           readonly kind: "typed-map";
-          readonly id: number;
           readonly key: IrRepresentation;
           readonly value: IrRepresentation;
           readonly weak?: true;
@@ -906,13 +921,11 @@ export type IrRepresentation =
      */
     | {
           readonly kind: "typed-dictionary";
-          readonly id: number;
           readonly value: IrRepresentation;
       }
     /** A `Set` storage holds natively: its members' kind. */
     | {
           readonly kind: "typed-set";
-          readonly id: number;
           readonly key: IrRepresentation;
       }
     | { readonly kind: "dynamic" };
@@ -937,7 +950,7 @@ export interface IrNativeStruct {
         /** Whether nothing writes the field once its object is made. */
         readonly fixed?: true;
     }[];
-    /** A tuple's (its fields its indices): the length its literals share. */
+    /** A tuple's (its fields its indices): the length of its longest literal, a shorter one leaving the fields it lacks unset. */
     readonly length?: number;
     /**
      * Whether each object keeps its own keys in their order, where dynamic
@@ -996,6 +1009,8 @@ export interface IrStorage {
     ): "null" | "undefined" | undefined;
     /** Whether an optional call never runs: nothing gives the field it calls a function, and it evaluates no argument. */
     uncalled(call: IrExpression): boolean;
+    /** Whether no object or function the program makes is where a read finds its value: past the elements a list's literal gives. */
+    findsNothing(read: IrExpression): boolean;
     /** The functions the field a method call names holds. */
     fieldFunctions(call: IrExpression): readonly IrFunction[];
     /** How a native closure is given the `this` it reads; none for a value. */
@@ -1055,6 +1070,12 @@ export interface IrStorage {
     givesField(value: IrExpression, name: string): boolean;
     /** Whether an expression's type names the field `name` of the objects it holds, or says nothing of their fields. */
     namesField(value: IrExpression, name: string): boolean;
+    /**
+     * What an engine object's slot `value` reads holds where empty and the
+     * read's type, narrowed by an earlier store or test, leaves out
+     * (`scene.camera` past a store and a `removeFromScene`).
+     */
+    emptySlot(value: IrExpression): "null" | "undefined" | undefined;
     /** Whether no object the program makes is ever in field `name` of the literals and instances `value` holds. */
     holdsNoObject(value: IrStored, name: string): boolean;
     /** Whether `value`, whose type names only objects, is given none anywhere: null or undefined where it is read. */
@@ -1066,6 +1087,17 @@ export interface IrStorage {
      * condition, a local only such places read).
      */
     lenient(value: IrExpression): boolean;
+    /** Whether every read of a number local is one: it may hold undefined as NaN. */
+    lenientLocal(local: IrLocal): boolean;
+    /** Whether the program never reads a local. */
+    unread(local: IrLocal): boolean;
+    /**
+     * Whether every array `value` may be is proved to have no empty slot:
+     * its elements are read and given to callbacks with no test of one.
+     */
+    dense(value: IrExpression): boolean;
+    /** Whether a search's callback may take slots from the array it runs over. */
+    shortens(callback: IrFunction): boolean;
     /**
      * How an async function's promise holds its value where each `await`
      * of its call reads it natively: its coroutine settles a native
@@ -1138,6 +1170,8 @@ export type IrObjectMember =
 export interface IrArgument {
     readonly value: IrExpression;
     readonly spread: boolean;
+    /** Whether a spread array leaves out its holes (`flat`). */
+    readonly skipsHoles?: true;
 }
 
 /** `expression` through its views. */
@@ -1221,6 +1255,12 @@ export function isNullishConstant(expression: IrExpression): boolean {
     );
 }
 
+/** Whether `expression` (through views) is the `undefined` constant. */
+export function isUndefinedConstant(expression: IrExpression): boolean {
+    const read = unview(expression);
+    return read.kind === "constant" && read.value === undefined;
+}
+
 /** The global object (`window`, `globalThis`) read as a value, through views. */
 export function isGlobalObject(expression: IrExpression): boolean {
     const global = unview(expression);
@@ -1236,11 +1276,16 @@ export function isGlobalObject(expression: IrExpression): boolean {
  * (`PINNED_SUBPATH_OPERATIONS`); undefined for any other expression.
  */
 export function engineCallName(expression: IrExpression): string | undefined {
-    if (expression.kind !== "call" || expression.callee.kind !== "intrinsic")
-        return undefined;
-    const [module, name] = expression.callee.name.split("#");
+    return expression.kind === "call" && expression.callee.kind === "intrinsic"
+        ? engineOperationName(expression.callee.name)
+        : undefined;
+}
+
+/** The engine operation a library function's qualified name names. */
+export function engineOperationName(qualified: string): string | undefined {
+    const [module, name] = qualified.split("#");
     return module === babylonPackages[0] ||
-        PINNED_SUBPATH_OPERATIONS.has(expression.callee.name)
+        PINNED_SUBPATH_OPERATIONS.has(qualified)
         ? name
         : undefined;
 }

@@ -64,6 +64,7 @@ test(
             "0007-output-in-place-bus.patch",
             "0008-explicit-channel-inputs.patch",
             "0009-analyser-max-decibels.patch",
+            "0010-sampled-source-playback.patch",
         ];
         assert.deepEqual(names("labsound", []), [
             "0001-lazy-decoders.patch",
@@ -83,9 +84,8 @@ test(
             "metal-storage-array.patch",
             "gpu-adapter-info.patch",
             "metal-threadgroup-memory.patch",
-            "d3d12-barrier-hygiene.patch",
-            "d3d12-discard-resource.patch",
             "d3d12-lazy-barriers.patch",
+            "d3d12-discard-resource.patch",
             "d3d12-command-buffer-fence-ref.patch",
             "vulkan-command-buffer-fence-ref.patch",
             "d3d12-placed-resource-heaps.patch",
@@ -94,6 +94,7 @@ test(
             "d3d12-create-device-error-order.patch",
             "d3d12-submit-wait-error-cleanup.patch",
             "d3d12-swapchain-frame-latency.patch",
+            "d3d12-debug-message-callback.patch",
         ];
         assert.equal(trimmed.includes("fix-freebsd.patch"), false);
         assert.deepEqual(trimmed.slice(-(2 + gpu.length)), [
@@ -135,7 +136,7 @@ test(
             runPatchIdentity(tools.cmake!, "record", "labsound", {
                 variants: ["core-only"],
             }),
-            /^set\(BBLITE_LABSOUND_SOURCE "[0-9a-f]{40}"\)\nset\(BBLITE_LABSOUND_PATCHES "0001-lazy-decoders\.patch=[0-9a-f]{64};0002-core-only\.patch=[0-9a-f]{64}(?:;000[3-9]-[a-z-]+\.patch=[0-9a-f]{64}){7}"\)\nset\(BBLITE_LABSOUND_VARIANTS "core-only"\)\n$/,
+            /^set\(BBLITE_LABSOUND_SOURCE "[0-9a-f]{40}"\)\nset\(BBLITE_LABSOUND_PATCHES "0001-lazy-decoders\.patch=[0-9a-f]{64};0002-core-only\.patch=[0-9a-f]{64}(?:;00(?:0[3-9]|10)-[a-z-]+\.patch=[0-9a-f]{64}){8}"\)\nset\(BBLITE_LABSOUND_VARIANTS "core-only"\)\n$/,
         );
     },
 );
@@ -343,7 +344,7 @@ test("patches:check reports orphans, missing files, headers, numbering and port 
                     ),
                 );
             },
-            /0001-extra\.patch: a library with an overlay port keeps its patches in native\/vcpkg-overlay-ports\/port\//,
+            /0001-extra\.patch: a patch the overlay port applies belongs in native\/vcpkg-overlay-ports\/port\//,
         ],
         [
             "numbering",
@@ -439,7 +440,7 @@ test(
 );
 
 test(
-    "a dependency artifact's inputs are its manifest pin and builder, the patch owner and its series",
+    "a dependency artifact's inputs are its manifest pin and builder, the patch owner, its options and its series",
     { skip: !tools.powershell || !tools.cmake },
     () => {
         const manifest = JSON.parse(
@@ -450,9 +451,9 @@ test(
                 { pin: { file: string }; builder: string }
             >;
         };
-        for (const [library, variants] of [
-            ["sdl3", ["trimmed"]],
-            ["dawn", ["android"]],
+        for (const [library, variants, shared] of [
+            ["sdl3", ["trimmed"], []],
+            ["dawn", ["android"], ["tools/dawn-options.psm1"]],
         ] as const) {
             const quoted = `@(${variants.map((variant) => `'${variant}'`).join(",")})`;
             const inputs = execFileSync(
@@ -474,6 +475,7 @@ test(
                 resolve(definition.builder),
                 resolve("native/patches/manifest.json"),
                 resolve("native/patch-identity.cmake"),
+                ...shared.map((path) => resolve(path)),
                 ...runPatchIdentity(tools.cmake!, "series", library, {
                     variants,
                 })

@@ -101,8 +101,8 @@ DawnScreenSpaceProgram build_screen_space_program(DawnState& state, std::uint32_
     // Single-sample, unblended, a triangle list: `ensureProducerPipeline`.
     const WGPUTextureFormat target = texture_format(info.target_format);
     program.pipeline = create_dawn_fullscreen_pipeline(
-        state.device, program.pipeline_layout, program.module, info.vertex_entry,
-        info.fragment_entry, {}, std::span(&target, 1), "screen-space render pipeline");
+        state.device, program.pipeline_layout, {program.module, info.vertex_entry},
+        {program.module, info.fragment_entry}, {&target, 1}, "screen-space render pipeline");
     return program;
 }
 

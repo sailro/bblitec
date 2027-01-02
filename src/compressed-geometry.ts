@@ -29,7 +29,7 @@ import {
     GAUSSIAN_SPLAT_DOCUMENT_KEY,
     isGaussianSplatPrimitive,
 } from "./gltf-document.js";
-import { asObject, type JsonRecord } from "./json-fields.js";
+import { asObject, numberValue, type JsonRecord } from "./json-fields.js";
 import {
     importPinnedModule,
     importPinnedModuleWithExports,
@@ -43,7 +43,7 @@ import { downloadCached } from "./asset-download-cache.js";
 import type { GlbChunks } from "./glb-container.js";
 
 const DRACO_EXTENSION = "KHR_draco_mesh_compression";
-const MESHOPT_EXTENSION = "EXT_meshopt_compression";
+export const MESHOPT_EXTENSION = "EXT_meshopt_compression";
 const QUANTIZATION_EXTENSION = "KHR_mesh_quantization";
 // The pinned feature's own id. Sparse accessors are core glTF rather than an
 // extension, so the registry triggers the module on a predicate over the
@@ -66,10 +66,6 @@ const ACCESSOR_TYPES: Record<number, string> = {
 // chunk rewriter trusts documents it just parsed or built itself.
 function asRecords(value: unknown): JsonRecord[] {
     return Array.isArray(value) ? (value as JsonRecord[]) : [];
-}
-
-function numberValue(value: unknown, fallback = 0): number {
-    return typeof value === "number" ? value : fallback;
 }
 
 /**
@@ -124,7 +120,7 @@ async function pinnedArtifact(name: string): Promise<Buffer> {
 const dracoModules = new Map<string, Promise<unknown>>();
 
 /** The `MeshoptDecoder` object `meshopt_decoder.js` defines, ready. */
-export interface MeshoptDecoderValue {
+interface MeshoptDecoderValue {
     readonly ready: unknown;
     decodeGltfBuffer(
         target: Uint8Array,
@@ -174,24 +170,6 @@ async function instantiateMeshoptDecoder(
             Reflect.apply(decode, value, args);
         },
     };
-}
-
-/** The meshoptimizer release the pin's `meshopt_decoder.js` is built from. */
-export async function pinnedMeshoptVersion(): Promise<string> {
-    const glue = (await pinnedArtifact("meshopt_decoder.js")).toString("utf8");
-    const version = /Built from meshoptimizer (\d+(?:\.\d+)+)/.exec(glue)?.[1];
-    if (!version)
-        throw new Error(
-            "The pinned meshopt_decoder.js names no meshoptimizer release.",
-        );
-    return version;
-}
-
-/** The pin's own `meshopt_decoder.js`, ready, as the browser runs it. */
-export async function pinnedMeshoptDecoder(): Promise<MeshoptDecoderValue> {
-    return instantiateMeshoptDecoder(
-        await pinnedArtifact("meshopt_decoder.js"),
-    );
 }
 
 const meshoptFeatures = new Map<string, Promise<PinnedPreParseFeature>>();

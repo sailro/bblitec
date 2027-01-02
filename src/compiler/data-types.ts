@@ -1,13 +1,9 @@
-import type { HandleKind } from "./data-types/model.js";
+import type { HandleKind } from "./data-types/handle-kinds.js";
 import ts from "typescript";
 import { declaredIn, declaredInDomLibrary, libraryName } from "./symbols.js";
-import { callSignatures, inheritsFrom } from "./type-facts.js";
-export type { DataType } from "./data-types/model.js";
+import { inheritsFrom } from "./type-facts.js";
 export { handleCppType } from "./data-types/handles.js";
-export {
-    pinnedSourceHandleKind,
-    pinnedRecordHandleKind,
-} from "./data-types/pinned-handles.js";
+export { pinnedRecordHandleKind } from "./data-types/pinned-handles.js";
 
 export function propertyIsReadOnly(property: ts.Symbol): boolean {
     return (property.declarations ?? []).some(
@@ -18,24 +14,6 @@ export function propertyIsReadOnly(property: ts.Symbol): boolean {
             declaration.modifiers?.some(
                 (modifier) => modifier.kind === ts.SyntaxKind.ReadonlyKeyword,
             ),
-    );
-}
-
-/**
- * A type the engine declares with no members (`interface NavigationPlugin {}`):
- * an object only the engine makes, which no program record is natively.
- */
-export function isOpaqueEngineObject(
-    checker: ts.TypeChecker,
-    type: ts.Type,
-): boolean {
-    return (
-        declaredIn(type.symbol, "babylon") &&
-        (type.symbol.flags & ts.SymbolFlags.Interface) !== 0 &&
-        checker.getPropertiesOfType(type).length === 0 &&
-        callSignatures(checker, type, "exact").length === 0 &&
-        type.getConstructSignatures().length === 0 &&
-        checker.getIndexInfosOfType(type).length === 0
     );
 }
 

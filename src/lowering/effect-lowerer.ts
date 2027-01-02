@@ -105,8 +105,23 @@ function assertFullscreenEffectContract(
         contract.modulePath,
         contract.taskSymbol,
     ).declaration;
-    const draw = context.findNodes(
+    assertFullscreenDraw(
+        context,
         task,
+        `${contract.label} task`,
+        contract.label,
+    );
+}
+
+/** The scope records one `draw`, of the three fullscreen vertices. */
+function assertFullscreenDraw(
+    context: LoweringContext,
+    scope: ts.Node,
+    owner: string,
+    label: string,
+): void {
+    const draw = context.findNodes(
+        scope,
         (node): node is ts.CallExpression =>
             ts.isCallExpression(node) &&
             ts.isPropertyAccessExpression(node.expression) &&
@@ -114,14 +129,14 @@ function assertFullscreenEffectContract(
     )[0];
     if (!draw || draw.arguments.length !== 1) {
         context.contractError(
-            task,
-            `Pinned ${contract.label} task no longer records one draw call.`,
+            scope,
+            `Pinned ${owner} no longer records one draw call.`,
         );
     }
     context.assertExpressionShape(
         draw.arguments[0]!,
         "3",
-        `${contract.label} fullscreen vertex count`,
+        `${label} fullscreen vertex count`,
     );
 }
 
@@ -375,33 +390,6 @@ export class EffectLowerer {
 namespace bbl {
 
 ${this.lowerTextureSampler()}
-// createEffectWrapper: a pure-state handle. createBindingSlots allocates one
-// slot per declared binding, which generation already resolved into the
-// variant table, so creating the record is filling the texture slots the
-// descriptor named.
-EffectWrapperHandle create_effect_wrapper(
-    Engine& engine,
-    std::uint32_t variant) {
-    const upstream::EffectVariantEntry& entry =
-        upstream::effect_variants.at(variant);
-    EffectWrapperRecord wrapper;
-    wrapper.variant = variant;
-    for (std::size_t index = 0; index < entry.binding_count; ++index) {
-        const upstream::EffectVariantBinding& binding =
-            upstream::effect_variant_bindings.at(entry.first_binding + index);
-        if (binding.kind != upstream::EffectBindingKind::texture) continue;
-        EffectTextureSlot slot;
-        slot.name = std::string(binding.name);
-        slot.binding = binding.binding;
-        slot.depth_texture = binding.depth_texture;
-        slot.view_dimension = binding.view_dimension;
-        wrapper.textures.push_back(std::move(slot));
-    }
-    engine.effect_wrappers.push_back(std::move(wrapper));
-    return EffectWrapperHandle{
-        static_cast<std::uint32_t>(engine.effect_wrappers.size() - 1)};
-}
-
 // setEffectUniforms: the single-payload arm, which writes the wrapper's
 // first uniform slot. The pin refuses a wrapper with no uniform binding and
 // so does this.
@@ -434,128 +422,6 @@ void set_effect_uniforms(
 }
 
 ${this.lowerTextureSlotLookup()}
-// The layout's view dimension: \`"3d"\` exactly for a Texture3D, whose view is
-// \`dimension: "3d"\`, and \`"2d-array"\` exactly for a CSM receiver texture.
-static void require_effect_view_dimension(const EffectTextureSlot& slot,
-                                          EffectViewDimension dimension) {
-    if (slot.view_dimension != dimension)
-        throw std::runtime_error("Effect texture view dimension does not match its binding layout.");
-}
-
-// setEffectTexture: the slot findTextureSlot matches, by name or binding.
-void set_effect_texture(
-    Engine& engine,
-    EffectWrapperHandle effect,
-    const EffectBindingKey& key,
-    SolidTexture texture) {
-    EffectTextureSlot& slot =
-        find_effect_texture_slot(${recordAt("engine.effect_wrappers", "effect")}, key);
-    if (slot.depth_texture)
-        throw std::runtime_error("Effect depth bindings require a depth texture.");
-    require_effect_view_dimension(slot, EffectViewDimension::texture_2d);
-    slot.texture = texture;
-    slot.pixels_texture.reset();
-    slot.render_texture.reset();
-    slot.csm_texture.reset();
-    slot.set = true;
-}
-
-void set_effect_texture(
-    Engine& engine,
-    EffectWrapperHandle effect,
-    const EffectBindingKey& key,
-    PixelsTexture texture) {
-    EffectTextureSlot& slot =
-        find_effect_texture_slot(${recordAt("engine.effect_wrappers", "effect")}, key);
-    if (slot.depth_texture)
-        throw std::runtime_error("Effect depth bindings require a depth texture.");
-    require_effect_view_dimension(slot, texture.depth ? EffectViewDimension::texture_3d
-                                                      : EffectViewDimension::texture_2d);
-    slot.pixels_texture = std::move(texture);
-    slot.render_texture.reset();
-    slot.csm_texture.reset();
-    slot.set = true;
-}
-
-void set_effect_texture(
-    Engine& engine,
-    EffectWrapperHandle effect,
-    const EffectBindingKey& key,
-    const StoredTexture& texture) {
-    // A render-target or solid texture facade that passed through plain
-    // data keeps its source.
-    if (const auto* target = stored_render_texture(texture)) {
-        set_effect_texture(engine, effect, key, *target);
-        return;
-    }
-    if (const auto* solid = stored_solid_texture(texture)) {
-        set_effect_texture(engine, effect, key, *solid);
-        return;
-    }
-#if BBLITE_SHADOWS_CSM
-    if (const auto* csm = stored_csm_receiver_texture(texture)) {
-        set_effect_csm_texture(engine, effect, key, *csm);
-        return;
-    }
-#endif
-    const auto* pixels = std::get_if<PixelsTexture>(&texture);
-    if (!pixels)
-        throw std::runtime_error("Effect file-texture bindings are not represented.");
-    set_effect_texture(engine, effect, key, *pixels);
-}
-
-void set_effect_texture(
-    Engine& engine,
-    EffectWrapperHandle effect,
-    const EffectBindingKey& key,
-    RenderTextureRef texture) {
-    EffectTextureSlot& slot =
-        find_effect_texture_slot(${recordAt("engine.effect_wrappers", "effect")}, key);
-    if (texture.source != RenderTextureSource::render_target)
-        throw std::runtime_error("setEffectTexture requires a render-target texture.");
-    if (texture.depth_only != slot.depth_texture)
-        throw std::runtime_error("Effect texture sample type does not match its binding layout.");
-    require_effect_view_dimension(slot, EffectViewDimension::texture_2d);
-    slot.render_texture = texture;
-    slot.pixels_texture.reset();
-    slot.csm_texture.reset();
-    slot.set = true;
-}
-
-#if BBLITE_SHADOWS_CSM
-// A CSM receiver texture: the generator's depth array (\`dimension: "2d-array"\`)
-// with its comparison sampler, which the pass binds when the scene records it.
-void set_effect_csm_texture(
-    Engine& engine,
-    EffectWrapperHandle effect,
-    const EffectBindingKey& key,
-    ShadowGeneratorHandle generator) {
-    EffectTextureSlot& slot =
-        find_effect_texture_slot(${recordAt("engine.effect_wrappers", "effect")}, key);
-    require_csm_receiver_generator(engine, generator);
-    if (!slot.depth_texture)
-        throw std::runtime_error("Effect texture sample type does not match its binding layout.");
-    require_effect_view_dimension(slot, EffectViewDimension::texture_2d_array);
-    slot.csm_texture = generator;
-    slot.pixels_texture.reset();
-    slot.render_texture.reset();
-    slot.set = true;
-}
-#endif
-
-EffectRendererHandle create_effect_renderer(
-    Engine& engine,
-    EffectWrapperHandle effect,
-    EffectRendererOptions options) {
-    EffectRendererRecord renderer;
-    renderer.effect = effect;
-    renderer.clear = options.clear;
-    renderer.clear_color = options.clear_color;
-    engine.effect_renderers.push_back(renderer);
-    return EffectRendererHandle{
-        static_cast<std::uint32_t>(engine.effect_renderers.size() - 1)};
-}
-
 // registerEffectRenderer: registration order is draw order across rendering
 // contexts, as it is for the sprite half.
 void register_effect_renderer(
@@ -574,19 +440,9 @@ ${
     engine.rendering_contexts.push_back(${renderingContextKind(this.context, "src/effect/effect-renderer.ts")}, renderer);
 }
 
-TaskHandle create_effect_render_task(
-    Engine& engine,
-    EffectTaskOptions options) {
-    if (options.target.value >= engine.render_targets.size()) {
-        throw std::runtime_error("Effect render task target is invalid.");
-    }
-    FrameTaskRecord task;
-    task.kind = FrameTaskKind::effect;
-    task.effect = std::move(options);
-    return append_frame_task(engine, std::move(task));
-}
 ${taskScissor ? `\n${lowerEffectTaskScissor(this.context)}` : ""}${disposal || taskBuild || taskMethodSlots ? lowerEffectWrapperDisposal(this.context, disposal) : ""}${taskDisposal || taskMethodSlots ? lowerEffectTaskDisposal(this.context, taskMethodSlots) : ""}${taskMethodSlots ? lowerEffectTaskMethods(this.context) : ""}
 } // namespace bbl
+#include <bblite/detail/effect_renderer_impl.inl>
 `,
         };
     }
@@ -637,11 +493,12 @@ ${taskScissor ? `\n${lowerEffectTaskScissor(this.context)}` : ""}${disposal || t
             [{ cpp: "key_text" }],
         );
         return `// ${this.context.provenance(effectModule, "setEffectTexture, findTextureSlot, matchesBinding")}
-static EffectTextureSlot& find_effect_texture_slot(
-    EffectWrapperRecord& wrapper,
+EffectTextureSlot& find_effect_texture_slot(
+    Engine& engine,
+    EffectWrapperHandle effect,
     const EffectBindingKey& key) {
     const double* index = std::get_if<double>(&key);
-    for (EffectTextureSlot& slot : wrapper.textures) {
+    for (EffectTextureSlot& slot : ${recordAt("engine.effect_wrappers", "effect")}.textures) {
         if (index ? static_cast<double>(slot.binding) == *index
                   : slot.name == std::get<std::string>(key) ||
                         std::to_string(slot.binding) == std::get<std::string>(key))
@@ -829,23 +686,11 @@ TextureSamplerState effect_texture_sampler() {
 
         // The shared contract checks the task; the classic module also owns
         // a registered renderer with the same fullscreen draw.
-        const draw = this.context.findNodes(
+        assertFullscreenDraw(
+            this.context,
             renderer,
-            (node): node is ts.CallExpression =>
-                ts.isCallExpression(node) &&
-                ts.isPropertyAccessExpression(node.expression) &&
-                node.expression.name.text === "draw",
-        )[0];
-        if (!draw || draw.arguments.length !== 1) {
-            this.context.contractError(
-                renderer,
-                "Pinned createEffectRenderer no longer records one draw call.",
-            );
-        }
-        this.context.assertExpressionShape(
-            draw.arguments[0]!,
-            "3",
-            "createEffectRenderer fullscreen vertex count",
+            "createEffectRenderer",
+            "createEffectRenderer",
         );
     }
 }

@@ -108,7 +108,7 @@ template <class T> [[nodiscard]] js::Error class_error(const std::shared_ptr<T>&
 template <std::size_t N> [[nodiscard]] js::Tuple<N> json_tuple(const js::JsonValue& value) {
     if (!value.is_array() || value.length() != static_cast<double>(N))
         throw std::logic_error("A pinned value narrowed to a tuple is not one.");
-    auto numbers = std::make_shared<std::vector<double>>();
+    auto numbers = std::make_shared<js::NumberStorage>();
     numbers->reserve(N);
     for (std::size_t index = 0; index < N; ++index)
         numbers->push_back(json_number(value.at(static_cast<double>(index))));

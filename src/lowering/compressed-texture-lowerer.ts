@@ -3,12 +3,17 @@
 import ts from "typescript";
 import { containsPinnedErrorMessage } from "./pinned-error.js";
 import { LoweredSource, LoweringContext } from "./context.js";
+import { snakeCase } from "../cpp-literals.js";
 import { compressedTextureFormat as layout } from "../compressed-texture-format.js";
 import { pinnedHeader } from "./pinned-header.js";
 import { textureSamplerStateCpp } from "../pinned-address-modes.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import type { PinnedBinding } from "./pinned-numeric-lowerer.js";
-import { variableKind, sameSource } from "../compiler/syntax.js";
+import {
+    variableKind,
+    sameSource,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 
 const KTX_MODULE = "src/texture/ktx-loader.ts";
 const FORMATS_MODULE = "src/texture/compressed-formats.ts";
@@ -698,12 +703,7 @@ export class CompressedTextureLowerer {
                 "Expected one compressed mip upload loop.",
             );
         const initializer = loop.initializer;
-        const index =
-            initializer &&
-            ts.isVariableDeclarationList(initializer) &&
-            initializer.declarations.length === 1
-                ? initializer.declarations[0]
-                : undefined;
+        const index = soleDeclaration(initializer);
         if (
             !index ||
             !ts.isIdentifier(index.name) ||
@@ -784,11 +784,8 @@ export class CompressedTextureLowerer {
                 calls: new Map(),
                 statement: (statement, lowerer, indent) => {
                     if (ts.isVariableStatement(statement)) {
-                        const variable =
-                            statement.declarationList.declarations[0];
+                        const variable = soleDeclaration(statement);
                         if (
-                            statement.declarationList.declarations.length ===
-                                1 &&
                             variable &&
                             ts.isIdentifier(variable.name) &&
                             variable.name.text === "mip" &&
@@ -904,6 +901,7 @@ FileTexture load_ktx2_texture(Engine& engine, const std::string& path, bool srgb
             header: pinnedHeader(
                 [
                     "<bblite/runtime.hpp>",
+                    "<bblite/units/compressed_texture_api.hpp>",
                     "",
                     "<array>",
                     "<cstdint>",
@@ -913,33 +911,11 @@ FileTexture load_ktx2_texture(Engine& engine, const std::string& path, bool srgb
                     "<vector>",
                 ],
                 `
-/**
- * One row of the pinned GL-internal-format table
- * (src/texture/compressed-formats.ts), block-compression rows only.
- */
-struct CompressedFormatInfo {
-    std::uint32_t gl_internal_format;
-    std::string_view gpu_format;
-    std::uint32_t block_width;
-    std::uint32_t block_height;
-    std::uint32_t block_bytes;
-};
-
 inline constexpr std::array<CompressedFormatInfo, ${rows.length}>
     compressed_formats{{
 ${rowLiterals}
 }};
 
-/** getCompressedFormat: the row a KTX1 glInternalFormat names, or null. */
-const CompressedFormatInfo* compressed_format_for_gl(
-    std::uint32_t gl_internal_format);
-
-/** Views of the mip list recorded by the pinned parser at generation. */
-CompressedTexture read_compressed_texture(std::vector<std::uint8_t> container);
-/** Views of the mip list over an externally owned byte slice (zero-copy). */
-CompressedTexture read_compressed_texture(
-    std::shared_ptr<const void> owner,
-    std::span<const std::uint8_t> bytes);
 `,
             ),
             source: `// ${this.context.provenance(
@@ -949,11 +925,10 @@ CompressedTexture read_compressed_texture(
             )}
 #include <bblite/upstream/compressed_texture.hpp>
 
+#include <bblite/compressed_package.hpp>
 #include <bblite/pal.hpp>
 
-#include <algorithm>
-#include <stdexcept>
-#include <string>
+#include <utility>
 
 namespace bbl::upstream {
 namespace {
@@ -964,75 +939,37 @@ ${magic
     .join("\n")}
 };
 
-std::uint32_t read_u32(
-    std::span<const std::uint8_t> bytes,
-    std::size_t offset) {
-    if (offset + 4 > bytes.size()) {
-        throw std::runtime_error("KTX: read past end of file");
-    }
-    return static_cast<std::uint32_t>(bytes[offset]) |
-        (static_cast<std::uint32_t>(bytes[offset + 1]) << 8) |
-        (static_cast<std::uint32_t>(bytes[offset + 2]) << 16) |
-        (static_cast<std::uint32_t>(bytes[offset + 3]) << 24);
-}
-
-std::string hex(std::uint32_t value) {
-    static constexpr char digits[] = "0123456789abcdef";
-    std::string text;
-    do {
-        text.insert(text.begin(), digits[value & 0xfu]);
-        value >>= 4;
-    } while (value != 0);
-    return "0x" + text;
-}
+constexpr CompressedPackageLayout package_layout{
+${(
+    [
+        "headerBytes",
+        "glFormat",
+        "width",
+        "height",
+        "mipCount",
+        "mipBytes",
+        "mipOffset",
+        "mipLength",
+        "mipWidth",
+        "mipHeight",
+    ] as const
+)
+    .map((field) => `    .${snakeCase(field)} = ${layout[field]},`)
+    .join("\n")}
+};
 
 } // namespace
-
-const CompressedFormatInfo* compressed_format_for_gl(
-    std::uint32_t gl_internal_format) {
-    for (const CompressedFormatInfo& row : compressed_formats) {
-        if (row.gl_internal_format == gl_internal_format) return &row;
-    }
-    return nullptr;
-}
 
 namespace {
 
 CompressedTexture parse_compressed_texture(
     std::shared_ptr<const void> owner,
     std::span<const std::uint8_t> bytes) {
-    CompressedTexture texture;
-    texture.storage = std::move(owner);
-    if (bytes.size() < ${layout.headerBytes} ||
-        !std::equal(package_magic.begin(), package_magic.end(), bytes.begin())) {
-        throw std::runtime_error("Compressed texture: invalid packaged header");
-    }
-    const auto gl_format = read_u32(bytes, ${layout.glFormat});
-    const auto* format = compressed_format_for_gl(gl_format);
-    if (!format) throw std::runtime_error("Compressed texture: unknown format " + hex(gl_format));
-    texture.format = format->gpu_format;
-    texture.width = read_u32(bytes, ${layout.width});
-    texture.height = read_u32(bytes, ${layout.height});
-    const auto levels = read_u32(bytes, ${layout.mipCount});
-    if (!levels || levels > (bytes.size() - ${layout.headerBytes}) / ${layout.mipBytes}) {
-        throw std::runtime_error("Compressed texture: invalid mip table");
-    }
-    const std::size_t table_end = ${layout.headerBytes} + static_cast<std::size_t>(levels) * ${layout.mipBytes};
-    texture.mips.reserve(levels);
-    for (std::uint32_t level = 0; level < levels; ++level) {
-        const std::size_t entry = ${layout.headerBytes} + static_cast<std::size_t>(level) * ${layout.mipBytes};
-        const auto offset = read_u32(bytes, entry + ${layout.mipOffset});
-        const auto length = read_u32(bytes, entry + ${layout.mipLength});
-        if (offset < table_end || offset > bytes.size() || length > bytes.size() - offset) {
-            throw std::runtime_error("Compressed texture: mip data exceeds payload");
-        }
-        texture.mips.push_back({read_u32(bytes, entry + ${layout.mipWidth}),
-            read_u32(bytes, entry + ${layout.mipHeight}),
-            bytes.subspan(offset, length), {}});
-        auto& mip = texture.mips.back();
+    return read_compressed_package(
+        std::move(owner), bytes, package_magic, package_layout, compressed_format_for_gl,
+        [](CompressedMipLevel& mip, const CompressedFormatInfo* format) {
 ${this.lowerMipCopy()}
-    }
-    return texture;
+        });
 }
 
 } // namespace
@@ -1084,35 +1021,10 @@ FileTexture compressed_texture(
     return texture;
 }
 
-FileTexture load_compressed_texture(
-    Engine& engine,
-    const std::string& path,
-    bool invert_y) {
-    return compressed_texture(engine, pal::read_binary_file(path), invert_y);
-}
-
-FileTexture load_compressed_texture_variants(
-    Engine& engine,
-    const std::vector<std::string>& paths,
-    bool invert_y) {
-    if (paths.empty()) throw std::runtime_error("Compressed texture variants are empty.");
-    FileTexture texture = load_compressed_texture(engine, paths.front(), invert_y);
-    auto alternatives = std::make_shared<std::vector<CompressedTexture>>();
-    alternatives->reserve(paths.size() - 1);
-    for (std::size_t index = 1; index < paths.size(); ++index) {
-        auto candidate = upstream::read_compressed_texture(pal::read_binary_file(paths[index]));
-        if (candidate.width != texture.width || candidate.height != texture.height ||
-            (candidate.mips.size() > 1) != (texture.data.compressed.mips.size() > 1)) {
-            throw std::runtime_error("Compressed texture variants require matching dimensions and sampler rules.");
-        }
-        alternatives->push_back(std::move(candidate));
-    }
-    texture.data.compressed_alternatives = std::move(alternatives);
-    return texture;
-}
 ${ktx2 ? this.lowerKtx2Texture() : ""}
 
 } // namespace bbl
+#include <bblite/detail/compressed_texture_impl.inl>
 `,
         };
     }

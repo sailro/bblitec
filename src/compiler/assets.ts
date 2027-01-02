@@ -1,4 +1,4 @@
-import type { LoweringServices } from "./lowering-services.js";
+import type { ReachServices } from "./reach-services.js";
 // Asset registration: from a scene URL to a packaged local file.
 //
 // A reached asset URL registers once per (kind, source) pair and maps
@@ -15,9 +15,9 @@ import {
     type DeploymentOptions,
 } from "./deployment.js";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
-import { findRepositoryRoot, readUpstreamPin } from "../upstream-source.js";
+import { readUpstreamPin } from "../upstream-source.js";
 import { enclosingRepositoryRoot } from "../repository-root.js";
 import { pinnedLabPublicUrl } from "../pinned-lab-public.js";
 import { pinnedLabPublicAsset } from "../pinned-lab-materializers.js";
@@ -28,7 +28,7 @@ import type { EntryOptions } from "./entry-options.js";
 import { urlFilePath } from "../asset-source.js";
 import { stringLiteral } from "../cpp-literals.js";
 import { imageCodecForFileName } from "../image-codec-manifest.js";
-import { listFiles } from "./static-fetch.js";
+import { listFiles } from "../tooling/records.js";
 
 /**
  * What registering an asset reads of its compilation: its records, its
@@ -36,7 +36,7 @@ import { listFiles } from "./static-fetch.js";
  * provides.
  */
 export interface AssetRecordContext extends Pick<
-    LoweringServices,
+    ReachServices,
     "assets" | "assetOutputs" | "assetPayloads" | "cppString" | "fail"
 > {
     readonly options: EntryOptions & Pick<ResolvedCompileOptions, "hostPage">;
@@ -44,7 +44,7 @@ export interface AssetRecordContext extends Pick<
 
 /** An asset registration that also reads the source naming it. */
 export interface AssetRegistryContext
-    extends AssetRecordContext, Pick<LoweringServices, "symbols" | "unwrap"> {}
+    extends AssetRecordContext, Pick<ReachServices, "symbols" | "unwrap"> {}
 
 /** A packaged asset's path beside the executable, from its output name. */
 export function assetPathCpp(output: string): string {
@@ -292,7 +292,7 @@ export function registerUiImageAsset(
 
 /** What a document-relative asset URL resolves against: the host page, if any. */
 export interface DocumentAssetContext {
-    readonly options: Pick<LoweringServices["options"], "hostPage">;
+    readonly options: Pick<ReachServices["options"], "hostPage">;
 }
 
 /**
@@ -479,7 +479,7 @@ export function executedModuleReference(
 
 /** What `executedModuleReference` reads; the asset registry is a superset. */
 export interface ExecutedModuleReferenceContext extends Pick<
-    LoweringServices,
+    ReachServices,
     "symbols" | "options" | "unwrap" | "fail"
 > {}
 
@@ -511,10 +511,8 @@ export function resolveBundledAsset(
         entryFileName &&
         deployment.publicUrl === pinnedLabPublicUrl()
     ) {
-        const local = pinnedLabPublicAsset(
-            findRepositoryRoot(dirname(resolve(entryFileName))),
-            urlFilePath(source),
-        );
+        const root = enclosingRepositoryRoot(dirname(resolve(entryFileName)));
+        const local = root && pinnedLabPublicAsset(root, urlFilePath(source));
         if (local) return local;
     }
     if (source.startsWith("/") && entryFileName) {
@@ -541,6 +539,13 @@ export function resolveBundledAsset(
 export type PublicMirrorAssetKind =
     "texture" | "ktx2" | "gltf" | "env" | "fetch";
 
+/** Every file under `directory`, sorted; a missing directory throws. */
+export function listDirectoryFiles(directory: string): string[] {
+    if (!statSync(directory).isDirectory())
+        throw new Error(`${directory} is not a directory.`);
+    return listFiles(directory);
+}
+
 /** One lazy directory snapshot per reach, filtered by the loader predicates. */
 export function createPublicMirror(
     options: Pick<DeploymentOptions, "publicDir" | "mirrorPublicDir">,
@@ -555,7 +560,7 @@ export function createPublicMirror(
         if (!root) return undefined;
         const known = byKind.get(kind);
         if (known) return known.length ? known : undefined;
-        files ??= listFiles(root);
+        files ??= listDirectoryFiles(root);
         const accepts =
             kind === "texture"
                 ? (source: string) =>

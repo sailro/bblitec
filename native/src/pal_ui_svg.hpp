@@ -2,6 +2,7 @@
 
 #include <bblite/pal_ui.hpp>
 #include <bblite/pal_dom_events.hpp>
+#include <bblite/js_url.hpp>
 #include "pal_ui_svg_hit.hpp"
 #include "pal_ui_svg_path.hpp"
 #include <RmlUi/Core/StringUtilities.h>
@@ -94,16 +95,23 @@ inline bool ui_svg_shape_style_property(std::string_view property) {
 /** Parsed retained SVG `<image href>`: a packaged PNG/JPEG path/HTTP(S) URL or base64 data URL. */
 struct UiSvgImageHref {
     const char* mime = nullptr;
-    bool is_data_url = false;
+    /** A data URL's text; nothing for a path. */
+    std::optional<std::string> base64;
     std::string path;
 };
 
 [[nodiscard]] inline std::optional<UiSvgImageHref> ui_parse_svg_image_href(std::string_view value) {
-    const std::string value_lower = js::string_lower(std::string(value));
-    if (value_lower.starts_with("data:image/png;base64,"))
-        return UiSvgImageHref{"image/png", true, {}};
-    if (value_lower.starts_with("data:image/jpeg;base64,"))
-        return UiSvgImageHref{"image/jpeg", true, {}};
+    if (const auto body = js::data_url_body(value)) {
+        auto data = js::parse_base64_data_url(*body);
+        if (!data)
+            return std::nullopt;
+        const char* type = data->type == "image/png"    ? "image/png"
+                           : data->type == "image/jpeg" ? "image/jpeg"
+                                                        : nullptr;
+        if (!type)
+            return std::nullopt;
+        return UiSvgImageHref{type, std::move(data->base64), {}};
+    }
     std::string_view clean = value;
     if (const auto cut = clean.find_first_of("?#"); cut != std::string_view::npos)
         clean = clean.substr(0, cut);
@@ -128,7 +136,7 @@ struct UiSvgImageHref {
         clean.remove_prefix(1);
     if (clean.empty())
         return std::nullopt;
-    return UiSvgImageHref{mime, false, std::string(clean)};
+    return UiSvgImageHref{mime, std::nullopt, std::string(clean)};
 }
 
 /** A shape's cascaded stylesheet and style-write value of a property, empty when none sets it. */
@@ -328,8 +336,7 @@ inline UiSvgMarkup ui_svg_markup(const Engine& engine, UiElementHandle root_hand
         if ((!record.text.empty() && !text_element(record)) || !record.inner_rml.empty())
             throw std::runtime_error("Retained SVG accepts authored shape and text children only.");
         // DOM input reaches a shape through its hit geometry; an RmlUi listener has no element.
-        if (ui_svg_shape(record) &&
-            (!record.event_callbacks.empty() || !record.click_callbacks.empty()))
+        if (ui_svg_shape(record) && !record.event_callbacks.empty())
             throw std::runtime_error("SVG shape listeners require DOM input.");
         for (const auto& [name, value] : record.style_properties)
             if (ui_svg_shape(record) && !(text_element(record) ? ui_svg_text_style_property(name)

@@ -15,9 +15,18 @@ import {
 } from "../src/typescript-transpile.js";
 import { doctoredContext } from "./doctored-store.js";
 import {
+    cppSection,
     optionalNativeFixtureTools,
     runGeneratedProgram,
 } from "./native-fixture.js";
+import { nativeUnitSource } from "./unit-native-sources.js";
+
+/** The loader's texture caches, over the image, sampler and texture types a fixture defines. */
+const textureCaches = cppSection(
+    nativeUnitSource("units/gltf_materials.hpp"),
+    "struct GltfTextureCache {",
+    "struct PbrSceneHookRegistry {",
+);
 
 test("glTF texture cache follows source keying, image identity and upload retry", (t) => {
     const tools = optionalNativeFixtureTools(false);
@@ -145,12 +154,14 @@ test("glTF texture cache follows source keying, image identity and upload retry"
         "gltf-texture-cache",
         `#include <bblite/js_data.hpp>
         using GltfMaterialImage = std::shared_ptr<int>;
+        using GltfMaterialSampler = std::shared_ptr<int>;
         struct GltfMaterialTexture {
             GltfMaterialImage image;
             bool srgb = false;
             unsigned serial = 0;
             explicit operator bool() const { return bool(image); }
         };
+        ${textureCaches}
         ${checks.join("\n")}
         int main() { variant0::check(); variant1::check(); variant2::check(); }
     `,
@@ -386,6 +397,7 @@ test("sampled wrappers and extension caches follow source branching, keys and up
             GltfMaterialTexture clone() const { return *this; }
             explicit operator bool() const { return bool(image); }
         };
+        ${textureCaches}
         ${checks.join("\n")}
         int main() { ${contexts.map((_context, index) => `variant${index}::check();`).join(" ")} }
     `,

@@ -24,3 +24,15 @@ for (const thin of [false, true])
             );
         },
     );
+
+test(
+    "an observer registered before floating origin reads no region's events",
+    { skip: !tools },
+    () => {
+        runGeneratedPhysicsFixture(tools!, "physics-region-events", [
+            "physics:world",
+            "physics:trigger",
+            "physics:floating-origin",
+        ]);
+    },
+);

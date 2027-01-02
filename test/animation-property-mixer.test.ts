@@ -145,7 +145,7 @@ test("weighted property traversal follows source early-out, clock and weight mut
             `#include <bblite/runtime.hpp>
 #include <nlohmann/json.hpp>
 #include <fstream>
-namespace bbl {void mark_mesh_dirty(Engine&,MeshHandle){}}
+namespace bbl {void node_trs_written(Engine&,MeshHandle){} Vec4d node_rotation_quaternion(const Engine&,MeshHandle){return {0,0,0,1};}}
 using Json=nlohmann::json;
 int main(){using namespace bbl;Engine engine;auto manager=create_animation_manager(engine);enable_property_animation_blending(manager);Json result=Json::array(),events=Json::array();int identities[2]{};
  for(int index=0;index<3;++index){const float value=static_cast<float>(index+2);const auto clip=create_property_animation_clip("clip",{{PropertyAnimationPath::record_scalar,PropertyAnimationComponent::whole_lane,PropertyAnimationInterpolation::linear,false,{{0,{value}},{1,{value*2}}}}},60);

@@ -1,14 +1,17 @@
 import type {
+    Feature,
     PbrMaterialStateWrites,
     SceneMeshManifest,
     ScenePbrMaterialManifest,
     ShadowGeneratorManifest,
 } from "./compiler/types.js";
 import { PbrMaterialStates } from "./pinned-pbr-material-states.js";
-import type {
-    PbrMaterialStateRow,
-    RuntimeGltfPbrProfile,
-} from "./pinned-pbr-variant-cpp.js";
+import type { PbrMaterialStateRow } from "./pinned-pbr-variant-cpp.js";
+import {
+    runtimeGltfPbrMaterial,
+    runtimeGltfPbrProfiles,
+    type RuntimeGltfPbrProfile,
+} from "./runtime-gltf-pbr-profiles.js";
 import {
     mergePbrStateWrites,
     pbrEsmShadowView,
@@ -36,6 +39,7 @@ import type { JsonRecord } from "./json-fields.js";
 import { nodeGeometryAssetRefusal } from "./node-geometry-assets.js";
 import type { CompileAsset, CompileResult } from "./compiler/types.js";
 import type { GeneratedTree } from "./generated-tree.js";
+import { sharedPinnedContext } from "./lowering/context.js";
 import type {
     GltfContainerProfile,
     MeshProfileTable,
@@ -68,9 +72,13 @@ import {
     type NodeVariantManifestEntry,
 } from "./pinned-node-material-cpp.js";
 import { composeNodeMaterial } from "./pinned-node-material.js";
+import {
+    reachedToneMappingStates,
+    type ToneMappingState,
+} from "./pinned-tone-mapping-states.js";
 import type { PinnedVariantManifestEntry } from "./pinned-pbr-variant-output.js";
 import { writePinnedPbrVariants } from "./pinned-pbr-variant-output.js";
-import { pinnedSceneArms } from "./pinned-scene-arms.js";
+import { pinnedSceneArms, type PinnedSceneArm } from "./pinned-scene-arms.js";
 import { pinnedVolumetricFogPbrTaskExtensions } from "./pinned-volumetric-fog.js";
 import { reachedRectAreaLightings } from "./pinned-rect-area-lights.js";
 import { reachedLightKinds, type LightKind } from "./compiler/types.js";
@@ -240,8 +248,8 @@ function meshOpacityReach(
  *  consumes, under the names it consumed them by when they were inline. */
 interface ComposedScenePipeline {
     lightKinds: LightKind[];
-    /** The upstream loader/runtime tone-mapping states this scene can reach. */
-    toneMappingStates: boolean[];
+    /** The tone-mapping states this program's scenes reach, with their reasons. */
+    toneMappingStates: readonly ToneMappingState[];
     gltfAssets: CompileAsset[];
     /** Composition-table row for each source PBR creation profile. */
     scenePbrMaterialIndices: number[];
@@ -459,35 +467,27 @@ export async function composeScenePipeline({
         CompileAsset,
         ReturnType<typeof composeGltfMaterials>
     >();
-    // Tone mapping is loader state, not an alias for IBL. The upstream .env
-    // loader and EXT_lights_image_based enable it, whereas HDR explicitly
-    // disables it and DDS / procedural sky leave the scene default (off) in
-    // place. Preserve every state reachable when loader kinds are mixed; an
-    // explicit scene assignment makes both states reachable regardless of
-    // asset presence.
-    const loaderEnablesToneMapping =
-        result.manifest.features.includes("environment:env") ||
-        assetJoin.imageBasedLight;
-    const loaderLeavesToneMappingOff =
-        !hasEnvironment ||
-        result.manifest.optionalEnvironment === true ||
-        result.manifest.features.includes("environment:hdr") ||
-        result.manifest.features.includes("environment:dds") ||
-        result.manifest.features.includes("environment:procedural-sky");
-    const toneMappingStates = [
-        ...(loaderLeavesToneMappingOff ||
-        result.manifest.mutableToneMappingEnabled
-            ? [false]
-            : []),
-        ...(loaderEnablesToneMapping ||
-        result.manifest.mutableToneMappingEnabled
-            ? [true]
-            : []),
-    ];
-    // `environment:ibl` is only reached by one of the loader cases above,
-    // but retaining the default makes this orchestration safe for a caller
-    // constructing a minimal manifest directly.
-    if (toneMappingStates.length === 0) toneMappingStates.push(false);
+    const optionalEnvironment = result.manifest.optionalEnvironment === true;
+    // A program every scene of which may draw without its environment
+    // composes both ways throughout, whatever its scenes load.
+    const environmentless =
+        hasEnvironment && !optionalEnvironment
+            ? result.manifest.environmentlessScenes
+            : undefined;
+    const drawsEnvironmentless =
+        environmentless !== undefined &&
+        (environmentless.meshes?.length !== 0 ||
+            environmentless.assets?.length !== 0);
+    const toneMapping = {
+        features: result.manifest.features,
+        imageBasedLight: assetJoin.imageBasedLight,
+        optionalEnvironment,
+        mutable: result.manifest.mutableToneMappingEnabled,
+    };
+    const toneMappingStates = reachedToneMappingStates(sharedPinnedContext(), {
+        ...toneMapping,
+        optionalEnvironment: optionalEnvironment || drawsEnvironmentless,
+    });
     const staticLightKinds =
         !result.manifest.dynamicSceneLights &&
         !assetJoin.assetLightsReached &&
@@ -498,19 +498,25 @@ export async function composeScenePipeline({
         result.manifest.shadowGenerators.length > 0 &&
         (result.manifest.shadowReceiverMeshes.length > 0 ||
             result.manifest.dynamicShadowReceivers);
-    const staticArms = staticLightKinds
-        ? (result.manifest.registeredSceneLightKinds ?? [staticLightKinds])
-              .map((kinds) =>
-                  staticSceneLightArms(kinds ?? [], hasShadowReceiver),
-              )
-              .reduce((all, arms) => ({
-                  lightKinds: [
-                      ...new Set([...all.lightKinds, ...arms.lightKinds]),
-                  ],
-                  multiLight: all.multiLight || arms.multiLight,
-                  noLight: all.noLight || arms.noLight,
-              }))
-        : undefined;
+    const unionLightArms = (
+        scenes: readonly (readonly LightKind[] | null)[],
+    ): ReturnType<typeof staticSceneLightArms> =>
+        scenes
+            .map((kinds) =>
+                staticSceneLightArms(kinds ?? [], hasShadowReceiver),
+            )
+            .reduce((all, arms) => ({
+                lightKinds: [
+                    ...new Set([...all.lightKinds, ...arms.lightKinds]),
+                ],
+                multiLight: all.multiLight || arms.multiLight,
+                noLight: all.noLight || arms.noLight,
+            }));
+    const staticArms =
+        staticLightKinds &&
+        unionLightArms(
+            result.manifest.registeredSceneLightKinds ?? [staticLightKinds],
+        );
     const fogPrograms = result.manifest.volumetricFogPrograms ?? [];
     const primaryFog = fogPrograms[0];
     const pbrTaskExtensions =
@@ -537,19 +543,14 @@ export async function composeScenePipeline({
                       : {}),
               })
             : undefined;
-    const sceneArms = await pinnedSceneArms({
-        lightKinds: staticArms?.lightKinds ?? lightKinds,
-        multiLight: staticArms?.multiLight ?? lightKinds.length > 0,
-        noLight: staticArms?.noLight ?? true,
-        toneMapping: toneMappingStates,
-        ...(result.manifest.toneMapping
-            ? { toneMappingName: result.manifest.toneMapping }
+    const fog = result.manifest.features.includes("renderer:late-fog")
+        ? [false, true]
+        : result.manifest.features.includes("renderer:fog");
+    const armFacts = {
+        ...(result.manifest.toneMappings
+            ? { toneMappings: result.manifest.toneMappings }
             : {}),
-        environment:
-            hasEnvironment && result.manifest.optionalEnvironment
-                ? [false, true]
-                : hasEnvironment,
-        fog: result.manifest.features.includes("renderer:fog"),
+        fog,
         ...(rectAreaLightings ? { rectAreaLightings } : {}),
         ...(pbrTaskExtensions?.opaque !== undefined
             ? { taskExtension: pbrTaskExtensions.opaque }
@@ -557,7 +558,35 @@ export async function composeScenePipeline({
         ...(pbrTaskExtensions?.alpha !== undefined
             ? { alphaTaskExtension: pbrTaskExtensions.alpha }
             : {}),
-    });
+    };
+    /** The arms of scenes under `lights`, or under any the program reaches, with the tone mapping `states`. */
+    const armsOf = (
+        lights: ReturnType<typeof staticSceneLightArms> | undefined,
+        states: readonly ToneMappingState[],
+        environment: boolean | readonly boolean[],
+        kinds = lightKinds,
+    ): Promise<readonly PinnedSceneArm[]> =>
+        pinnedSceneArms({
+            ...armFacts,
+            ...(lights ?? {
+                lightKinds: kinds,
+                multiLight: kinds.length > 0,
+                noLight: true,
+            }),
+            toneMapping: [false, true].filter((enabled) =>
+                states.some((state) => state.enabled === enabled),
+            ),
+            environment,
+        });
+    const sceneArms = await armsOf(
+        staticArms,
+        reachedToneMappingStates(sharedPinnedContext(), toneMapping),
+        optionalEnvironment
+            ? [false, true]
+            : environmentless
+              ? [true]
+              : hasEnvironment,
+    );
     // The pin's enableSceneTransmission marks every material in the scene
     // `_linearImageProcessing` in its transaction, so each composed
     // fragment wraps its processing tail in `if(scene.vImageInfos.w>=0.0)`
@@ -573,6 +602,56 @@ export async function composeScenePipeline({
         linearImageProcessing,
         ...(clusteredLights ? { clusteredLights } : {}),
     };
+    // Two scenes of one program differ in what the pin reads off each: its
+    // environment, its lights and its clustered light field. A material
+    // composes for the scenes it can be drawn in.
+    const allScenes = {
+        arms: sceneArms,
+        options: sceneComposeOptions,
+        draws: (_material: ScenePbrMaterialManifest): boolean => true,
+        drawsAsset: (_asset: CompileAsset): boolean => true,
+        drawsRuntimeAssets: true,
+    };
+    const sceneGroups: (typeof allScenes)[] = [allScenes];
+    if (environmentless && drawsEnvironmentless) {
+        const { meshes, assets } = environmentless;
+        const anyLight =
+            environmentless.lightKinds === null ||
+            (assetJoin.assetLightsReached && assets?.length !== 0);
+        sceneGroups.push({
+            arms: await armsOf(
+                staticArms &&
+                    !environmentless.registeredLightKinds.includes(null)
+                    ? unionLightArms(environmentless.registeredLightKinds)
+                    : undefined,
+                reachedToneMappingStates(sharedPinnedContext(), {
+                    ...toneMapping,
+                    features: [],
+                    imageBasedLight: false,
+                }),
+                [false],
+                anyLight
+                    ? lightKinds
+                    : lightKinds.filter((kind) =>
+                          environmentless.lightKinds?.includes(kind),
+                      ),
+            ),
+            options: {
+                linearImageProcessing,
+                ...(clusteredLights && environmentless.clusteredLights
+                    ? { clusteredLights }
+                    : {}),
+            },
+            draws: ({ unknownSceneMesh, sceneMeshIndices }) =>
+                meshes === null ||
+                unknownSceneMesh === true ||
+                (sceneMeshIndices?.some((index) => meshes.includes(index)) ??
+                    true),
+            drawsAsset: ({ output }) =>
+                assets === null || assets.includes(output),
+            drawsRuntimeAssets: assets === null,
+        });
+    }
     // The runtime keys the variant table by material handle, which is
     // creation order: each glTF load appends its materials, and a scene
     // material appends where its `createPbrMaterial` runs. The recorded glTF
@@ -906,11 +985,10 @@ export async function composeScenePipeline({
     for (const [assetIndex, asset] of gltfAssets.entries()) {
         const materialIndexBase = assetMaterialBases[assetIndex]!;
         const document = gltfAssetDocument(documents, asset);
-        // The scene facts every material sees, plus the ones this container
-        // alone carries: `setPbrUnlit` over its own flattened mesh list is
-        // the container's, not the scene's, so it travels with the asset.
-        const assetComposeOptions = {
-            ...sceneComposeOptions,
+        // The facts this container alone carries, beside the scene facts
+        // every material sees: `setPbrUnlit` over its own flattened mesh list
+        // is the container's, not the scene's, so it travels with the asset.
+        const containerOptions = {
             ...(asset.sceneUnlit ? { sceneUnlit: asset.sceneUnlit } : {}),
             // The lightmap walk's own filter, folded here against the
             // document: which renderables it reaches is the document's
@@ -939,7 +1017,7 @@ export async function composeScenePipeline({
                 ? { shadowLights, shadowLightSets, perMeshLightLists }
                 : {};
         const assetVariantOptions = {
-            ...assetComposeOptions,
+            ...containerOptions,
             ...(asset.selectedVariant
                 ? { selectedVariant: asset.selectedVariant }
                 : {}),
@@ -948,91 +1026,98 @@ export async function composeScenePipeline({
         };
         let pendingComposition = gltfMaterialCompositionsByAsset.get(asset);
         if (!pendingComposition) {
-            pendingComposition = composeGltfMaterials(
-                document,
-                assetComposeOptions,
-            );
+            pendingComposition = composeGltfMaterials(document, {
+                ...sceneComposeOptions,
+                ...containerOptions,
+            });
             gltfMaterialCompositionsByAsset.set(asset, pendingComposition);
         }
         const composed = await pendingComposition;
         assetMetallicReflectanceRegistered ||= composed.some(
             (material) => material.metallicReflectanceRegistered,
         );
-        const variants = await composeRenderableVariants(
-            document,
-            sceneArms,
-            materialIndexBase,
-            {
-                ...assetVariantOptions,
-                // The two are INDEPENDENT: a baked mesh rewrites its
-                // skeleton bit to MSH_VAT, and a dynamic receiver widens
-                // the same sets by the receiver bits. Chaining them as
-                // else-arms dropped the VAT rewrite from any scene that
-                // had both, and dropped the shadow lights from any scene
-                // that had a baked mesh. The base rows go through the VAT
-                // rewrite first, then the widening, then the light lists
-                // ride along when there are receivers.
-                meshFeatureSets: runtimePbrAssetFeatureSets(
-                    meshOpacity.decorate(
-                        hasVat
-                            ? await vatFeatureSets(
-                                  gltfRenderableFeatureSets[assetIndex] ?? [],
-                              )
-                            : (gltfRenderableFeatureSets[assetIndex] ?? []),
-                    ),
-                    // The runtime product beside the rewrite: a baked mesh
-                    // that is also thin-instanced takes the per-instance VAT
-                    // arm, while receiving shadows remains an independent
-                    // decoration of that same key.
-                    runtimePbrMeshBits,
-                    dynamicReceiverBits,
-                ),
-                ...receiverOptions,
-            },
-            // A PBR mesh drawn in a geometry-output task resolves the pin's
-            // own MRT arm for that task's attachment list.
-            geometryTasks,
-        );
-        composedVariants.push(...variants);
-        // A fractured or otherwise rebuilt scene mesh can retain the PBR
-        // material read from its source asset. The material handle remains
-        // the asset's, while the mesh-feature half of the runtime key is the
-        // new scene row, so compose that legal cross-product explicitly; its
-        // rows carry the receiver bits too (`runtimePbrAssetFeatureSets`).
-        if (assetMaterialMeshFeatures.length > 0) {
-            composedVariants.push(
-                ...(await composeRenderableVariants(
-                    document,
-                    sceneArms,
-                    materialIndexBase,
-                    {
-                        ...assetVariantOptions,
-                        meshFeatureSets: assetMaterialMeshFeatures,
-                        ...receiverOptions,
-                    },
-                    geometryTasks,
-                )),
-            );
-        }
-        for (const materialView of dynamicCasterViews) {
-            composedVariants.push(
-                ...(await composeRenderableVariants(
-                    document,
-                    sceneArms,
-                    materialIndexBase,
-                    {
-                        ...assetVariantOptions,
-                        materialView,
-                        meshFeatureSets: dynamicCasterFeatureSets(
-                            meshOpacity.decorate(
-                                gltfRenderableFeatureSets[assetIndex] ?? [],
-                            ),
-                            dynamicCasterSceneMeshFeatures,
-                            runtimePbrMeshBits,
+        for (const { arms, options, drawsAsset } of sceneGroups) {
+            if (!drawsAsset(asset)) continue;
+            const variants = await composeRenderableVariants(
+                document,
+                arms,
+                materialIndexBase,
+                {
+                    ...options,
+                    ...assetVariantOptions,
+                    // The two are INDEPENDENT: a baked mesh rewrites its
+                    // skeleton bit to MSH_VAT, and a dynamic receiver widens
+                    // the same sets by the receiver bits. Chaining them as
+                    // else-arms dropped the VAT rewrite from any scene that
+                    // had both, and dropped the shadow lights from any scene
+                    // that had a baked mesh. The base rows go through the VAT
+                    // rewrite first, then the widening, then the light lists
+                    // ride along when there are receivers.
+                    meshFeatureSets: runtimePbrAssetFeatureSets(
+                        meshOpacity.decorate(
+                            hasVat
+                                ? await vatFeatureSets(
+                                      gltfRenderableFeatureSets[assetIndex] ??
+                                          [],
+                                  )
+                                : (gltfRenderableFeatureSets[assetIndex] ?? []),
                         ),
-                    },
-                )),
+                        // The runtime product beside the rewrite: a baked mesh
+                        // that is also thin-instanced takes the per-instance VAT
+                        // arm, while receiving shadows remains an independent
+                        // decoration of that same key.
+                        runtimePbrMeshBits,
+                        dynamicReceiverBits,
+                    ),
+                    ...receiverOptions,
+                },
+                // A PBR mesh drawn in a geometry-output task resolves the pin's
+                // own MRT arm for that task's attachment list.
+                geometryTasks,
             );
+            composedVariants.push(...variants);
+            // A fractured or otherwise rebuilt scene mesh can retain the PBR
+            // material read from its source asset. The material handle remains
+            // the asset's, while the mesh-feature half of the runtime key is the
+            // new scene row, so compose that legal cross-product explicitly; its
+            // rows carry the receiver bits too (`runtimePbrAssetFeatureSets`).
+            if (assetMaterialMeshFeatures.length > 0) {
+                composedVariants.push(
+                    ...(await composeRenderableVariants(
+                        document,
+                        arms,
+                        materialIndexBase,
+                        {
+                            ...options,
+                            ...assetVariantOptions,
+                            meshFeatureSets: assetMaterialMeshFeatures,
+                            ...receiverOptions,
+                        },
+                        geometryTasks,
+                    )),
+                );
+            }
+            for (const materialView of dynamicCasterViews) {
+                composedVariants.push(
+                    ...(await composeRenderableVariants(
+                        document,
+                        arms,
+                        materialIndexBase,
+                        {
+                            ...options,
+                            ...assetVariantOptions,
+                            materialView,
+                            meshFeatureSets: dynamicCasterFeatureSets(
+                                meshOpacity.decorate(
+                                    gltfRenderableFeatureSets[assetIndex] ?? [],
+                                ),
+                                dynamicCasterSceneMeshFeatures,
+                                runtimePbrMeshBits,
+                            ),
+                        },
+                    )),
+                );
+            }
         }
     }
     // The caster material VIEWS `registerSceneWithShadowSupport` appends at
@@ -1149,82 +1234,20 @@ export async function composeScenePipeline({
                 .sort((left, right) => left - right),
         };
     });
-    const runtimeGltfPbrProfiles: RuntimeGltfPbrProfile[] = [];
-    const runtimeGltfPbrMaterials: ScenePbrMaterialManifest[] = [];
-    if (result.manifest.features.includes("loader:gltf-runtime")) {
-        const hasTexturedMaterial =
-            result.manifest.features.some(
-                (feature) =>
-                    feature.startsWith("texture:") ||
-                    feature.includes("-texture"),
-            ) ||
-            result.manifest.scenePbrMaterials.some(
-                (material) => material.hasBaseColorTexture,
-            );
-        const flagChoices = (enabled: boolean): readonly boolean[] =>
-            enabled ? [false, true] : [false];
-        const alphaModes: readonly {
-            alphaBlend: boolean;
-            alphaCutoff: boolean;
-        }[] = [
-            { alphaBlend: false, alphaCutoff: false },
-            ...(result.manifest.scenePbrMaterials.some(
-                (material) => material.alphaBlend || material.alpha < 1,
-            )
-                ? [{ alphaBlend: true, alphaCutoff: false }]
-                : []),
-            ...(result.manifest.scenePbrMaterials.some(
-                (material) => (material.alphaCutOff ?? 0) > 0,
-            )
-                ? [{ alphaBlend: false, alphaCutoff: true }]
-                : []),
-        ];
-        const flagDims = {
-            baseColorFactor: flagChoices(hasTexturedMaterial),
-            uvTransform: flagChoices(
-                hasTexturedMaterial &&
-                    result.manifest.features.includes(
-                        "material:standard-uv-transform",
-                    ),
-            ),
-            normalTexture: flagChoices(
-                result.manifest.scenePbrMaterials.some(
-                    (material) => material.hasNormalTexture,
-                ) ||
-                    result.manifest.features.includes(
-                        "material:standard-bump-texture",
-                    ),
-            ),
-            occlusionTexture: flagChoices(
-                result.manifest.features.includes(
-                    "material:standard-ambient-texture",
-                ),
-            ),
-            emissiveTexture: flagChoices(
-                result.manifest.features.includes(
-                    "material:standard-emissive-texture",
-                ),
-            ),
-            doubleSided: flagChoices(
-                result.manifest.scenePbrMaterials.some(
-                    (material) => material.doubleSided,
-                ),
-            ),
-            unlit: flagChoices(
-                result.manifest.scenePbrMaterials.some(
-                    (material) => material.unlit,
-                ),
-            ),
-        };
+    const reaches = (feature: Feature): boolean =>
+        result.manifest.features.includes(feature);
+    const gltfProfiles = reaches("loader:gltf-runtime")
+        ? runtimeGltfPbrProfiles(materialStates.rowCount)
+        : [];
+    let runtimeGltfPbrMaterials: ScenePbrMaterialManifest[] = [];
+    if (gltfProfiles.length > 0) {
         const runtimeGltfBaseSets = [
             ...new Set([
                 ...renderableMeshFeatures,
                 await proceduralRenderableFeatures(),
             ]),
         ];
-        const runtimeGltfMorphBits = result.manifest.features.includes(
-            "mesh:morph-targets",
-        )
+        const runtimeGltfMorphBits = reaches("mesh:morph-targets")
             ? [await pinnedMorphTargetsBit()]
             : [];
         const runtimeGltfMeshFeatureSets = expandRuntimeMeshFeatureSets(
@@ -1239,67 +1262,13 @@ export async function composeScenePipeline({
             runtimeGltfMorphBits,
         ).sort((left, right) => left - right);
 
-        const combinations = Object.entries(flagDims).reduce<
-            Array<Record<string, boolean>>
-        >(
-            (acc, [key, values]) =>
-                acc.flatMap((entry) =>
-                    values.map((value) => ({ ...entry, [key]: value })),
-                ),
-            [{}],
+        runtimeGltfPbrMaterials = gltfProfiles.map((profile) =>
+            runtimeGltfPbrMaterial(
+                profile,
+                gltfAssets.length,
+                runtimeGltfMeshFeatureSets,
+            ),
         );
-        let nextRow = materialStates.rowCount;
-        for (const flags of combinations) {
-            for (const { alphaBlend, alphaCutoff } of alphaModes) {
-                const baseColorFactor = flags.baseColorFactor!;
-                const uvTransform = flags.uvTransform!;
-                const normalTexture = flags.normalTexture!;
-                const occlusionTexture = flags.occlusionTexture!;
-                const emissiveTexture = flags.emissiveTexture!;
-                const doubleSided = flags.doubleSided!;
-                const unlit = flags.unlit!;
-                const row = nextRow++;
-                runtimeGltfPbrProfiles.push({
-                    baseColorFactor,
-                    uvTransform,
-                    normalTexture,
-                    occlusionTexture,
-                    emissiveTexture,
-                    alphaBlend,
-                    alphaCutoff,
-                    doubleSided,
-                    unlit,
-                    row,
-                });
-                runtimeGltfPbrMaterials.push({
-                    materialsBefore: row,
-                    gltfAssetsBefore: gltfAssets.length,
-                    hasBaseColorTexture: true,
-                    hasOrmTexture: true,
-                    enableSpecularAA: true,
-                    occlusionStrength: occlusionTexture ? 1 : 0,
-                    alpha: alphaBlend ? 0.5 : 1,
-                    meshFeatureSets: runtimeGltfMeshFeatureSets,
-                    ...(baseColorFactor
-                        ? { baseColorFactorRuntime: true as const }
-                        : {}),
-                    ...(uvTransform ? { hasUvTransform: true as const } : {}),
-                    ...(normalTexture
-                        ? { hasNormalTexture: true as const }
-                        : {}),
-                    ...(occlusionTexture
-                        ? { hasOcclusionTexture: true as const }
-                        : {}),
-                    ...(emissiveTexture
-                        ? { hasEmissiveTexture: true as const }
-                        : {}),
-                    ...(alphaBlend ? { alphaBlend: true as const } : {}),
-                    ...(alphaCutoff ? { alphaCutOff: 0.5 } : {}),
-                    doubleSided,
-                    ...(unlit ? { unlit: true } : {}),
-                });
-            }
-        }
     }
     const scenePbrMaterials = [
         ...exactScenePbrMaterials,
@@ -1307,50 +1276,63 @@ export async function composeScenePipeline({
         ...runtimeGltfPbrMaterials,
     ];
     if (scenePbrMaterials.length > 0) {
-        composedVariants.push(
-            ...(await composeScenePbrVariants(
-                scenePbrMaterials,
-                sceneArms,
-                0,
-                runtimePbrAssetFeatureSets(
-                    meshOpacity.decorate(
-                        [
-                            ...renderableMeshFeatures,
-                            await proceduralRenderableFeatures(),
-                        ],
-                        meshOpacity.reaches()
-                            ? undefined
-                            : result.manifest.sceneMeshes.flatMap((_, index) =>
-                                  meshOpacity.reaches(index)
-                                      ? [
-                                            renderableMeshFeatures[
-                                                sceneMeshRows[index]!
-                                            ] ?? 0,
-                                        ]
-                                      : [],
-                              ),
-                    ),
-                    runtimePbrMeshBits,
-                    dynamicReceiverBits,
-                ),
-                {
-                    linearImageProcessing,
-                    ...(clusteredLights ? { clusteredLights } : {}),
-                    metallicReflectanceRegistered:
-                        assetMetallicReflectanceRegistered,
-                    pluginsRegistered,
-                    materialStates,
-                    ...(shadowLights.length > 0
-                        ? {
-                              shadowLights,
-                              shadowLightSets,
-                              perMeshLightLists,
-                          }
-                        : {}),
-                },
-                geometryTasks,
-            )),
+        const meshFeatureSets = runtimePbrAssetFeatureSets(
+            meshOpacity.decorate(
+                [
+                    ...renderableMeshFeatures,
+                    await proceduralRenderableFeatures(),
+                ],
+                meshOpacity.reaches()
+                    ? undefined
+                    : result.manifest.sceneMeshes.flatMap((_, index) =>
+                          meshOpacity.reaches(index)
+                              ? [
+                                    renderableMeshFeatures[
+                                        sceneMeshRows[index]!
+                                    ] ?? 0,
+                                ]
+                              : [],
+                      ),
+            ),
+            runtimePbrMeshBits,
+            dynamicReceiverBits,
         );
+        // Registering an extension is the program's, whichever scene draws
+        // the material that sets it.
+        const metallicReflectanceRegistered =
+            assetMetallicReflectanceRegistered ||
+            scenePbrMaterials.some(
+                (material) => material.metallicReflectance !== undefined,
+            );
+        for (const group of sceneGroups)
+            composedVariants.push(
+                ...(await composeScenePbrVariants(
+                    [
+                        ...exactScenePbrMaterials.filter(group.draws),
+                        ...casterViews.filter(group.draws),
+                        ...(group.drawsRuntimeAssets
+                            ? runtimeGltfPbrMaterials
+                            : []),
+                    ],
+                    group.arms,
+                    0,
+                    meshFeatureSets,
+                    {
+                        ...group.options,
+                        metallicReflectanceRegistered,
+                        pluginsRegistered,
+                        materialStates,
+                        ...(shadowLights.length > 0
+                            ? {
+                                  shadowLights,
+                                  shadowLightSets,
+                                  perMeshLightLists,
+                              }
+                            : {}),
+                    },
+                    geometryTasks,
+                )),
+            );
     }
     // The pin's own composed stages, one file per distinct variant. These are
     // the artifacts that replace `templates/renderer/pbr.frag.wgsl`: the
@@ -1406,7 +1388,7 @@ export async function composeScenePipeline({
             result.manifest.scenePbrMaterials.length;
         standardComposition = await composeSceneStandardVariants({
             babylonAssets: [...babylonAssets.values()],
-            fog: result.manifest.features.includes("renderer:fog"),
+            fog,
             linearOutput: result.manifest.features.includes(
                 "material:standard-linear",
             ),
@@ -1681,9 +1663,8 @@ export async function composeScenePipeline({
         gltfAssets,
         scenePbrMaterialIndices,
         pbrMaterialStateRows: materialStates.stateRows,
-        runtimeGltfPbrProfiles,
-        pinnedMaterialCount:
-            materialStates.rowCount + runtimeGltfPbrProfiles.length,
+        runtimeGltfPbrProfiles: gltfProfiles,
+        pinnedMaterialCount: materialStates.rowCount + gltfProfiles.length,
         renderableMeshFeatures,
         meshProfiles:
             runtimeProfileRows.size > 0 || profiledGltfLoads

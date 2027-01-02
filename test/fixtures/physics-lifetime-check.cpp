@@ -1,15 +1,8 @@
 #include "pal_physics_bullet.cpp"
 #include "physics.cpp"
+#include "physics-no-geometry.hpp"
 #include <cassert>
 #include <iostream>
-
-// Geometry aggregation is outside this lifetime fixture. Refuse any accidental
-// call instead of linking the renderer merely to provide its transform entry.
-namespace bbl::upstream {
-std::array<float, 16> mesh_local_matrix(const MeshRecord&) { std::abort(); }
-std::array<float, 16> mesh_world_matrix(const Engine&, const MeshRecord&) { std::abort(); }
-std::array<float, 16> transform_node_world(const Engine&, TransformNodeHandle) { std::abort(); }
-} // namespace bbl::upstream
 
 int main() {
     using namespace bbl;
@@ -35,7 +28,7 @@ int main() {
             native_world = world->handle.ownership;
             auto capture = std::make_shared<int>(0);
             callback_capture = capture;
-            on_physics_after_step(retained_world, [capture](float) { ++*capture; });
+            on_physics_after_step(retained_world, [capture](double) { ++*capture; });
             retained_scene.before_render.front()(20);
             assert(*capture == 1);
             enable_havok_floating_origin(retained_world, 100);

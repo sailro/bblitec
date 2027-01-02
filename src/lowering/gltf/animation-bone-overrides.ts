@@ -2,7 +2,8 @@ import ts from "typescript";
 import type { LoweringContext } from "../context.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
 import type { PinnedBinding } from "../pinned-numeric-lowerer.js";
-import { sameSource } from "../../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../../compiler/syntax.js";
+import { boneHiddenBit } from "./bone-visibility.js";
 
 /** The source bone hook over entries carrying their glTF node index and override fields. */
 export function lowerGltfAnimationBoneOverrides(
@@ -15,7 +16,7 @@ export function lowerGltfAnimationBoneOverrides(
         "applyOverridesToTRS",
     );
     const pose = context.sourceFile("src/skeleton/skeleton-pose.ts");
-    const hidden = options.visibilityOnly ? visibilityMask(context) : undefined;
+    const hidden = options.visibilityOnly ? boneHiddenBit(context) : undefined;
     const bindings = new Map<string, PinnedBinding>([
         ["ni", { cpp: "ni", type: "scalar" }],
         ["o", { cpp: "o", type: "opaque" }],
@@ -60,19 +61,17 @@ export function lowerGltfAnimationBoneOverrides(
                 "overrides",
                 "Bone override entry storage",
             );
+            const declared = soleDeclaration(statement.initializer);
             if (
-                !ts.isVariableDeclarationList(statement.initializer) ||
-                statement.initializer.declarations.length !== 1 ||
-                !ts.isArrayBindingPattern(
-                    statement.initializer.declarations[0]!.name,
-                ) ||
+                !declared ||
+                !ts.isArrayBindingPattern(declared.name) ||
                 !ts.isBlock(statement.statement)
             )
                 context.contractError(
                     statement,
                     "Expected indexed bone override entries.",
                 );
-            const names = statement.initializer.declarations[0]!.name;
+            const names = declared.name;
             if (
                 !ts.isArrayBindingPattern(names) ||
                 names.elements.length !== 2 ||
@@ -101,62 +100,4 @@ template<class Overrides, class Scratch>
 void gltf_apply_animation_bone_overrides(const Overrides& overrides, Scratch& current_trs, double node_count, bool hidden_only) {
 ${body}
 }`;
-}
-
-/** The compiler admits setBoneVisible and explicitly refuses the transform setters. */
-function visibilityMask(context: LoweringContext): number {
-    const module = "src/skeleton/bone-control.ts";
-    const ensure = context.functionDeclaration(module, "ensureOverride");
-    context.assertFunctionBodyShape(
-        ensure.declaration,
-        `{
-        let o = skeleton._overrides.get(bone._nodeIndex);
-        if (!o) {
-            o = { mask: 0, tx: 0, ty: 0, tz: 0, rx: 0, ry: 0, rz: 0, rw: 1, sx: 1, sy: 1, sz: 1 };
-            skeleton._overrides.set(bone._nodeIndex, o);
-        }
-        return o;
-    }`,
-        "Initial visibility-only bone mask",
-    );
-    const visible = context.functionDeclaration(module, "setBoneVisible");
-    const writes = context.findNodes(
-        visible.declaration,
-        (node): node is ts.BinaryExpression =>
-            ts.isBinaryExpression(node) &&
-            node.operatorToken.kind === ts.SyntaxKind.BarEqualsToken &&
-            context.expressionMatchesShape(node.left, "o.mask"),
-    );
-    if (writes.length !== 1)
-        context.contractError(
-            visible.declaration,
-            "Expected one admitted bone visibility bit writer.",
-        );
-    const hidden = context.numericValue(writes[0]!.right, visible.file);
-    if (
-        !Number.isInteger(hidden) ||
-        hidden <= 0 ||
-        hidden > 0x80000000 ||
-        (hidden & (hidden - 1)) !== 0
-    )
-        context.contractError(
-            writes[0]!,
-            "Expected one bone visibility mask bit.",
-        );
-    context.assertFunctionBodyShape(
-        visible.declaration,
-        `{
-        if (!visible) {
-            const o = ensureOverride(skeleton, bone); o.mask |= ${hidden}; skeleton._bake(); return;
-        }
-        const o = skeleton._overrides.get(bone._nodeIndex);
-        if (o && o.mask & ${hidden}) {
-            o.mask &= ~${hidden};
-            if (o.mask === 0) { skeleton._overrides.delete(bone._nodeIndex); }
-            skeleton._bake();
-        }
-    }`,
-        "Admitted visibility mask writes",
-    );
-    return hidden;
 }

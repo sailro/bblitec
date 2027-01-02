@@ -2,6 +2,7 @@
 #include <cassert>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 
 using namespace bbl::pal;
 
@@ -136,6 +137,29 @@ void check_sleep() {
     }
 }
 
+/** A body the node drove sleeps again once the solver, or nothing, moves it. */
+void check_sleep_after_node_driven() {
+    const auto world = physics_world_create();
+    physics_world_set_gravity(world, {0, 0, 0});
+    const auto floor = physics_shape_create_box({0, 0, 0}, {0, 0, 0, 1}, {20, 1, 20});
+    physics_world_add_body(world, make_body(floor, PhysicsMotionType::immovable), false);
+    const auto sphere = physics_shape_create_sphere({0, 0, 0}, .5);
+    const auto released = make_body(sphere, PhysicsMotionType::node_driven, {0, 1, 0});
+    const auto fixed = make_body(sphere, PhysicsMotionType::node_driven, {5, 1, 0});
+    physics_world_add_body(world, released, false);
+    physics_world_add_body(world, fixed, false);
+    for (int i = 0; i < 30; ++i)
+        physics_world_step(world, 1.0 / 60);
+    assert(body_at(released).body->isActive() && body_at(fixed).body->isActive());
+    physics_body_set_motion_type(released, PhysicsMotionType::simulated);
+    physics_body_set_mass_properties(released, {{0, 0, 0}, 1, {1, 1, 1}});
+    physics_body_set_motion_type(fixed, PhysicsMotionType::immovable);
+    for (int i = 0; i < 30; ++i)
+        physics_world_step(world, 1.0 / 60);
+    assert(body_at(released).body->getActivationState() == ISLAND_SLEEPING);
+    assert(body_at(fixed).body->getActivationState() == ISLAND_SLEEPING);
+}
+
 void velocities(PhysicsBodyHandle body) {
     const auto linear = physics_body_get_linear_velocity(body),
                angular = physics_body_get_angular_velocity(body);
@@ -147,10 +171,54 @@ void velocities(PhysicsBodyHandle body) {
     std::cout << ']';
 }
 
+/** The pose and velocities a body keeps through writes Havok refuses. */
+void check_refused_writes() {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const auto body =
+        make_body(physics_shape_create_sphere({0, 0, 0}, .5), PhysicsMotionType::simulated);
+    physics_body_set_transform(body, {{1, 2, 3}, {0, 0, 0, 1}});
+    physics_body_set_linear_velocity(body, {4, 5, 6});
+    physics_body_set_angular_velocity(body, {1, 2, 3});
+    const auto lanes = [](const auto& values) {
+        for (const double value : values)
+            std::cout << value << ',';
+    };
+    std::cout << ",\"refused\":[";
+    for (const PhysicsTransform& pose :
+         {PhysicsTransform{{nan, 0, 0}, {0, 0, 0, 1}}, PhysicsTransform{{1e39, 0, 0}, {0, 0, 0, 1}},
+          PhysicsTransform{{0, 0, 0}, {0, nan, 0, 1}}}) {
+        std::cout << physics_body_set_transform(body, pose) << ','
+                  << physics_body_set_target_transform(body, pose) << ',';
+        lanes(physics_body_get_transform(body).position);
+        lanes(physics_body_get_transform(body).rotation);
+    }
+    physics_body_set_linear_velocity(body, {nan, 0, 0});
+    physics_body_set_angular_velocity(body, {0, 1e39, 0});
+    physics_body_apply_impulse(body, {0, 0, 0}, {nan, 0, 0});
+    physics_body_apply_impulse(body, {nan, 0, 0}, {1, 0, 0});
+    physics_body_set_mass_properties(body, {{0, 0, 0}, nan, {1, 1, 1}});
+    lanes(physics_body_get_linear_velocity(body));
+    lanes(physics_body_get_angular_velocity(body));
+    std::cout << physics_body_get_mass_properties(body).mass << ',';
+    for (const double w : {0., .9, .9994, 1.0006, .9996}) {
+        std::cout << physics_body_set_transform(body, {{7, 8, 9}, {0, 0, 0, w}}) << ',';
+        lanes(physics_body_get_transform(body).position);
+    }
+    for (const std::array<double, 4>& rotation :
+         {std::array{0., 0., 0., 2.}, std::array{.7071, 0., 0., .7071},
+          std::array{.70710678, 0., 0., .70710678}, std::array{0., 1.000002, 0., 0.},
+          std::array{0., 1.000003, 0., 0.}, std::array{1.000001, 0., 0., 0.},
+          std::array{1.000002, 0., 0., 0.}, std::array{0., 0., 1.000002, 0.},
+          std::array{.6, 0., .8, 0.}, std::array{.01, 0., 0., 1.}, std::array{.03, 0., 0., 1.}})
+        std::cout << physics_body_set_target_transform(body, {{0, 0, 0}, rotation}) << ',';
+    std::cout << "0]";
+}
+
 int main() {
     check_mass_frame();
     check_filters();
     check_sleep();
+    check_sleep_after_node_driven();
     const auto world = physics_world_create();
     physics_world_set_gravity(world, {0, 0, 0});
     const auto limits = physics_world_get_speed_limit(world);
@@ -258,5 +326,7 @@ int main() {
         }
         std::cout << ']';
     }
-    std::cout << "]}\n";
+    std::cout << ']';
+    check_refused_writes();
+    std::cout << "}\n";
 }

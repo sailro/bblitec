@@ -348,15 +348,6 @@ public:
     }
 };
 
-struct ContactSnapshot {
-    std::array<double, 3> point{};
-    std::array<double, 3> normal{};
-    double impulse = 0.0;
-    std::uint32_t collider_identity = 0;
-    std::uint32_t collided_against_identity = 0;
-    std::array<double, 3> point_other{};
-};
-
 struct PhysicsWorldState {
     const std::uint32_t identity = next_handle_identity<PhysicsWorldState, 0x7fffffffu>();
     std::unique_ptr<btDefaultCollisionConfiguration> configuration;
@@ -388,7 +379,8 @@ struct PhysicsWorldState {
     std::vector<Hinge> hinges;
 #endif
     std::uint64_t stabilized_total = 0;
-    std::unordered_map<std::uint64_t, ContactSnapshot> previous_contacts;
+    /** The step's touching pairs, each as the event it reported. */
+    std::unordered_map<std::uint64_t, PhysicsCollisionEvent> previous_contacts;
     std::vector<PhysicsCollisionEvent> collision_events;
 #if BBLITE_HAS_PHYSICS_TRIGGER
     std::size_t trigger_body_count = 0;
@@ -514,6 +506,55 @@ inline btVector3 to_bt(std::array<double, 3> v) {
 inline btQuaternion to_bt(std::array<double, 4> v) {
     return btQuaternion(static_cast<btScalar>(v[0]), static_cast<btScalar>(v[1]),
                         static_cast<btScalar>(v[2]), static_cast<btScalar>(v[3]));
+}
+
+/**
+ * Whether Havok accepts these lanes. It stores float32 and answers
+ * `RESULT_INVALIDARGS` to a value that is not finite there, leaving what the
+ * call would have written as it was.
+ */
+template <std::size_t Lanes> bool native_accepts(const std::array<double, Lanes>& lanes) {
+    return std::ranges::all_of(lanes,
+                               [](double lane) { return std::isfinite(static_cast<float>(lane)); });
+}
+
+/** Whether `HP_Body_SetQTransform` accepts a pose: its rotation is a unit quaternion too. */
+inline bool native_accepts(const PhysicsTransform& pose) {
+    double length_squared = 0.0;
+    for (const double lane : pose.rotation)
+        length_squared += lane * lane;
+    return native_accepts(pose.position) && std::abs(length_squared - 1.0) <= 1e-3;
+}
+
+/**
+ * Whether `HP_Body_SetTargetQTransform` accepts a pose: the matrix its float32
+ * quaternion makes, without normalizing it, has unit columns of which the
+ * first two and the last two span the third, each to 1e-5.
+ */
+inline bool native_accepts_target(const PhysicsTransform& pose) {
+    if (!native_accepts(pose.position) || !native_accepts(pose.rotation))
+        return false;
+    std::array<double, 4> q{};
+    std::ranges::transform(pose.rotation, q.begin(),
+                           [](double lane) { return static_cast<float>(lane); });
+    const auto [x, y, z, w] = q;
+    using Column = std::array<double, 3>;
+    const std::array<Column, 3> columns{{
+        {1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w)},
+        {2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w)},
+        {2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y)},
+    }};
+    constexpr double tolerance = 1e-5;
+    const auto unit = [](const Column& c) {
+        return std::abs(std::hypot(c[0], c[1], c[2]) - 1.0) <= tolerance;
+    };
+    const auto spans = [](const Column& a, const Column& b, const Column& c) {
+        return std::abs(a[1] * b[2] - a[2] * b[1] - c[0]) <= tolerance &&
+               std::abs(a[2] * b[0] - a[0] * b[2] - c[1]) <= tolerance &&
+               std::abs(a[0] * b[1] - a[1] * b[0] - c[2]) <= tolerance;
+    };
+    return std::ranges::all_of(columns, unit) && spans(columns[0], columns[1], columns[2]) &&
+           spans(columns[1], columns[2], columns[0]);
 }
 
 inline btScalar combine(PhysicsMaterialCombine mode, btScalar left, btScalar right) {

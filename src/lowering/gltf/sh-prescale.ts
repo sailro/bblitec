@@ -1,7 +1,10 @@
 import ts from "typescript";
-import { renderCppExpression } from "./cpp-expression.js";
+import { soleDeclaration } from "../../compiler/syntax.js";
 import {
-    CppExpressionScope,
+    PinnedNumericLowerer,
+    type PinnedBinding,
+} from "../pinned-numeric-lowerer.js";
+import {
     identifierParameters,
     pinnedDoubleLiteral,
     refuseNode,
@@ -43,13 +46,16 @@ function emitPreScaleHarmonics(file: ts.SourceFile): string {
     }
     const polyName = parameters[0]!;
     const statements = declaration.body.statements;
-    const names = new Map<string, string>();
-    const scope: CppExpressionScope = {
-        symbol,
-        file,
-        names,
-        numeric: pinnedDoubleLiteral,
-    };
+    const bindings = new Map<string, PinnedBinding>();
+    const lowerer = new PinnedNumericLowerer(file, {
+        bindings,
+        calls: new Map(),
+        foldConditions: false,
+        expressionSpelling: {
+            parentheses: "minimal",
+            numeric: pinnedDoubleLiteral,
+        },
+    });
     const lines: string[] = [
         "std::array<Color3, 9> pre_scale_harmonics(",
         "    const std::array<Color3, 9>& polynomial) {",
@@ -72,7 +78,7 @@ function emitPreScaleHarmonics(file: ts.SourceFile): string {
                 `binds '${binding.name}', which has no lowering entry`,
             );
         }
-        names.set(binding.name, cpp);
+        bindings.set(binding.name, { cpp, type: "scalar" });
         lines.push(
             `    constexpr double ${cpp} = ${pinnedDoubleLiteral(value)};`,
         );
@@ -122,13 +128,15 @@ function emitPreScaleHarmonics(file: ts.SourceFile): string {
     );
     const loop = statements[index];
     index += 1;
+    const declared =
+        loop && ts.isForStatement(loop)
+            ? soleDeclaration(loop.initializer)
+            : undefined;
     if (
+        !declared ||
         !loop ||
         !ts.isForStatement(loop) ||
-        !loop.initializer ||
-        !ts.isVariableDeclarationList(loop.initializer) ||
-        loop.initializer.declarations.length !== 1 ||
-        !ts.isIdentifier(loop.initializer.declarations[0]!.name) ||
+        !ts.isIdentifier(declared.name) ||
         !loop.condition ||
         !ts.isBinaryExpression(loop.condition) ||
         loop.condition.operatorToken.kind !== ts.SyntaxKind.LessThanToken ||
@@ -145,7 +153,7 @@ function emitPreScaleHarmonics(file: ts.SourceFile): string {
             "no longer loops once per color channel",
         );
     }
-    const channelName = loop.initializer.declarations[0]!.name.text;
+    const channelName = declared.name.text;
     const slotOf = (
         expression: ts.Expression,
         stride: number,
@@ -185,7 +193,10 @@ function emitPreScaleHarmonics(file: ts.SourceFile): string {
                 `no longer reads polynomial slot ${slot}`,
             );
         }
-        names.set(binding.name, binding.name);
+        bindings.set(binding.name, {
+            cpp: binding.name,
+            type: "scalar",
+        });
         lines.push(
             `        const double ${binding.name} =`,
             `            color_channel(polynomial[${slot}], channel);`,
@@ -220,7 +231,7 @@ function emitPreScaleHarmonics(file: ts.SourceFile): string {
                 `no longer stores harmonic slot ${slot}`,
             );
         }
-        const rendered = renderCppExpression(scope, assignment.right).text;
+        const rendered = lowerer.renderExpression(assignment.right).text;
         lines.push(
             "        set_color_channel(",
             `            result[${slot}],`,
@@ -259,36 +270,10 @@ function emitPreScaleHarmonics(file: ts.SourceFile): string {
 }
 
 /**
- * The two Color3 channel helpers the emitted `pre_scale_harmonics` calls,
- * shared verbatim by every template that interpolates the emission so the
- * helpers and the emission's call sites cannot drift apart.
- */
-export const COLOR_CHANNEL_HELPERS_CPP = `float color_channel(
-    const Color3& color,
-    int channel) {
-    return channel == 0
-        ? color.r
-        : channel == 1
-            ? color.g
-            : color.b;
-}
-
-void set_color_channel(
-    Color3& color,
-    int channel,
-    float value) {
-    if (channel == 0) color.r = value;
-    else if (channel == 1) color.g = value;
-    else color.b = value;
-}`;
-
-/**
- * `pre_scale_harmonics` for the glTF loader, emitted from the private
- * `polynomialToPreScaledHarmonics` copy the pinned
- * EXT_lights_image_based feature executes (`ibl-env-assembly.ts`). The
- * pin keeps that copy byte-for-byte against `load-env.ts`'s canonical —
- * the one the .env path lowers — so both are emitted and compared: a
- * divergence is a pin defect to surface, not a value to pick.
+ * `pre_scale_harmonics`, which the environment parser carries. The pin has two
+ * copies of `polynomialToPreScaledHarmonics`, `load-env.ts`'s canonical and
+ * the private one of `ibl-env-assembly.ts`: both are emitted and compared, so
+ * a divergence is a pin defect to surface, not a value to pick.
  */
 export function lowerShPrescaleCpp(
     assemblyFile: ts.SourceFile,

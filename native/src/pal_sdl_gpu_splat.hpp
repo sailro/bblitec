@@ -2,85 +2,36 @@
 
 // The Gaussian-splat pass on SDL_GPU.
 //
-// The mirror of `pal_dawn_splat.hpp`; read that file for what the pass is and
-// which pinned decisions it folds. Only the resource plumbing differs, and it
-// differs in the two ways this backend always differs:
+// The mirror of `pal_dawn_splat.hpp` over `pal_gpu_splats.hpp`. Only the
+// resource plumbing differs, in the two ways this backend always differs:
 //
 //   * The uniform block is PUSHED per stage rather than bound as a buffer, at
 //     the register the compaction pass left it in. `splat.vert.slots` is the
 //     authority (`b0 u`, `s0 e`, `t0` upward), never the pin's own group numbers.
-//   * The data textures -- four float payloads, plus one uint texture per
-//     SH payload for a cloud carrying harmonics -- bind to the VERTEX stage,
-//     because that is
-//     where the pin samples them — the fragment stage reads only varyings and
-//     binds nothing at all.
+//   * The data textures -- the float payloads, plus one uint texture per SH
+//     payload for a cloud carrying harmonics -- bind to the VERTEX stage,
+//     where the pin samples them; the fragment stage reads only varyings.
 
 #include <bblite/runtime.hpp>
 #include <bblite/upstream/pinned_depth_state.hpp>
 #include <bblite/upstream/render_capabilities.hpp>
 #include <bblite/upstream/splat_geometry.hpp>
-#include <bblite/upstream/splat_sort.hpp>
-#if BBLITE_SPLAT_SH
-#include <bblite/upstream/splat_harmonics.hpp>
-#endif
 
 #include <array>
-// std::abs on a float in the re-sort gate. Without this only the integer
-// overloads may be visible, and the delta would truncate to int -- the cloud
-// would silently stop re-sorting.
-#include <cmath>
 #include <cstdint>
-#include <tuple>
+#include <span>
 #include <utility>
 #include <vector>
 
 #include "pal_gpu_pipeline.hpp"
+#include "pal_gpu_splats.hpp"
 #include "pal_sdl_gpu_shared.hpp"
 
 namespace bbl::pal {
 
-/**
- * The data textures the vertex stage samples: the pin's RGBA32F payloads,
- * then one RGBA32UINT spherical-harmonic payload per texture the SH layout
- * appends after them. Zero of the latter is the stock module, and then this
- * is the four it always was.
- *
- * The float half is the size of the generated `splat_texture_payloads`
- * array rather than a four typed here, so it is the pin's own bind-group
- * order that decides -- the same declaration both backends upload from.
- */
-
-/** One cloud's GPU state. */
-/**
- * How many textures a splat draw binds, and how many of those are the
- * float payloads.
- *
- * The float half is the size of the generated `splat_texture_payloads`
- * array rather than a four typed here, so it is the pin's own bind-group
- * order that decides -- the same declaration both backends upload from.
- *
- * Stated once per backend rather than once in the shared GPU helpers,
- * because the generated declaration it measures has to be included
- * outside a namespace and the shared header has no such include: hoisting
- * it there put `upstream::` inside `bbl::pal` and broke every name in the
- * file. Two lines duplicated is the cheaper of the two wrongs.
- */
-inline constexpr std::size_t splat_float_payload_count =
-    std::tuple_size_v<decltype(upstream::splat_texture_payloads(
-        std::declval<const SplatMeshRecord&>()))>;
-struct SplatPassResources {
-    SplatMeshHandle mesh{};
-    std::uint32_t vertex_count = 0;
-    std::uint64_t data_version = 0;
-
+/** The splat module's pipeline for one target, with the registers its stages keep. */
+struct SdlSplatPipeline {
     OwnedSdlPipeline pipeline;
-    SDL_GPUBuffer* quad = nullptr;
-    SDL_GPUBuffer* indices = nullptr;
-    SDL_GPUBuffer* order = nullptr;
-    std::array<SDL_GPUTextureSamplerBinding, splat_float_payload_count> textures{};
-    std::array<SDL_GPUTexture*, BBLITE_SPLAT_SH_TEXTURES> storage_textures{};
-    SDL_GPUSampler* sampler = nullptr;
-
     /** The register `splat.vert.slots` left the uniform block in. */
     int uniform_slot = -1;
     /**
@@ -90,48 +41,34 @@ struct SplatPassResources {
      * sidecar is what says whether the block survived compilation.
      */
     int fragment_uniform_slot = -1;
+};
+using SdlSplatPipelines = TargetPipelines<SdlPassTarget, SdlSplatPipeline>;
 
-    upstream::SplatSortScratch scratch;
-    std::vector<std::uint32_t> cpu_order;
-    std::vector<float> order_floats;
-    std::array<float, 4> depth_transform{};
-    /**
-     * The cloud's world, composed once per frame by `upload_splat_pass`
-     * and read back by `record_splat_pass` -- the same single composition
-     * the Dawn upload makes for both its sort gate and its UBO write. A
-     * cache on the pass rather than on the record, because the record
-     * deliberately carries none (`SplatMeshRecord` re-derives live), and
-     * refreshed unconditionally each upload rather than version-gated,
-     * because the record carries no transform version to gate on. The
-     * frame loop uploads every pass before any pass records, so the draw
-     * always reads this frame's composition.
-     */
-    std::array<float, 16> world{};
+/** One cloud's GPU state. */
+struct SplatPassResources : SplatPassState {
+    SDL_GPUBuffer* quad = nullptr;
+    SDL_GPUBuffer* indices = nullptr;
+    SDL_GPUBuffer* order = nullptr;
+    std::array<SDL_GPUTextureSamplerBinding, splat_float_payload_count> textures{};
+    std::array<SDL_GPUTexture*, BBLITE_SPLAT_SH_TEXTURES> storage_textures{};
+    SDL_GPUSampler* sampler = nullptr;
+    /** The block the last update wrote, which each draw pushes; zeros before it. */
+    upstream::SplatUniforms uniforms{};
 };
 inline void release_splat_pass_resources(SDL_GPUDevice*, SplatPassResources&) noexcept;
 using SplatPass = OwnedGpuRecord<SplatPassResources, std::remove_pointer_t<SDL_GPUDevice*>,
                                  release_splat_pass_resources>;
 
-inline SplatPass
-create_splat_pass(SDL_GPUDevice* device,
-                  // Mutable because pass creation CONSUMES the cloud's staging bytes:
-                  // it uploads the SH payloads and then releases them, which is the
-                  // same reach boundary the neighbouring `splats_data` field draws.
-                  Engine& engine, SplatMeshHandle handle, SDL_GPUTextureFormat target_format,
-                  SDL_GPUTextureFormat depth_format, SDL_GPUSampleCount sample_count) {
-    SplatMeshRecord& record = handle_at(engine.splat_meshes, handle);
-    SplatPass pass{device};
-    pass.mesh = handle;
-    pass.vertex_count = record.vertex_count;
-
+inline SdlSplatPipeline create_splat_pipeline(SDL_GPUDevice* device, const SdlPassTarget& target) {
+    SdlSplatPipeline result;
     PinnedStage vertex_stage = load_pinned_stage(device, "splat.vert", SDL_GPU_SHADERSTAGE_VERTEX);
     const PinnedStageSlots& slots = vertex_stage.slots;
-    if (slots.textures.size() != pass.textures.size() ||
-        slots.storage_textures.size() != pass.storage_textures.size()) {
+    if (slots.textures.size() != splat_float_payload_count ||
+        slots.storage_textures.size() != BBLITE_SPLAT_SH_TEXTURES) {
         gpu_error("splat.vert texture counts differ from the source payloads");
     }
-    pass.uniform_slot = stage_uniform_slot(slots, "u");
-    if (pass.uniform_slot < 0) {
+    result.uniform_slot = stage_uniform_slot(slots, "u");
+    if (result.uniform_slot < 0) {
         gpu_error("splat.vert kept no uniform block for the splat UBO");
     }
     auto& vertex_shader = vertex_stage.shader;
@@ -144,7 +81,7 @@ create_splat_pass(SDL_GPUDevice* device,
     PinnedStage fragment_stage =
         load_pinned_stage(device, "splat.frag", SDL_GPU_SHADERSTAGE_FRAGMENT);
     const PinnedStageSlots& fragment_slots = fragment_stage.slots;
-    pass.fragment_uniform_slot = stage_uniform_slot(fragment_slots, "u");
+    result.fragment_uniform_slot = stage_uniform_slot(fragment_slots, "u");
     if (!fragment_slots.textures.empty() || !fragment_slots.storage_textures.empty()) {
         gpu_error("splat.frag kept a texture binding; the splat fragment stage "
                   "binds none");
@@ -165,9 +102,9 @@ create_splat_pass(SDL_GPUDevice* device,
 
     // BJS GS material uses ALPHA_COMBINE, which is exactly the shared
     // `transparent_blend` tuple; only this API's enum residue is local.
-    SDL_GPUColorTargetDescription target{};
-    target.format = target_format;
-    target.blend_state = blend_state_from(transparent_blend);
+    SDL_GPUColorTargetDescription color{};
+    color.format = target.color;
+    color.blend_state = blend_state_from(transparent_blend);
 
     SDL_GPUGraphicsPipelineCreateInfo info{};
     info.vertex_shader = vertex_shader.get();
@@ -181,21 +118,29 @@ create_splat_pass(SDL_GPUDevice* device,
     // A splat's quad is expanded around the projected covariance axes, so it
     // has no consistent winding to cull against.
     info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
-    info.depth_stencil_state.compare_op = gpu_depth_compare(upstream::pinned_depth_compare);
+    info.depth_stencil_state.compare_op = gpu_depth_compare(target.depth_compare);
     info.depth_stencil_state.enable_depth_test = true;
     // Depth writes off: the sorted draw order is the composite.
     info.depth_stencil_state.enable_depth_write = false;
-    info.multisample_state.sample_count = sample_count;
-    info.target_info.color_target_descriptions = &target;
+    info.multisample_state.sample_count = target.samples;
+    info.target_info.color_target_descriptions = &color;
     info.target_info.num_color_targets = 1;
-    info.target_info.depth_stencil_format = depth_format;
+    info.target_info.depth_stencil_format = target.depth;
     info.target_info.has_depth_stencil_target = true;
-    pass.pipeline =
+    result.pipeline =
         OwnedSdlPipeline{create_sdl_gpu_graphics_pipeline(device, vertex_shader, &info), {device}};
-    if (!pass.pipeline)
+    if (!result.pipeline)
         gpu_error("SDL_CreateGPUGraphicsPipeline splat");
     vertex_shader.reset();
     fragment_shader.reset();
+    return result;
+}
+
+/** The resources one cloud owns. Creating them consumes its harmonics' staging bytes. */
+inline SplatPass create_splat_pass(SDL_GPUDevice* device, Engine& engine, SplatMeshHandle handle) {
+    SplatMeshRecord& record = handle_at(engine.splat_meshes, handle);
+    SplatPass pass{device};
+    static_cast<SplatPassState&>(pass) = create_splat_pass_state(record, handle);
 
     // The pin's own quad and indices, emitted as data from
     // gaussian-splatting-mesh.ts: the [-2, 2] half-extent is the domain
@@ -208,12 +153,8 @@ create_splat_pass(SDL_GPUDevice* device,
         upload_buffer(device, SDL_GPU_BUFFERUSAGE_INDEX, upstream::splat_quad_indices.data(),
                       upstream::splat_quad_indices.size() * sizeof(std::uint16_t));
 
-    SDL_GPUBufferCreateInfo order_info{};
-    order_info.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
-    order_info.size = static_cast<Uint32>(record.vertex_count * sizeof(float));
-    pass.order = SDL_CreateGPUBuffer(device, &order_info);
-    if (!pass.order)
-        gpu_error("SDL_CreateGPUBuffer splat order");
+    pass.order = upload_buffer(device, SDL_GPU_BUFFERUSAGE_VERTEX, pass.order_floats.data(),
+                               pass.order_floats.size() * sizeof(float));
 
     // The pin's nearest/clamp data sampler, emitted as data beside the
     // quad: a point fetch at level 0, so nothing here filters.
@@ -241,102 +182,36 @@ create_splat_pass(SDL_GPUDevice* device,
             record.texture_width, record.texture_height, SDL_GPU_TEXTUREFORMAT_R32G32B32A32_UINT,
             "splat harmonics", 1, SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ);
     }
-    // Released once the GPU owns the bytes. The neighbouring `splats_data` field
-    // is reach-gated for the same reason and states it: these three
-    // payloads are 17.9 MB for scene 124's cloud, larger than the rows,
-    // and this is the only reader -- pass creation runs once. SWAPPED with
-    // an empty vector rather than assigned `{}`, because assignment keeps
-    // the capacity and frees nothing.
-    {
-        std::vector<std::vector<std::uint8_t>> released;
-        released.swap(record.sh_textures);
-    }
+    // Released once the GPU owns the bytes: this is their only reader, and
+    // scene 124's three payloads are 17.9 MB. Swapped with an empty vector,
+    // because assigning one keeps the capacity.
+    std::vector<std::vector<std::uint8_t>>{}.swap(record.sh_textures);
 #endif
 
-    pass.scratch = upstream::create_splat_sort_scratch(static_cast<double>(record.vertex_count));
-    pass.cpu_order.assign(record.vertex_count, 0u);
-    pass.order_floats.assign(record.vertex_count, 0.0f);
-    pass.data_version = record.data_version;
     return pass;
 }
 
-/** Reuse the pin's existing textures when updateData commits equal-size rows.
- * Picking calls this without sorting: the pin publishes texture writes at
- * updateData, but its next frame owns the new depth order. */
-inline void sync_splat_data(const SplatMeshRecord& record, SplatPass& pass,
-                            GpuBufferUploadBatch& uploads) {
-    if (pass.data_version == record.data_version)
-        return;
-    const auto payloads = upstream::splat_texture_payloads(record);
-    for (std::size_t slot = 0; slot < payloads.size(); ++slot) {
-        uploads.update_texture_2d(pass.textures[slot].texture, payloads[slot]->data(),
-                                  payloads[slot]->size() * sizeof(float), record.texture_width,
-                                  record.texture_height, true);
+/** The writes of `update_splat_pass`, staged into the frame's upload batch. */
+struct SdlSplatWriter {
+    GpuBufferUploadBatch& uploads;
+
+    void write_texture(SplatPass& pass, std::size_t slot, const std::vector<float>& texels,
+                       std::uint32_t width, std::uint32_t height) const {
+        uploads.update_texture_2d(pass.textures[slot].texture, texels.data(),
+                                  texels.size() * sizeof(float), width, height, true);
     }
-    // updateData resets this snapshot; let the unchanged pinned epsilon
-    // decide whether the next frame's camera/world kernel requires a sort.
-    pass.depth_transform.fill(0.0f);
-    pass.data_version = record.data_version;
-}
-
-/**
- * The pin's `update` hook: sort when the view-depth kernel drifted past the
- * epsilon, then upload the order. The UBO is pushed at record time on this
- * backend, so only the order lands here.
- */
-inline void upload_splat_pass(const Engine& engine, SplatPass& pass, const CameraRecord* camera,
-                              const std::array<float, 16>& view, GpuBufferUploadBatch& uploads) {
-    // The renderable's own update returns before its work without a camera.
-    if (upstream::splat_update_returns(camera))
-        return;
-    const SplatMeshRecord& record = handle_at(engine.splat_meshes, pass.mesh);
-    sync_splat_data(record, pass, uploads);
-
-    // Composed once here for both the sort gate and the draw's uniforms,
-    // exactly as the Dawn upload composes it once for both.
-    pass.world = upstream::build_splat_world(record);
-    if (!upstream::splat_sort_dirty(pass.world, view, pass.depth_transform)) {
-        return;
+    void write_order(SplatPass& pass) const {
+        uploads.update(pass.order, pass.order_floats.data(),
+                       pass.order_floats.size() * sizeof(float));
     }
-    upstream::sort_splats_back_to_front(record.positions, static_cast<double>(record.vertex_count),
-                                        pass.depth_transform, pass.cpu_order, pass.scratch);
-    // The stage reads the index as a float attribute, which is what the
-    // pin's own `Float32Array` order buffer gives it.
-    for (std::size_t i = 0; i < pass.cpu_order.size(); ++i) {
-        pass.order_floats[i] = static_cast<float>(pass.cpu_order[i]);
+    /** Pushed by each draw. */
+    void write_uniforms(SplatPass& pass, const upstream::SplatUniforms& uniforms) const {
+        pass.uniforms = uniforms;
     }
-    uploads.update(pass.order, pass.order_floats.data(), pass.order_floats.size() * sizeof(float));
-}
+};
 
-/** Records the splat draw into a pass the scene renderer already began. */
-inline void
-record_splat_pass(SDL_GPUCommandBuffer* command, SDL_GPURenderPass* render_pass,
-                  const Engine& engine, const SplatPass& pass, const std::array<float, 16>& view,
-                  const std::array<float, 16>& projection,
-                  // `getCameraPosition` is the camera world matrix's own translation, in
-                  // absolute space -- which is what the shared helper returns, because a
-                  // floating-origin scene reaching a splat refuses at generation.
-                  [[maybe_unused]] const std::array<float, 4>& camera_position, double width,
-                  double height) {
-    if (pass.vertex_count == 0)
-        return;
-    const SplatMeshRecord& record = handle_at(engine.splat_meshes, pass.mesh);
-    SDL_BindGPUGraphicsPipeline(render_pass, pass.pipeline.get());
-
-    upstream::SplatUniforms uniforms;
-    upstream::write_splat_uniforms(
-        uniforms,
-        // This frame's composition, stashed by `upload_splat_pass` above.
-        pass.world, view, projection, width, height, record.texture_width, record.texture_height
-#if BBLITE_SPLAT_SH
-        ,
-        camera_position
-#endif
-    );
-    SdlGpuWriteDevice{}.write_vertex_uniform(command, static_cast<Uint32>(pass.uniform_slot),
-                                             &uniforms, sizeof(uniforms));
-    push_stage_uniform(command, pass.fragment_uniform_slot, &uniforms, sizeof(uniforms));
-
+/** The cloud's two vertex streams, its data textures and its instanced quad. */
+inline void draw_splat_quads(SDL_GPURenderPass* render_pass, const SplatPass& pass) {
     SDL_GPUBufferBinding vertex_bindings[2]{};
     vertex_bindings[0].buffer = pass.quad;
     vertex_bindings[1].buffer = pass.order;
@@ -355,9 +230,32 @@ record_splat_pass(SDL_GPUCommandBuffer* command, SDL_GPURenderPass* render_pass,
                                          static_cast<Uint32>(pass.storage_textures.size()));
     }
 
-    SDL_DrawGPUIndexedPrimitives(render_pass,
-                                 static_cast<Uint32>(upstream::splat_quad_indices.size()),
-                                 pass.vertex_count, 0, 0, 0);
+    count_gpu_draw(SDL_DrawGPUIndexedPrimitives, render_pass,
+                   static_cast<Uint32>(upstream::splat_quad_indices.size()), pass.vertex_count, 0,
+                   0, 0);
+}
+
+/** Draws the clouds into a pass over `target` the caller began. */
+inline void record_splat_passes(SDL_GPUDevice* device, SDL_GPUCommandBuffer* command,
+                                SDL_GPURenderPass* render_pass, SdlSplatPipelines& pipelines,
+                                const SdlPassTarget& target, std::span<const SplatPass> passes) {
+    if (passes.empty())
+        return;
+    if (target.depth == SDL_GPU_TEXTUREFORMAT_INVALID)
+        gpu_error("a Gaussian splat cloud's render pass has no depth attachment");
+    const SdlSplatPipeline& pipeline = pipelines.get(
+        target, [&](const SdlPassTarget& key) { return create_splat_pipeline(device, key); });
+    for (const SplatPass& pass : passes) {
+        if (pass.vertex_count == 0)
+            continue;
+        SDL_BindGPUGraphicsPipeline(render_pass, pipeline.pipeline.get());
+        SdlGpuWriteDevice{}.write_vertex_uniform(command,
+                                                 static_cast<Uint32>(pipeline.uniform_slot),
+                                                 &pass.uniforms, sizeof(pass.uniforms));
+        push_stage_uniform(command, pipeline.fragment_uniform_slot, &pass.uniforms,
+                           sizeof(pass.uniforms));
+        draw_splat_quads(render_pass, pass);
+    }
 }
 
 inline void release_splat_pass_resources([[maybe_unused]] SDL_GPUDevice* device,
@@ -380,14 +278,11 @@ inline void release_splat_pass_resources([[maybe_unused]] SDL_GPUDevice* device,
         SDL_ReleaseGPUBuffer(device, pass.indices);
     if (pass.quad)
         SDL_ReleaseGPUBuffer(device, pass.quad);
-    pass.pipeline.reset();
     pass.sampler = nullptr;
     pass.order = nullptr;
     pass.indices = nullptr;
     pass.quad = nullptr;
     pass = SplatPassResources{};
 }
-
-inline void release_splat_pass(SDL_GPUDevice*, SplatPass& pass) { pass.reset(); }
 
 } // namespace bbl::pal

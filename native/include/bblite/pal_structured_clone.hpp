@@ -109,11 +109,16 @@ struct CloneSet {
 struct CloneDate {
     double time;
 };
-/** A Blob or File. Only a File carries a display name. */
+/** What a File has that a Blob has not: its display name and when it was modified, as an epoch time. */
+struct FileIdentity {
+    std::string name;
+    double last_modified = 0;
+};
+/** A Blob or File. Only a File carries an identity. */
 struct CloneBlob {
     std::string type;
     std::vector<std::uint8_t> bytes;
-    std::optional<std::string> name;
+    std::optional<FileIdentity> file;
 };
 /** The class a buffer view is received as; a DataView has no element type. */
 enum class CloneViewKind : std::uint8_t {
@@ -135,9 +140,17 @@ struct CloneView {
     std::size_t byte_offset;
     std::size_t byte_length;
 };
+/** A file or a folder under one the user picked (`pal_file_system.hpp`): what its handle holds. */
+struct FileSystemEntry {
+    std::string path;
+    std::string name;
+    bool directory = false;
+
+    [[nodiscard]] bool operator==(const FileSystemEntry&) const = default;
+};
 using CloneNode = std::variant<CloneUndefined, CloneNull, bool, double, std::string, CloneArray,
                                CloneObject, CloneBuffer, CloneTransfer, CloneMap, CloneSet,
-                               CloneDate, CloneView, CloneBlob, CloneBigInt>;
+                               CloneDate, CloneView, CloneBlob, CloneBigInt, FileSystemEntry>;
 
 /** Edges are indices: cycles neither share JS ownership nor form native leaks. */
 struct SerializedMessage {

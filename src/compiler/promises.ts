@@ -29,7 +29,7 @@ export function promiseStatic(
 }
 
 /** A reaction method of the library's Promise. */
-export type PromiseReaction = "then" | "catch" | "finally";
+type PromiseReaction = "then" | "catch" | "finally";
 
 /** Whether `name` is a reaction method: the members a promise has. */
 function isPromiseReaction(name: string): name is PromiseReaction {
@@ -43,13 +43,13 @@ function isPromiseReaction(name: string): name is PromiseReaction {
 export function promiseReactionOf(
     callee: ts.Node,
     checker: ts.TypeChecker,
-): (NamedMember & { readonly reaction: PromiseReaction }) | undefined {
+): NamedMember | undefined {
     const access = namedMember(checker, callee);
     if (!access) return undefined;
     const name = access.name;
     return isPromiseReaction(name) &&
         libraryName(checker.getTypeAtLocation(access.expression)) === "Promise"
-        ? { ...access, reaction: name }
+        ? access
         : undefined;
 }
 

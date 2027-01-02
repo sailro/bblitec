@@ -24,10 +24,6 @@ template <typename Job> static void run_ui_native_batch(std::size_t count, const
 }
 
 UiRenderRecorder::~UiRenderRecorder() {
-    for (const auto& [key, cached] : retained_canvas_textures) {
-        static_cast<void>(key);
-        ReleaseTexture(cached.handle);
-    }
     for (const auto& [key, cached] : canvas_bitmap_textures) {
         static_cast<void>(key);
         ReleaseTexture(cached.handle);
@@ -816,35 +812,6 @@ Rml::TextureHandle UiRenderRecorder::canvas_bitmap_texture(
     return texture;
 }
 
-Rml::TextureHandle
-UiRenderRecorder::retained_canvas_texture(UiElementHandle handle,
-                                          const UiElementRecord::CanvasState& canvas) {
-    const std::uint32_t width = static_cast<std::uint32_t>(std::max(0.0, std::floor(canvas.width)));
-    const std::uint32_t height =
-        static_cast<std::uint32_t>(std::max(0.0, std::floor(canvas.height)));
-    if (width == 0 || height == 0 ||
-        canvas.pixels.size() != static_cast<std::size_t>(width) * height * 4) {
-        return {};
-    }
-    auto found = retained_canvas_textures.find(handle.value);
-    if (found != retained_canvas_textures.end() &&
-        found->second.revision == canvas.pixel_revision && found->second.width == width &&
-        found->second.height == height) {
-        return found->second.handle;
-    }
-    if (found != retained_canvas_textures.end()) {
-        ReleaseTexture(found->second.handle);
-        retained_canvas_textures.erase(found);
-    }
-    const Rml::TextureHandle texture = GenerateTexture(
-        canvas.pixels, Rml::Vector2i{static_cast<int>(width), static_cast<int>(height)});
-    if (texture) {
-        retained_canvas_textures.emplace(
-            handle.value, RetainedCanvasTexture{texture, canvas.pixel_revision, width, height});
-    }
-    return texture;
-}
-
 void UiRenderRecorder::ReleaseGeometry(Rml::CompiledGeometryHandle handle) {
     const UiCpuProfile::Timer timer(cpu, cpu.sample.release_geometry_ms);
     if (cpu.enabled)
@@ -915,53 +882,35 @@ static ParsedUiTextureKey parse_ui_texture_key(std::string_view source) {
 // Only the source coverage contributes to an alpha mask. Both decoders supply RGBA here.
 static void tint_mask(std::span<Rml::byte> pixels, const std::array<int, 4>& tint) {
     for (std::size_t offset = 0; offset < pixels.size(); offset += 4) {
-        const int alpha = (static_cast<int>(pixels[offset + 3]) * tint[3]) / 255;
         for (std::size_t channel = 0; channel < 3; ++channel)
-            pixels[offset + channel] = static_cast<Rml::byte>(tint[channel] * alpha / 255);
-        pixels[offset + 3] = static_cast<Rml::byte>(alpha);
+            pixels[offset + channel] = static_cast<Rml::byte>(tint[channel]);
+        pixels[offset + 3] = static_cast<Rml::byte>((pixels[offset + 3] * tint[3] + 127) / 255);
     }
+    premultiply_image_alpha(pixels);
 }
 
 static bool read_ui_texture_encoded(const Rml::String& resolved_source, const Rml::String& source,
                                     std::vector<Rml::byte>& encoded, Rml::String& extension) {
     encoded.clear();
     extension.clear();
-    const std::string_view source_view(resolved_source);
-    std::size_t data_pos = std::string_view::npos;
-    if (ascii_istarts_with(source_view, "data:")) {
-        data_pos = 0;
-    } else {
-        for (std::size_t i = 0; i + 5 <= source_view.size(); ++i) {
-            if ((source_view[i] == 'd' || source_view[i] == 'D') &&
-                ascii_istarts_with(source_view.substr(i), "data:")) {
-                data_pos = i;
-                break;
-            }
-        }
-    }
-    if (data_pos != std::string_view::npos) {
-        const std::size_t comma = source_view.find(',', data_pos + 5);
-        if (comma == std::string_view::npos)
+    if (const auto body = js::data_url_body(resolved_source)) {
+        const auto data = js::parse_base64_data_url(*body);
+        if (!data)
             return false;
-        const std::string meta =
-            js::string_lower(std::string(source_view.substr(data_pos + 5, comma - (data_pos + 5))));
-        if (!meta.ends_with(";base64"))
-            return false;
-        const std::string_view mime(meta.data(), meta.size() - 7);
-        if (mime == "image/png")
+        if (data->type == "image/png")
             extension = "png";
-        else if (mime == "image/jpeg" || mime == "image/jpg")
+        else if (data->type == "image/jpeg" || data->type == "image/jpg")
             extension = "jpg";
-        else if (mime == "image/webp")
+        else if (data->type == "image/webp")
             extension = "webp";
-        else if (mime == "image/gif")
+        else if (data->type == "image/gif")
             extension = "gif";
-        else if (mime == "image/svg+xml")
+        else if (data->type == "image/svg+xml")
             extension = "svg";
         else
             return false;
         try {
-            encoded = js::base64_to_bytes(source_view.substr(comma + 1));
+            encoded = js::base64_to_bytes(data->base64);
         } catch (const js::NamedError&) {
             return false;
         }
@@ -1052,20 +1001,7 @@ static bool decode_ui_raster_pixels(std::span<const Rml::byte> encoded,
     if (mask_tint) {
         tint_mask(pixels, *mask_tint);
     } else {
-        for (std::size_t offset = 0; offset + 3 < pixels.size(); offset += 4) {
-            const int alpha = pixels[offset + 3];
-            if (alpha == 255)
-                continue;
-            if (alpha == 0) {
-                pixels[offset] = 0;
-                pixels[offset + 1] = 0;
-                pixels[offset + 2] = 0;
-                continue;
-            }
-            pixels[offset] = static_cast<Rml::byte>(pixels[offset] * alpha / 255);
-            pixels[offset + 1] = static_cast<Rml::byte>(pixels[offset + 1] * alpha / 255);
-            pixels[offset + 2] = static_cast<Rml::byte>(pixels[offset + 2] * alpha / 255);
-        }
+        premultiply_image_alpha(pixels);
     }
     return true;
 }
@@ -2152,13 +2088,14 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
     }
     const double canvases_finished = started + runtime.canvas_render_ms;
     const double render_finished = cpu.now();
-    if (const char* trace_mode = std::getenv("BBLITE_UI_STYLE_TRACE");
-        !runtime.style_trace_written && trace_mode && *trace_mode) {
-        const std::string_view mode(trace_mode);
+    if (const std::string mode = runtime.style_trace_written
+                                     ? std::string{}
+                                     : read_environment_variable("BBLITE_UI_STYLE_TRACE");
+        !mode.empty()) {
         const bool trace_all = mode == "all";
         const char* selector = trace_all ? "*"
                                : (mode.starts_with('.') || mode.starts_with('#'))
-                                   ? trace_mode
+                                   ? mode.c_str()
                                    : "button,h1,p,a,div,label,span,input,textarea,bbl-grid-track";
         Rml::ElementList elements;
         runtime.document->QuerySelectorAll(elements, selector);
@@ -2187,15 +2124,17 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
         return canvas.value < runtime.projected_elements.size() &&
                !runtime.projected_elements[canvas.value].outline.empty();
     };
+    const auto outline_page = [&runtime] {
+        const auto page = runtime.render_interface.frame_bounds();
+        append_canvas_focus_outline(
+            runtime.render_interface.frame,
+            UiClientRect{static_cast<double>(page.Left()), static_cast<double>(page.Top()),
+                         static_cast<double>(page.Width()), static_cast<double>(page.Height())});
+    };
     if (runtime.engine.canvas_focused) {
         const auto& surface = runtime.engine.surface_canvas;
         if (!surface || !author_outline(*surface)) {
-            const auto page = runtime.render_interface.frame_bounds();
-            append_canvas_focus_outline(runtime.render_interface.frame,
-                                        UiClientRect{static_cast<double>(page.Left()),
-                                                     static_cast<double>(page.Top()),
-                                                     static_cast<double>(page.Width()),
-                                                     static_cast<double>(page.Height())});
+            outline_page();
         }
     } else if (runtime.engine.ui_focus_visible) {
         const auto focused = runtime.engine.ui_focused_element;
@@ -2204,12 +2143,7 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
             focused.value < runtime.projected_elements.size() && !author_outline(focused)) {
             const auto& surface = runtime.engine.surface_canvas;
             if (surface && focused == *surface) {
-                const auto page = runtime.render_interface.frame_bounds();
-                append_canvas_focus_outline(runtime.render_interface.frame,
-                                            UiClientRect{static_cast<double>(page.Left()),
-                                                         static_cast<double>(page.Top()),
-                                                         static_cast<double>(page.Width()),
-                                                         static_cast<double>(page.Height())});
+                outline_page();
             } else if (auto* element = runtime.projected_elements[focused.value].element) {
                 const auto offset = element->GetAbsoluteOffset(Rml::BoxArea::Content);
                 const auto origin = runtime.render_interface.frame_bounds().Position();

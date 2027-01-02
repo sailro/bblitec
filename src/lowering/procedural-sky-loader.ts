@@ -1,5 +1,4 @@
 import ts from "typescript";
-import { textureOwnershipCpp } from "./compute-texture-lowerer.js";
 import {
     type LoweredSource,
     type LoweringContext,
@@ -14,7 +13,7 @@ import {
     type PinnedBinding,
 } from "./pinned-numeric-lowerer.js";
 import { proceduralSkyModule } from "./procedural-sky-atmosphere.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../compiler/syntax.js";
 
 /** Source lifetime/cancellation with native resource and captured-cell representations. */
 export function lowerProceduralSkyLoader(
@@ -331,7 +330,7 @@ export function lowerProceduralSkyLoader(
                             `${indent}state->gpu=co_await create_procedural_sky_gpu(state->engine,${descriptorCpp});`,
                             `${indent}state->texture=state->gpu->texture;`,
                             `${indent}state->parameter_buffer=state->gpu->parameter_buffer;`,
-                            `${indent}state->texture_source=procedural_sky_texture_source(state->engine->offscreen_run,state->texture,sky_acquire_gpu_texture_source,sky_release_gpu_texture_source);`,
+                            `${indent}state->texture_source=procedural_sky_texture_source(state->engine->offscreen_run,state->texture,acquire_gpu_texture_source,release_gpu_texture_source);`,
                             // Native validation adds an await inside the pin's synchronous
                             // allocation block. Re-enter its source guard after retaining all
                             // completed resources, so cancellation can dispose them safely.
@@ -371,8 +370,7 @@ export function lowerProceduralSkyLoader(
                             )
                         )
                             return [
-                                `${indent}state->scene.environment=textures->value;`,
-                                `${indent}state->scene.state->environment_identity=textures->identity;`,
+                                `${indent}set_scene_environment(*state->scene.state, textures->value, textures->identity);`,
                             ];
                         context.assertExpressionShape(
                             expression.right,
@@ -380,8 +378,7 @@ export function lowerProceduralSkyLoader(
                             "Sky unpublication",
                         );
                         return [
-                            `${indent}state->scene.state->environment_identity=0;`,
-                            `${indent}state->scene.environment=EnvironmentState{};`,
+                            `${indent}set_scene_environment(*state->scene.state, EnvironmentState{}, 0);`,
                         ];
                     }
                     if (ts.isCallExpression(expression)) {
@@ -413,7 +410,7 @@ export function lowerProceduralSkyLoader(
                                       `${indent}state->texture_lease=std::make_shared<GpuTextureLease>(state->texture_source);`,
                                   ]
                                 : [
-                                      `${indent}state->brdf_source=procedural_sky_texture_source(state->engine->offscreen_run,std::make_shared<ProceduralSkyBrdfAllocation>(state->brdf),sky_acquire_gpu_texture_source,sky_release_gpu_texture_source);`,
+                                      `${indent}state->brdf_source=procedural_sky_texture_source(state->engine->offscreen_run,std::make_shared<ProceduralSkyBrdfAllocation>(state->brdf),acquire_gpu_texture_source,release_gpu_texture_source);`,
                                       `${indent}state->brdf_lease=std::make_shared<GpuTextureLease>(state->brdf_source);`,
                                   ];
                         }
@@ -437,11 +434,8 @@ export function lowerProceduralSkyLoader(
                         }
                     }
                 }
-                if (
-                    ts.isVariableStatement(node) &&
-                    node.declarationList.declarations.length === 1
-                ) {
-                    const entry = node.declarationList.declarations[0]!;
+                const entry = soleDeclaration(node);
+                if (entry) {
                     if (!entry.initializer) return undefined;
                     if (ts.isObjectBindingPattern(entry.name)) {
                         context.assertStatementShapes(
@@ -644,9 +638,9 @@ export function lowerProceduralSkyLoader(
         symbolName: "loadProceduralSkyEnvironment",
         header: "",
         source: `#include <bblite/pal_procedural_sky_environment.hpp>
+#include <bblite/upstream/texture_ownership.hpp>
 namespace bbl {
 ${descriptorSource}
-${textureOwnershipCpp(context, "sky_")}
 ${lowerBrdfImage(context)}
 // ${context.provenance(proceduralSkyModule, "loadProceduralSkyEnvironment")}
 js::Promise<std::shared_ptr<ProceduralSkyEnvironment>> load_procedural_sky_environment(Scene scene,ProceduralSkyOptions options,std::string brdf_path) {

@@ -11,6 +11,7 @@ import { absentLiteral, declaredSymbol } from "../compiler/symbols.js";
 import {
     equalityOperator,
     functionOwner,
+    skipParentheses,
     writeSites,
 } from "../compiler/syntax.js";
 import { memo } from "./memo.js";
@@ -33,11 +34,6 @@ const NUMBER_TESTS: ReadonlySet<string> = new Set([
     "isInteger",
     "isSafeInteger",
 ]);
-
-const skipParentheses = (node: ts.Expression): ts.Expression =>
-    ts.isParenthesizedExpression(node)
-        ? skipParentheses(node.expression)
-        : node;
 
 /** The property a node names by a constant key, and the object it reads it of; `chained`, by an optional chain too. */
 function propertyOf(

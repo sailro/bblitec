@@ -4,10 +4,14 @@
  * does not load the pinned program (and the modules it reaches) with them.
  */
 import ts from "typescript";
-import { isPinnedSource } from "../../pinned-program.js";
 import { declaredIn } from "../symbols.js";
-import type { HandleKind } from "./model.js";
-import { pinnedResourceKind, type ResourceKind } from "./handles.js";
+import type { HandleKind } from "./handle-kinds.js";
+import {
+    pinnedResourceKind,
+    SCENE_NODE_HANDLES,
+    type ResourceKind,
+} from "./handles.js";
+import { inheritsFrom } from "../type-facts.js";
 
 /** The pinned type name each handle kind is declared as. */
 const pinnedHandleTypes: Record<string, HandleKind> = {
@@ -143,31 +147,12 @@ const pinnedHandleTypes: Record<string, HandleKind> = {
  * never mistaken for the engine resource type.
  */
 export function pinnedHandleKind(type: ts.Type): HandleKind | undefined {
-    return pinnedHandle(type, false);
-}
-
-/** Effect analysis also reads the exact implementation files registered by the pin. */
-export function pinnedSourceHandleKind(type: ts.Type): HandleKind | undefined {
-    return pinnedHandle(type, true);
-}
-
-function pinnedHandle(
-    type: ts.Type,
-    includePinnedSource: boolean,
-): HandleKind | undefined {
     const symbol =
         type.aliasSymbol && pinnedHandleTypes[type.aliasSymbol.name]
             ? type.aliasSymbol
             : type.symbol;
     const kind = symbol ? pinnedHandleTypes[symbol.name] : undefined;
-    return kind &&
-        (declaredIn(symbol, "babylon") ||
-            (includePinnedSource &&
-                symbol?.declarations?.some((declaration) =>
-                    isPinnedSource(declaration.getSourceFile()),
-                )))
-        ? kind
-        : undefined;
+    return kind && declaredIn(symbol, "babylon") ? kind : undefined;
 }
 
 /**
@@ -187,4 +172,58 @@ export function pinnedRecordHandleKind(name: string): HandleKind | undefined {
     return Object.hasOwn(pinnedHandleTypes, name)
         ? pinnedHandleTypes[name]
         : undefined;
+}
+
+/**
+ * The engine object a type is: a pinned handle type, a pinned interface
+ * extending one (`ArcRotateCamera` is a `Camera`), or an intersection one
+ * engine object type of which narrows (`Mesh & { morphTargets?: unknown }`).
+ */
+const engineHandleCache = new WeakMap<ts.Type, HandleKind | null>();
+
+export function engineHandleKind(type: ts.Type): HandleKind | undefined {
+    const cached = engineHandleCache.get(type);
+    if (cached !== undefined) return cached ?? undefined;
+    const computed = computeEngineHandleKind(type);
+    engineHandleCache.set(type, computed ?? null);
+    return computed;
+}
+
+function computeEngineHandleKind(type: ts.Type): HandleKind | undefined {
+    // A union of scene nodes (`Mesh | SceneNode`) is the scene node uniting
+    // them (`SCENE_NODE_HANDLES`); a union with another member is none.
+    if (type.isUnion()) {
+        const kinds = new Set(type.types.map(engineHandleKind));
+        const [only] = kinds;
+        return kinds.size === 1
+            ? only
+            : [...kinds].every(
+                    (kind) =>
+                        kind === "scene-node" ||
+                        (kind !== undefined &&
+                            SCENE_NODE_HANDLES.includes(kind)),
+                )
+              ? "scene-node"
+              : undefined;
+    }
+    if (type.isIntersection()) {
+        const kinds = new Set(
+            type.types.flatMap((each) => engineHandleKind(each) ?? []),
+        );
+        return kinds.size === 1 ? [...kinds][0] : undefined;
+    }
+    const own = pinnedHandleKind(type);
+    if (own || !declaredIn(type.symbol, "babylon")) return own;
+    // The handle kinds of the pinned types it extends, each the nearest.
+    const kinds = new Set<HandleKind>();
+    inheritsFrom(
+        type,
+        (candidate) => {
+            const kind = pinnedHandleKind(candidate);
+            if (kind) kinds.add(kind);
+            return false;
+        },
+        { through: (candidate) => !pinnedHandleKind(candidate) },
+    );
+    return kinds.size === 1 ? [...kinds][0] : undefined;
 }

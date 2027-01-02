@@ -12,7 +12,6 @@ import { tableEntry, type TableOption } from "../table-options.js";
 import type {
     GeometryOutputTaskManifest,
     GeometryTextureTypeName,
-    Value,
 } from "../types.js";
 import {
     type DecidedTask,
@@ -250,13 +249,25 @@ export function decideGeometryRendererTask(
     };
 }
 
+/** What a slot reads of the render texture filling it. */
+export interface TaskTextureFacts {
+    /** Which native `RenderTextureSource` it names. */
+    readonly renderTextureSource:
+        | "geometry"
+        | "geometry-output"
+        | "geometry-depth"
+        /** A texture a task publishes (an SSAO task's `outputTexture`). */
+        | "task-output";
+    /** A geometry task attachment's pinned type. */
+    readonly geometryAttachment?: GeometryTextureTypeName;
+    /** It is a depth attachment rather than a colour one. */
+    readonly isDepthTexture?: true;
+}
+
 /** A render texture a task publishes: its spelling over the task's handle, and what a slot it fills checks. */
 export interface TaskTexture {
     readonly cpp: (task: string) => string;
-    readonly facts: Pick<
-        Value,
-        "renderTextureSource" | "isDepthTexture" | "geometryAttachment"
-    >;
+    readonly facts: TaskTextureFacts;
 }
 
 /**

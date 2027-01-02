@@ -705,6 +705,14 @@ test("the pass log interleaves compute and render passes, and render pipelines a
         () => renderPipeline.getBindGroupLayout(1),
         /getBindGroupLayout\(1\) of a render pipeline without that explicit group/,
     );
+    const derived = device.createRenderPipeline({
+        layout: "auto",
+    }) as unknown as typeof renderPipeline;
+    assert.equal(derived.getBindGroupLayout(0), derived.getBindGroupLayout(0));
+    assert.notEqual(
+        derived.getBindGroupLayout(0),
+        derived.getBindGroupLayout(1),
+    );
     // The accessor is no descriptor member a producer reads back.
     assert.equal(Object.keys(render).includes("getBindGroupLayout"), false);
     const shader = device.createShaderModule({ code: "compute" });

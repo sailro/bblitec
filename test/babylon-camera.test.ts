@@ -13,6 +13,7 @@ import {
     cppFunction,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
+    pinnedTransformHeadersFlag,
 } from "./native-fixture.js";
 
 const nativeTools = optionalNativeFixtureTools();
@@ -93,13 +94,13 @@ test(
             source,
             `
         #include <bblite/runtime.hpp>
+        #include <bblite/units/babylon_loader.hpp>
         #include <nlohmann/json.hpp>
         #include <fstream>
         #include <cassert>
         namespace bbl {
-            using Json = nlohmann::json;
+            using namespace babylon_detail;
             ${cppFunction(new CameraLowerer(context).lowerFreeFactory().source, "CameraHandle create_free_camera(")}
-            ${cppFunction(loader, "double double_at(")}
             ${cppFunction(loader, "CameraHandle parse_babylon_camera(")}
             ${guard}
             ${fallback}
@@ -129,6 +130,7 @@ test(
         );
         assert.ok(nativeTools);
         runNativeFixtureCompiler(nativeTools, [
+            pinnedTransformHeadersFlag(),
             `/Fo:${directory}\\`,
             `/Fe:${executable}`,
             source,
@@ -156,13 +158,13 @@ test("a scene loading every .babylon file with loadCamera: false compiles no cam
     // scene that never reaches camera:free emits neither the parser nor the
     // camera selection, and its loader keeps the parameter it cannot read.
     const lowerer = new BabylonLowerer(new LoweringContext());
-    const cameraless = lowerer.lowerLoaderAdapter(false, false).source;
+    const cameraless = lowerer.lowerLoaderAdapter(false).source;
     assert.doesNotMatch(
         cameraless,
         /parse_babylon_camera|select_babylon_camera/,
     );
     assert.match(cameraless, /static_cast<void>\(load_camera\);/);
-    const cameras = lowerer.lowerLoaderAdapter(false, true).source;
+    const cameras = lowerer.lowerLoaderAdapter(true).source;
     assert.match(cameras, /CameraHandle parse_babylon_camera\(/);
     assert.match(
         cameras,

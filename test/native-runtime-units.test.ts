@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import test from "node:test";
 import { LoweringContext } from "../src/lowering/context.js";
 import { PickingLowerer } from "../src/lowering/picking-lowerer.js";
-import { pinnedNormalizeVec3Header } from "../src/lowering/pinned-normalize-vec3.js";
+import { pinnedVec3Header } from "../src/lowering/pinned-vec3.js";
 import {
     cppFunction,
     optionalNativeFixtureTools,
@@ -129,8 +129,8 @@ const fixtures: readonly {
                         false,
                         true,
                     ).source,
-                    "bblite/upstream/pinned_normalize_vec3.hpp":
-                        pinnedNormalizeVec3Header(context),
+                    "bblite/upstream/pinned_vec3.hpp":
+                        pinnedVec3Header(context),
                     "bblite/upstream/camera_math.hpp":
                         "#pragma once\n#include <bblite/runtime.hpp>\nnamespace bbl::upstream { inline Vec3d camera_position(const CameraRecord&) { return {}; } }\n",
                     "bblite/upstream/renderer_plan.hpp":

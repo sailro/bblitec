@@ -160,13 +160,4 @@ template <typename Source>
     return text_codec_detail::decode(*decoder, {}, false);
 }
 
-/** `TextEncoder.prototype.encode(input)`: the UTF-8 bytes of its USVString. */
-[[nodiscard]] inline U8Array text_encode(const TextEncoder&, const std::string& text) {
-    const std::string scalar = usv_string(text);
-    U8Array result(scalar.size());
-    if (!scalar.empty())
-        std::memcpy(result.data(), scalar.data(), scalar.size());
-    return result;
-}
-
 } // namespace bbl::js

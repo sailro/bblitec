@@ -16,7 +16,6 @@ import {
 } from "../src/typescript-transpile.js";
 import {
     cppFunction,
-    cppRecord,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
@@ -168,7 +167,6 @@ test(
         const output = resolve("artifacts/gltf-material-assembly");
         mkdirSync(output, { recursive: true });
         writeFileSync(join(output, "cases.json"), JSON.stringify(rows));
-        const loader = new GltfLowerer(base).lowerLoaderAdapter().source;
         const file = join(output, "check.cpp"),
             executable = join(output, "check.exe");
         const fields = [
@@ -193,14 +191,13 @@ test(
             file,
             `#include <bblite/ts_runtime.hpp>
         #include <bblite/pal_image_canvas.hpp>
+        #include <bblite/units/gltf_materials.hpp>
         #include <cassert>
         #include <fstream>
         #include <memory>
         #include <unordered_map>
         namespace bbl {
-            using JsonArray = ts::JsonValue::Array;
-            ${cppFunction(loader, "std::optional<ts::JsonValue> optional(")}
-            ${cppFunction(loader, "std::vector<double> double_array(")}
+            using namespace gltf_detail;
             ${lowerGltfParserJson(base)}
             ${contexts.map((context, index) => `namespace variant${index} { ${lowerGltfMaterialAssembly(context)} }`).join("\n")}
         }
@@ -534,20 +531,6 @@ test(
             JSON.stringify({ input, rows }),
         );
         const loader = new GltfLowerer(base).lowerLoaderAdapter().source;
-        const helpers = [
-            "ts::JsonValue required(",
-            "std::optional<ts::JsonValue> optional(",
-            "std::size_t unsigned_value(",
-            "std::string string_or(",
-            "std::vector<double> double_array(",
-            "std::optional<ts::JsonValue> texture_transform_value(",
-            "template <typename Prepared, typename Compute> auto take_prepared(Prepared* prepared,",
-            "template <typename Prepared, typename Compute> auto take_prepared(std::vector<Prepared>* prepared,",
-            "template <typename Prepared, typename Compute> auto read_prepared(const Prepared* prepared,",
-            "template <typename Prepared, typename Compute> auto read_prepared(const std::vector<Prepared>* prepared,",
-        ]
-            .map((signature) => cppFunction(loader, signature))
-            .join("\n");
         const file = join(output, "check.cpp"),
             executable = join(output, "check.exe");
         writeFileSync(
@@ -556,14 +539,12 @@ test(
         #include <bblite/js_data.hpp>
         #include <bblite/pal_image_canvas.hpp>
         #include <bblite/ts_runtime.hpp>
+        #include <bblite/units/gltf_materials.hpp>
         #include <cassert>
         #include <fstream>
         namespace bbl {
             void enable_scene_transmission(Scene& scene) { scene.transmission_enabled = true; }
-            using JsonArray = ts::JsonValue::Array;
-            namespace upstream { struct ParsedGlbContainer {}; }
-            ${cppRecord(loader, "struct BufferViewInfo {")}
-            ${helpers}
+            using namespace gltf_detail;
             ${lowerGltfParserJson(base)}
             TextureData image_data(const ts::ArrayBuffer&, const upstream::ParsedGlbContainer&,
                 const std::vector<BufferViewInfo>&, const JsonArray&, std::size_t index) {
@@ -579,19 +560,7 @@ test(
                 ${lowerGltfMaterialAssembly(context)}
                 ${lowerGltfMaterialTextures(context)}
                 ${lowerGltfMaterialProperties(context).source}
-                ${[
-                    "void gltf_pbr_number(const GltfPbrValue& object, const char* key, float& field)",
-                    "void gltf_pbr_color(const GltfPbrValue& object, const char* key, Color3& field)",
-                    "void gltf_pbr_number(const GltfPbrValue& object, const char* key, float& field, float absent)",
-                    "void gltf_pbr_color(const GltfPbrValue& object, const char* key, Color3& field, Color3 absent)",
-                    "void gltf_pbr_transform(",
-                ]
-                    .map((signature) => cppFunction(loader, signature))
-                    .join("\n")}
-                ${cppRecord(loader, "struct GltfPreparedMaterial {")}
-                ${cppRecord(loader, "struct GltfPreparedMaterials {")}
                 ${cppFunction(loader, "MaterialRecord build_gltf_material(")}
-                ${cppFunction(loader, "MaterialHandle load_material(")}
             }`,
                 )
                 .join("\n")}
@@ -632,9 +601,9 @@ test(
                         (core._occlusionTexCoord == 1 && core._metallicRoughnessImage && !tex.occlusionTexture));
                     const auto count = engine.materials.size();
                     try {
-                        const auto handle = load_material(engine, gltf_material_object(core._rawMatDef), core, {}, {}, {}, {},
+                        const auto handle = store_material_record(engine, build_gltf_material(core, {}, {}, {}, {},
                             texture_json, gltf_array_or_empty(json, "samplers"), GltfImageFetcher{}, false,
-                            GltfPbrValue::array({}), true, true, true);
+                            GltfPbrValue::array({}), true, true, true));
                         assert(!invalid && handle.value == count);
                     } catch (const std::runtime_error&) { assert(invalid && engine.materials.size() == count); continue; }
                     const auto& material = engine.materials.back();
@@ -649,10 +618,10 @@ test(
                     check_image(material.metallic_roughness_texture, tex.ormTexture);
                     check_image(material.normal_texture, tex.normalTexture);
                     check_image(material.emissive_texture, tex.emissiveTexture);
-                    if (tex.baseColorTexture.fallback) assert(material.base_color_fallback == *tex.baseColorTexture.fallback);
-                    if (tex.ormTexture.fallback) assert(material.orm_fallback == *tex.ormTexture.fallback);
-                    assert(material.metallic_factor == (core._metallicRoughnessImage ? static_cast<float>(core._metallicFactor) : 1.0f));
-                    assert(material.roughness_factor == (core._metallicRoughnessImage ? static_cast<float>(core._roughnessFactor) : 1.0f));
+                    assert(material.base_color_fallback == tex.baseColorTexture.fallback);
+                    assert(material.orm_fallback == tex.ormTexture.fallback);
+                    assert(material.metallic_factor == (core._metallicRoughnessImage ? core._metallicFactor : 1.0));
+                    assert(material.roughness_factor == (core._metallicRoughnessImage ? core._roughnessFactor : 1.0));
                     assert(material.base_color_factor.r == (tex.baseColorTexture.fallback ? 1.0f : static_cast<float>(core._baseColorFactor[0])));
                     assert(material.normal_texture_scale == static_cast<float>(core._normalScale));
                     assert(material.occlusion_strength == (core._occlusionImage ? 1.0f : 0.0f));

@@ -115,9 +115,9 @@ struct Hooks {
     RowWrites rows;
     unsigned uploads = 0, releases = 0;
     SceneSyncOutcome settled{};
-    const CameraRecord* text_camera = nullptr;
+    const CameraRecord* renderable_camera = nullptr;
     bool capture_saw_topology = false;
-    double sprite_delta_ms = -1.0, billboard_delta_ms = -1.0;
+    double sprite_delta_ms = -1.0, renderable_delta_ms = -1.0;
 
     void note(const char* step) { steps.emplace_back(step); }
     void update_sprites(double delta_ms) {
@@ -155,13 +155,10 @@ struct Hooks {
         capture_saw_topology = topology_updated;
     }
     void update_clustered_lights(const SceneSyncOutcome&) { note("clusters"); }
-    void update_text(const SceneSyncOutcome& outcome) {
-        note("text");
-        text_camera = outcome.pass.camera;
-    }
-    void upload_billboards(const SceneSyncOutcome&, double delta_ms) {
-        note("billboards");
-        billboard_delta_ms = delta_ms;
+    void update_renderables(const SceneSyncOutcome& outcome, double delta_ms) {
+        note("renderables");
+        renderable_camera = outcome.pass.camera;
+        renderable_delta_ms = delta_ms;
     }
     void upload_splats(const SceneSyncOutcome&) { note("splats"); }
     void capture_render_state() { note("render capture"); }
@@ -299,8 +296,8 @@ void check_pass_resolution() {
     engine.cameras.push_back(looking_down_z());
     Scene base, layer;
     base.camera = CameraHandle{0};
-    base.clear_color = Color4{0.25f, 0.5f, 0.75f, 1.0f};
-    layer.clear_color = Color4{0.0f, 0.0f, 0.0f, 0.0f};
+    base.clear_color = ClearColor{0.25, 0.5, 0.75, 1.0};
+    layer.clear_color = ClearColor{0.0, 0.0, 0.0, 0.0};
     assert(scene_pass_camera(engine, base) == &engine.cameras[0]);
     assert(scene_pass_camera(engine, layer) == nullptr);
     assert(same_color(scene_pass_clear_color(base), base.clear_color));
@@ -391,9 +388,9 @@ void check_retained_blocks() {
 }
 
 const std::vector<std::string> steady_steps{
-    "sprites",    "shader textures", "rows",           "storage",    "uploaded",
-    "pass",       "palettes",        "capture",        "clusters",   "text",
-    "billboards", "splats",          "render capture", "pass blocks"};
+    "sprites", "shader textures", "rows",       "storage",  "uploaded",
+    "pass",    "palettes",        "capture",    "clusters", "renderables",
+    "splats",  "render capture",  "pass blocks"};
 
 /**
  * A camera-less scene still runs every step, through a null pass; the
@@ -407,10 +404,10 @@ void check_camera_less_frame() {
     Hooks hooks;
     const SceneSyncOutcome outcome = run.synchronize(hooks);
     assert(hooks.steps == steady_steps);
-    assert(hooks.sprite_delta_ms == 7.25 && hooks.billboard_delta_ms == 7.25);
+    assert(hooks.sprite_delta_ms == 7.25 && hooks.renderable_delta_ms == 7.25);
     assert(!outcome.topology_updated && !hooks.capture_saw_topology);
     assert(outcome.surface_extent.width == 640 && outcome.surface_extent.height == 480);
-    assert(!outcome.pass.camera && !hooks.settled.pass.camera && !hooks.text_camera);
+    assert(!outcome.pass.camera && !hooks.settled.pass.camera && !hooks.renderable_camera);
     assert(all_zero(outcome.pass.matrices) && all_zero(hooks.settled.pass.matrices));
 }
 
@@ -443,7 +440,7 @@ void check_transparent_sort() {
     Hooks sorted;
     const SceneSyncOutcome outcome = run.synchronize(sorted);
     assert(outcome.pass.camera == &run.engine.cameras[0]);
-    assert(sorted.text_camera == outcome.pass.camera && !all_zero(outcome.pass.matrices));
+    assert(sorted.renderable_camera == outcome.pass.camera && !all_zero(outcome.pass.matrices));
     assert(transparent.commands.size() == 2 && transparent.commands[0].item.mesh.value == 1 &&
            transparent.commands[1].item.mesh.value == 0);
 

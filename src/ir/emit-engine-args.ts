@@ -19,6 +19,7 @@ import {
     TYPED_ARRAY_ELEMENTS,
     typedArrayElementCpp,
     typedBagCpp,
+    typedBagStoreCpp,
     VAT_HANDLE,
     type BagCallback,
     type EngineArgument,
@@ -109,7 +110,7 @@ export interface EngineEmission {
         site: IrExpression,
     ): EngineSpelled;
     /**
-     * A read the engine reach spelled whole (a live pure-2D bridge's
+     * A read the engine reach spelled whole (a pure-2D bridge's
      * `system.buffer.alive`, a frozen buffer's count or column element,
      * `index` its element's index), its object never evaluated; undefined
      * for another read.
@@ -378,6 +379,8 @@ export interface EngineOperand {
      * TypeError otherwise); refused where its form cannot hold one.
      */
     readonly asHandle?: (kind: EngineObjectKind) => string;
+    /** A value held dynamically as the scene entity the run finds in it (`bbl::ir::SceneEntity`); none for another. */
+    readonly asEntity?: () => string | undefined;
     /** As `asHandle`, undefined the handle that names none (`T | undefined`). */
     readonly asOptionalHandle?: (kind: EngineObjectKind) => string;
     /** Wraps a native closure operand (`heldClosure`) as a C++ callback without `bbl::ir::Function` boxing. */
@@ -398,6 +401,8 @@ export interface EngineSpelled {
         readonly handle: EngineObjectKind;
         readonly absent: "null" | "undefined";
     };
+    /** The `handle`'s sentinel is null (`handleHoldsNull`), not the absence of the place taking it. */
+    readonly holdsNull?: true;
     readonly value?: true;
     /** The JavaScript primitive a native field read yields, which emission converts to the held form. */
     readonly primitive?: "number" | "boolean" | "string";
@@ -533,9 +538,7 @@ export function nativeCallbackCall(
 ): string | undefined {
     const callback =
         object.handle && helperDataRead(object.handle, method, object.cpp, "");
-    return callback?.dataType.kind === "function" &&
-        callback.dataType.parameters.length === 0 &&
-        args.length === 0
+    return callback?.dataType.kind === "function" && args.length === 0
         ? `${callback.cpp}();`
         : undefined;
 }
@@ -658,17 +661,14 @@ function typedArrayProviderCpp(
         : `bbl::ir::typed_array_callback<${cpp}>(${provider.boxed?.() ?? provider.cpp})`;
 }
 
-/**
- * The engine's GPU device's `uncapturederror` listener (`GPU_ERROR_LISTENER`):
- * the program's function, called with each error as the event record it
- * reads (`bbl::ir::gpu_error_event`).
- */
+/** The engine's GPU device's `uncapturederror` listener, added or removed (`GPU_ERROR_LISTENER`). */
 export function gpuErrorListenerCpp(
     device: EngineOperand,
     args: readonly EngineOperand[],
+    removing: boolean,
     node: ts.Node,
 ): string {
-    const [event, listener] = args;
+    const [event, listener, options] = args;
     if (
         (args.length !== 2 && args.length !== 3) ||
         !event ||
@@ -676,14 +676,15 @@ export function gpuErrorListenerCpp(
         generationValue(event.expression) !== GPU_ERROR_LISTENER.event
     )
         return refuse(node, GPU_ERROR_LISTENER.refusal);
-    return `${GPU_ERROR_LISTENER.cpp(
-        device.cpp,
-        recordListenerCpp(
-            listener,
-            "std::string",
-            (message) => `bbl::ir::gpu_error_event(${message})`,
-        ),
-    )};`;
+    const value = (operand: EngineOperand): string =>
+        operand.boxed?.() ?? operand.cpp;
+    // A removal's options name the capture phase, which a device has not.
+    return removing
+        ? `${GPU_ERROR_LISTENER.removeCpp(device.cpp, value(listener))};`
+        : `${GPU_ERROR_LISTENER.addCpp(
+              device.cpp,
+              [listener, ...(options ? [options] : [])].map(value),
+          )};`;
 }
 
 /** A compound store's arithmetic operator; refuses another. */
@@ -788,6 +789,7 @@ export function spellArgument(
             // A boxed engine unboxes to its stored engine, which an
             // operation takes as the engine it names.
             const unboxed =
+                (parameter.entity ? operand.asEntity?.() : undefined) ??
                 operand.asHandle?.(parameter.handle) ??
                 refuse(
                     node,
@@ -875,10 +877,12 @@ export function spellArgument(
         case "vec3":
         case "color3": {
             const float =
-                parameter.kind !== "vec3" || parameter.precision === "float";
+                parameter.kind === "vec2" || parameter.precision !== "double";
             const type =
                 parameter.kind === "color3"
-                    ? "bbl::Color3"
+                    ? float
+                        ? "bbl::Color3"
+                        : "bbl::Color3d"
                     : parameter.kind === "vec2"
                       ? "bbl::Vec2"
                       : float
@@ -932,6 +936,13 @@ export function spellArgument(
                     const f = fieldReader(field.ts);
                     if (!f || generationValue(f.expression) === undefined)
                         continue;
+                    // One the run may leave undefined takes the pin's default there.
+                    if (f.orAbsent && f.boxed) {
+                        stores.push(
+                            `{ const bbl::ir::Value given = ${f.boxed()}; ${typedBagStoreCpp(field, "given")} }`,
+                        );
+                        continue;
+                    }
                     const target = `o.${field.cpp}`;
                     let assign: string | undefined;
                     if (field.kind === "bool")
@@ -1295,9 +1306,15 @@ function optionSpellings(
             continue;
         }
         const form = options.forms[name];
+        const read = operand.field?.(name);
+        if (read?.orAbsent)
+            return refuse(
+                node,
+                `${operation}'s ${name} may be undefined; it is present here.`,
+            );
         const number =
             form === "number" || form === "float" || form === "double"
-                ? operand.field?.(name)?.onceNumber?.()
+                ? read?.onceNumber?.()
                 : undefined;
         if (number === undefined)
             return refuse(

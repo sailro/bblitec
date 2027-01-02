@@ -68,7 +68,7 @@ test("Window trace parsing separates capture and replay progress from canvas seq
 });
 
 test("runs an offline check's plugins and records the verdict in its report", async () => {
-    const pluginDirectory = resolve(".cache", "check-run-test");
+    const pluginDirectory = resolve("artifacts", "check-run-test");
     mkdirSync(pluginDirectory, { recursive: true });
     const passing = resolve(pluginDirectory, "passing.mjs");
     const failing = resolve(pluginDirectory, "failing.mjs");
@@ -132,7 +132,7 @@ test("runs an offline check's plugins and records the verdict in its report", as
 test("a measured run refuses a missing executable and names its stamp beside its outputs", () => {
     assert.throws(
         () =>
-            runMeasured(resolve(".cache", "no-such-bblite_native.exe"), {
+            runMeasured(resolve("artifacts", "no-such-bblite_native.exe"), {
                 frame: 0,
             }),
         /Native executable not found/,
@@ -184,4 +184,34 @@ test("captures have a startup backstop and explicit run bounds remain authoritat
         readFileSync("native/src/pal_window_realm.cpp", "utf8"),
         /WindowFrameClock compositor_clock\(cpu_profile,\s*capture_frame_count != 0 \|\|\s*frame_options\.frame_budget\(\) > 0\)/,
     );
+});
+
+test("a debug-layer run fails on what the layer reports", () => {
+    const run = (lines: readonly string[], debug: "0" | "1") =>
+        spawnNativeMeasured(
+            process.execPath,
+            { BBLITE_GPU_DEBUG: debug },
+            {
+                arguments: [
+                    "-e",
+                    `process.stderr.write(${JSON.stringify(lines.join("\n"))})`,
+                ],
+                captureStderr: true,
+            },
+        );
+    const reported = [
+        "ERROR: D3D12 ERROR: Resource 0x01AB is in the wrong state [ EXECUTION ERROR #538: X] [EXECUTION ERROR #538]",
+        "ERROR: D3D12 ERROR: Resource 0x02CD is in the wrong state [ EXECUTION ERROR #538: X] [EXECUTION ERROR #538]",
+        "WARN: D3D12 WARNING: A clear is slow. [EXECUTION WARNING #820]",
+    ];
+    assert.throws(
+        () => run(reported, "1"),
+        /reported 2 distinct message\(s\):\n2 x D3D12 ERROR: Resource 0x… is in the wrong state .*\n1 x D3D12 WARNING: A clear is slow\./,
+    );
+    assert.equal(run(reported, "0"), reported.join("\n"));
+    const information = [
+        "WARN: D3D12 WARNING: Created. [STATE_CREATION INFO #1]",
+        "frame 1",
+    ];
+    assert.equal(run(information, "1"), information.join("\n"));
 });

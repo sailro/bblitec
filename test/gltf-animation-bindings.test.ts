@@ -12,13 +12,9 @@ import {
 import { readAnimationBindings } from "../src/gltf-animation-bindings.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { GltfLowerer } from "../src/lowering/gltf/loader.js";
-import { gltfAnimationBindingsCpp } from "../src/lowering/gltf/animation-bindings.js";
-import { gltfAnimationPoseStorageCpp } from "../src/lowering/gltf/animation-pose-storage.js";
 import { doctoredContext } from "./doctored-store.js";
 import { gltfMeshPlan, readPackedGltfAttribute } from "./gltf-mesh-fixture.js";
 import {
-    cppFunction,
-    cppRecord,
     cppSection,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
@@ -106,14 +102,10 @@ function fixture(firstMorph = false, bothSkinned = false) {
     };
 }
 
-test("source binding guards and ancestor exclusions follow actual constructed resources", async () => {
+test("source binding guards follow actual constructed resources", async () => {
     const input = fixture();
     const plan = (await gltfMeshPlan(input.document, input.bin))
         .animationBindings!;
-    assert.deepEqual(plan.nodeMeshes, [
-        { node: 1, meshes: [0] },
-        { node: 3, meshes: [1, 2] },
-    ]);
     assert.deepEqual(
         plan.skeletons.map((binding) => ({
             meshes: binding.meshes,
@@ -126,8 +118,6 @@ test("source binding guards and ancestor exclusions follow actual constructed re
         [],
         "a later morphed primitive does not pass the source first-primitive guard",
     );
-    assert.deepEqual(plan.excludedNodes, [2, 1, 0]);
-    assert.deepEqual(plan.nodeTargets, [0, 1, 2, 3]);
     const altered = (
         await gltfMeshPlan(
             input.document,
@@ -140,14 +130,6 @@ test("source binding guards and ancestor exclusions follow actual constructed re
         )
     ).animationBindings!;
     assert.deepEqual(altered.morphs, [{ meshes: [2], node: 3, count: 1 }]);
-    const exclusions = (
-        await gltfMeshPlan(
-            input.document,
-            input.bin,
-            doctoredContext(module, "p = findParent(parentMap, p);", "p = -1;"),
-        )
-    ).animationBindings!;
-    assert.deepEqual(exclusions.excludedNodes, [2, 1]);
     const absent = (
         await gltfMeshPlan({ ...input.document, animations: [] }, input.bin)
     ).animationBindings;
@@ -173,7 +155,6 @@ test("source replay ordinals resolve runtime identities independently of their o
             ),
         )
     ).animationBindings!;
-    assert.deepEqual(changed.nodeMeshes, original.nodeMeshes);
     assert.deepEqual(
         original.skeletons.map((binding) => binding.meshes),
         [[0], [1]],
@@ -305,7 +286,7 @@ test("packaged binding matrices preserve source Float32 products and refuse inva
         0,
     );
     assert.throws(
-        () => readAnimationBindings({ ...plan, nodeTargets: [99] }, 2, 4, 100),
+        () => readAnimationBindings({ ...plan, morphs: null }, 2, 4, 100),
         /animation targets/,
     );
     assert.throws(
@@ -396,22 +377,14 @@ test("native binding transport keeps source targets, exclusions and matrix bits"
     );
     writeFileSync(
         file,
-        `#include <bblite/ts_runtime.hpp>
+        `#include <bblite/units/gltf_animation.hpp>
 #include <array>
 #include <bit>
 #include <cassert>
 #include <fstream>
 #include <memory>
-#include <bblite/js_callback.hpp>
-namespace ts = bbl::ts;
-namespace js = bbl::js;
-using Matrix = std::array<float, 16>;
-// The binding's mesh identity, as bblite/runtime.hpp declares it.
-struct MeshHandle { std::uint32_t value = 0; std::uint32_t generation = 0; };
-${["std::size_t unsigned_value(", "ts::JsonValue required(const ts::JsonValue& object,"].map((signature) => cppFunction(loader, signature)).join("\n")}
-${gltfAnimationBindingsCpp()}
-${gltfAnimationPoseStorageCpp().split("template<class ReadFloats,class BindPointer>")[0]}
-${cppRecord(loader, "struct AnimatedMeshBinding {")}
+using namespace bbl;
+using namespace bbl::gltf_detail;
 void check(const nlohmann::json& input) {
     const auto document = ts::JsonValue::from_native(input.at("plan"));
     auto read_matrices = [&](std::size_t index, std::size_t count) {
@@ -441,8 +414,6 @@ void check(const nlohmann::json& input) {
     }
 ${consume}
     const auto& plan = input.at("plan");
-    assert(animation_bindings.excluded_nodes == plan.at("excludedNodes").get<std::vector<std::size_t>>());
-    assert(animation_bindings.node_targets == plan.at("nodeTargets").get<std::vector<std::size_t>>());
     for (std::size_t i = 0; i < plan.at("skeletons").size(); ++i) {
         const auto& expected = plan.at("skeletons")[i]; const auto& actual = animation_bindings.skeletons[i];
         const auto& resource = animation_runtime->source_skeletons.at(i);

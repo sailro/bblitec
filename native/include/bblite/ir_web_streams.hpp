@@ -8,7 +8,7 @@
 // whose arrayBuffer(), text() and json() read it. Emission includes it where
 // a program reaches one.
 #include <bblite/ir_web.hpp>
-#include <bblite/js_blob.hpp>
+#include <bblite/js_blob_reading.hpp>
 #include <bblite/js_encoding.hpp>
 #include <bblite/pal_fetch_response.hpp>
 #include <bblite/pal_packaged_fetch.hpp>
@@ -26,7 +26,10 @@ namespace detail {
 [[nodiscard]] inline Value blob_stream_method(const Value& self, Args arguments);
 [[nodiscard]] inline Value blob_size(const Value& self, Args arguments);
 [[nodiscard]] inline Value blob_type(const Value& self, Args arguments);
+[[nodiscard]] inline Value blob_text_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value blob_array_buffer_method(const Value& self, Args arguments);
 [[nodiscard]] inline Value file_name(const Value& self, Args arguments);
+[[nodiscard]] inline Value file_last_modified(const Value& self, Args arguments);
 [[nodiscard]] inline Value stream_pipe_through_method(const Value& self, Args arguments);
 [[nodiscard]] inline Value stream_locked(const Value& self, Args arguments);
 [[nodiscard]] inline Value construct_response(Args arguments);
@@ -124,16 +127,37 @@ inline void append_body_bytes(std::string& out, const Value& part, std::size_t m
 inline const Class blob_class{
     "Blob",
     nullptr,
-    {{"stream", &detail::blob_stream_method}},
+    {{"stream", &detail::blob_stream_method},
+     {"text", &detail::blob_text_method},
+     {"arrayBuffer", &detail::blob_array_buffer_method}},
     {{"size", &detail::blob_size, nullptr}, {"type", &detail::blob_type, nullptr}},
     &detail::construct_blob,
-    {}};
-inline const Class file_class{"File",  &blob_class, {}, {{"name", &detail::file_name, nullptr}},
-                              nullptr, {}};
+    {},
+    {"bytes", "slice"}};
+inline const Class file_class{
+    "File",
+    &blob_class,
+    {},
+    {{"name", &detail::file_name, nullptr}, {"lastModified", &detail::file_last_modified, nullptr}},
+    nullptr,
+    {},
+    {"webkitRelativePath"}};
 
 [[nodiscard]] inline Value blob_value(js::Blob blob) {
-    const auto& cls = blob.name() ? file_class : blob_class;
+    const auto& cls = blob.file() ? file_class : blob_class;
     return detail::make_builtin(cls, HostObject(std::move(blob)));
+}
+
+/** `blob.text()` (a File's too): a promise of its bytes as UTF-8, a byte order mark removed. */
+[[nodiscard]] inline Value blob_text(const Value& blob) {
+    return promise_boxed(js::blob_text(detail::host_of<js::Blob>(blob, "Blob.prototype.text")));
+}
+
+/** A Blob or selected File returns a fresh buffer without a text conversion. */
+[[nodiscard]] inline Value blob_array_buffer(const Value& blob) {
+    return promise_value(
+        js::blob_array_buffer(detail::host_of<js::Blob>(blob, "Blob.prototype.arrayBuffer")),
+        [](const js::ArrayBuffer& buffer) { return array_buffer_value(buffer); });
 }
 
 inline const Class readable_stream_class{"ReadableStream",
@@ -143,7 +167,8 @@ inline const Class readable_stream_class{"ReadableStream",
                                           {"cancel", &detail::stream_cancel_method}},
                                          {{"locked", &detail::stream_locked, nullptr}},
                                          &detail::construct_readable_stream,
-                                         {}};
+                                         {},
+                                         {"pipeTo", "tee", "values"}};
 inline const Class readable_stream_reader_class{
     "ReadableStreamDefaultReader",
     nullptr,
@@ -152,7 +177,8 @@ inline const Class readable_stream_reader_class{
      {"releaseLock", &detail::reader_release_lock_method}},
     {},
     nullptr,
-    {}};
+    {},
+    {"closed"}};
 inline const Class readable_stream_controller_class{
     "ReadableStreamDefaultController",
     nullptr,
@@ -161,9 +187,17 @@ inline const Class readable_stream_controller_class{
      {"error", &detail::controller_error_method}},
     {},
     nullptr,
-    {}};
+    {},
+    {"desiredSize"}};
 /** A response's Headers, which a Response init copies. */
-inline const Class headers_class{"Headers", nullptr, {}, {}, nullptr, {}};
+inline const Class headers_class{"Headers",
+                                 nullptr,
+                                 {},
+                                 {},
+                                 nullptr,
+                                 {},
+                                 {"append", "delete", "entries", "forEach", "get", "getSetCookie",
+                                  "has", "keys", "set", "values"}};
 /** A library's request init (`web_platform::RequestInit`), handed to a program's fetch. */
 inline const Class request_init_class{"RequestInit",
                                       nullptr,
@@ -176,18 +210,20 @@ inline const Class request_init_class{"RequestInit",
                                        {"credentials", &detail::request_init_credentials, nullptr}},
                                       nullptr,
                                       {}};
-inline const Class response_class{"Response",
-                                  nullptr,
-                                  {{"arrayBuffer", &detail::response_array_buffer_method},
-                                   {"text", &detail::response_text_method},
-                                   {"json", &detail::response_json_method}},
-                                  {{"ok", &detail::response_ok, nullptr},
-                                   {"status", &detail::response_status, nullptr},
-                                   {"statusText", &detail::response_status_text, nullptr},
-                                   {"headers", &detail::response_headers, nullptr},
-                                   {"body", &detail::response_body, nullptr}},
-                                  &detail::construct_response,
-                                  {}};
+inline const Class response_class{
+    "Response",
+    nullptr,
+    {{"arrayBuffer", &detail::response_array_buffer_method},
+     {"text", &detail::response_text_method},
+     {"json", &detail::response_json_method}},
+    {{"ok", &detail::response_ok, nullptr},
+     {"status", &detail::response_status, nullptr},
+     {"statusText", &detail::response_status_text, nullptr},
+     {"headers", &detail::response_headers, nullptr},
+     {"body", &detail::response_body, nullptr}},
+    &detail::construct_response,
+    {},
+    {"blob", "bodyUsed", "bytes", "clone", "formData", "redirected", "type", "url"}};
 
 /**
  * `new Blob(parts, { type })`: its parts' bytes in order (an ArrayBuffer's, a
@@ -253,6 +289,11 @@ inline const Class response_class{"Response",
 
 /** `new ReadableStream({ pull, cancel })` over byte chunks: the program's source (`pal::make_pull_stream`). */
 [[nodiscard]] inline Value make_readable_stream(const Value& source) {
+    if (!is_nullish(source))
+        for (const std::string_view member : {"start", "type", "autoAllocateChunkSize"})
+            if (!get(source, member).is<Undefined>())
+                throw Unsupported("A ReadableStream source's " + std::string(member) +
+                                  " is not run; its pull and cancel are.");
     const Value pull = is_nullish(source) ? Value() : get(source, "pull");
     const Value cancel = is_nullish(source) ? Value() : get(source, "cancel");
     // What a source member returns, settled as the promise the stream waits on.
@@ -498,13 +539,22 @@ inline Value blob_size(const Value& self, Args) {
 inline Value blob_type(const Value& self, Args) {
     return Value(host_of<js::Blob>(self, "Blob.prototype.type").type());
 }
-inline Value file_name(const Value& self, Args) {
-    const auto& name = host_of<js::Blob>(self, "File.prototype.name").name();
-    if (!name)
+[[nodiscard]] inline const pal::FileIdentity& file_identity(const Value& self,
+                                                            std::string_view what) {
+    const auto& file = host_of<js::Blob>(self, what).file();
+    if (!file)
         throw js::NamedError("TypeError",
-                             "File.prototype.name called on an incompatible receiver.");
-    return Value(*name);
+                             std::string(what) + " called on an incompatible receiver.");
+    return *file;
 }
+inline Value file_name(const Value& self, Args) {
+    return Value(file_identity(self, "File.prototype.name").name);
+}
+inline Value file_last_modified(const Value& self, Args) {
+    return Value(file_identity(self, "File.prototype.lastModified").last_modified);
+}
+inline Value blob_text_method(const Value& self, Args) { return blob_text(self); }
+inline Value blob_array_buffer_method(const Value& self, Args) { return blob_array_buffer(self); }
 inline Value stream_pipe_through_method(const Value& self, Args arguments) {
     return stream_pipe_through(self, argument(arguments, 0));
 }

@@ -3,10 +3,8 @@ import { imageSkyboxLoader } from "../pinned-background-factories.js";
 import { LoweredSource, LoweringContext } from "./context.js";
 import { assertEnvironmentTextureIdentity } from "./scene-uniform-identity.js";
 import { assertAsyncSceneBuilder } from "./scene-deferred.js";
-import {
-    COLOR_CHANNEL_HELPERS_CPP,
-    lowerShPrescaleCpp,
-} from "./gltf-lowerer.js";
+import { lowerShPrescaleCpp } from "./gltf-lowerer.js";
+import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import { pinnedHeader } from "./pinned-header.js";
 import {
     lowerWorldAabbHelpers,
@@ -21,7 +19,7 @@ import {
     type PinnedBinding,
 } from "./pinned-numeric-lowerer.js";
 import { recordAt } from "../compiler/record-access.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../compiler/syntax.js";
 import { CUBE_FACE_SUFFIXES } from "../cube-face-suffixes.js";
 
 /** The DDS background composite, reached without the `.env` loader. */
@@ -33,11 +31,11 @@ const DDS_BACKGROUND_MODULE = "src/material/pbr/background-dds-environment.ts";
  * deferred builder does: the `Scene` a load takes may be a view that does
  * not outlive the call.
  */
-const DEFERRED_SCENE_SIZE_CPP = `    scene.deferred_builders.emplace_back(
-        [owner = std::weak_ptr<SceneState>(scene.state), requested_skybox_size]() {
+const DEFERRED_BACKGROUND_CPP = `    scene.deferred_builders.emplace_back(
+        [owner = std::weak_ptr<SceneState>(scene.state), background, requested_skybox_size]() {
             if (const auto state = owner.lock()) {
-                auto built = Scene::from_state(state);
-                apply_scene_size(built, requested_skybox_size);
+                apply_scene_size(Scene::from_state(state), *background, requested_skybox_size);
+                publish_scene_background(*state, background);
             }
         }, SceneDeferredFailure::promise_rejection);`;
 
@@ -93,7 +91,7 @@ export class EnvironmentLowerer {
             "src/loader-hdr/load-hdr.ts#loadHdrEnvironment, src/material/pbr/scene-size.ts#computeSceneSize",
         )}
 ${pinnedHeader(
-    ["<bblite/runtime.hpp>"],
+    ["<bblite/runtime.hpp>", "", "<memory>"],
     `
 struct EnvironmentDefaults {
     bool enable_noise = ${defaults.enableNoise ? "true" : "false"};
@@ -108,11 +106,14 @@ struct EnvironmentDefaults {
 
 inline constexpr EnvironmentDefaults environment_defaults{};
 
-inline void apply_environment_defaults(EnvironmentState& environment) {
-    environment.enable_noise = environment_defaults.enable_noise;
-    environment.ground_size = environment_defaults.ground_size;
-    environment.skybox_size = environment_defaults.skybox_size;
-    environment.primary_color = environment_defaults.primary_color;
+/** What a loader draws around its scene, with the pinned defaults. */
+[[nodiscard]] inline std::shared_ptr<SceneBackground> make_scene_background() {
+    auto background = std::make_shared<SceneBackground>();
+    background->enable_noise = environment_defaults.enable_noise;
+    background->ground_size = environment_defaults.ground_size;
+    background->skybox_size = environment_defaults.skybox_size;
+    background->primary_color = environment_defaults.primary_color;
+    return background;
 }
 `,
 )}`;
@@ -199,20 +200,8 @@ inline void apply_environment_defaults(EnvironmentState& environment) {
 
 namespace bbl {
 
-void load_image_skybox(
-    Scene& scene,
-    std::array<std::string, 6> face_paths,
-    double size) {
-    for (std::size_t face = 0; face < face_paths.size(); ++face) {
-        scene.environment.image_skybox_faces[face].bytes =
-            pal::read_binary_file(face_paths[face]);
-    }
-    scene.environment.image_skybox_size = size;
-    scene.environment.has_image_skybox = true;
-    scene.environment.background_enabled_by_default = true;
-}
-
 } // namespace bbl
+#include <bblite/detail/image_skybox_impl.inl>
 `,
         };
     }
@@ -232,10 +221,6 @@ void load_image_skybox(
         const keys = constants.coefficientNames
             .map((value) => `"${value}"`)
             .join(", ");
-        // The same emission the glTF loader carries, from the same pair of
-        // pinned copies with the same divergence cross-check — one
-        // pre_scale_harmonics for both loaders instead of a transcription
-        // beside a lowering.
         const prescale = lowerShPrescaleCpp(
             this.context.sourceFile("src/loader-gltf/ibl-env-assembly.ts"),
             this.context.sourceFile("src/loader-env/load-env.ts"),
@@ -244,21 +229,8 @@ void load_image_skybox(
             modulePath,
             symbolName,
             header: pinnedHeader(
-                [
-                    "<bblite/runtime.hpp>",
-                    "",
-                    "<array>",
-                    "<cstdint>",
-                    "<vector>",
-                ],
+                ["<bblite/units/env_parse.hpp>", "", "<cstdint>", "<vector>"],
                 `
-struct ParsedEnvironment {
-    std::array<Color3, 9> spherical_harmonics{};
-    std::uint32_t width = 0;
-    std::uint32_t mip_count = 0;
-    std::vector<TextureData> faces;
-};
-
 ParsedEnvironment parse_env_file(const std::vector<std::uint8_t>& bytes);
 `,
             ),
@@ -268,6 +240,7 @@ ParsedEnvironment parse_env_file(const std::vector<std::uint8_t>& bytes);
                 "src/loader-env/load-env.ts#polynomialToPreScaledHarmonics",
             )}
 #include <bblite/upstream/env_parse.hpp>
+#include <bblite/units/env_parse.hpp>
 #include <bblite/js_data.hpp>
 #include <nlohmann/json.hpp>
 
@@ -277,20 +250,10 @@ ParsedEnvironment parse_env_file(const std::vector<std::uint8_t>& bytes);
 #include <string_view>
 
 namespace bbl::upstream {
+using namespace env_parse_detail;
 namespace {
 
-${COLOR_CHANNEL_HELPERS_CPP}
-
 ${prescale}
-
-std::uint32_t mip_level_count(std::uint32_t width) {
-    std::uint32_t count = 1;
-    while (width > 1) {
-        width >>= 1;
-        ++count;
-    }
-    return count;
-}
 
 } // namespace
 
@@ -455,9 +418,12 @@ ParsedEnvironment parse_env_file(const std::vector<std::uint8_t>& bytes) {
                     : undefined,
             )}
 #include <bblite/js_data.hpp>
+#include <bblite/little_endian.hpp>
 #include <bblite/pal.hpp>
 #include <bblite/runtime.hpp>
+#include <bblite/units/world_bounds.hpp>
 ${options.loadEnvironment ? "#include <bblite/upstream/env_parse.hpp>\n" : ""}#include <bblite/upstream/environment_defaults.hpp>
+#include <bblite/units/environment.hpp>
 #include <bblite/upstream/renderer_plan.hpp>
 
 #include <algorithm>
@@ -473,61 +439,39 @@ namespace bbl {
 
 namespace {
 
+using namespace world_bounds_detail;
+
 ${lowerWorldAabbHelpers(this.context, { emptyAccumulator: true })}
-
-void expand_scene_mesh_bounds(WorldAabb& acc, const Scene& scene, MeshHandle handle) {
-    const MeshRecord& record = ${recordAt("scene.engine->meshes", "handle")};
-    if (record.geometry >= scene.engine->geometries.size()) return;
-    const ModelGeometry& geometry = scene.engine->geometries[record.geometry];
-    WorldAabbMesh mesh;
-    mesh.bound_min = {geometry.bounds_min.x, geometry.bounds_min.y, geometry.bounds_min.z};
-    mesh.bound_max = {geometry.bounds_max.x, geometry.bounds_max.y, geometry.bounds_max.z};
-    mesh.world_matrix = upstream::mesh_world_matrix(*scene.engine, record);
-    read_thin_instance_world_bounds(mesh, record);
-    expand_world_aabb_for_mesh(acc, mesh);
-}
-
-std::uint32_t read_u32(const std::vector<std::uint8_t>& bytes, std::size_t offset) {
-    if (offset + 4 > bytes.size()) {
-        throw std::runtime_error("DDS header is truncated.");
-    }
-    return
-        static_cast<std::uint32_t>(bytes[offset]) |
-        (static_cast<std::uint32_t>(bytes[offset + 1]) << 8) |
-        (static_cast<std::uint32_t>(bytes[offset + 2]) << 16) |
-        (static_cast<std::uint32_t>(bytes[offset + 3]) << 24);
-}
 
 // The DDS cube a background skybox draws from, as both entry points read
 // it: src/material/pbr/background-dds-skybox.ts uploads the container's own
 // mip chain, so what the record keeps is the header that upload walks.
 void read_dds_skybox(
-    EnvironmentState& environment,
+    SceneBackground& background,
     const std::string& skybox_url) {
-    environment.skybox_texture.bytes =
+    background.skybox_texture.bytes =
         pal::read_binary_file(skybox_url);
-    const std::vector<std::uint8_t>& dds = environment.skybox_texture.bytes;
-    if (dds.size() < 128 || read_u32(dds, 0) != 0x20534444u) {
+    const std::vector<std::uint8_t>& dds = background.skybox_texture.bytes;
+    const LittleEndianWords words{dds, "DDS header is truncated."};
+    if (dds.size() < 128 || words.u32(0) != 0x20534444u)
         throw std::runtime_error("Background skybox is not a valid DDS file.");
-    }
-    environment.skybox_width = read_u32(dds, 16);
-    environment.skybox_mip_count = std::max(read_u32(dds, 28), 1u);
-    environment.skybox_data_offset =
-        read_u32(dds, 84) == 808540228u ? 148u : 128u;
-    environment.has_skybox = true;
-    environment.background_enabled_by_default = true;
-    environment.skybox_uses_environment = false;
+${this.lowerDdsCubeHeader()}
+    if (width < 1)
+        throw std::runtime_error("Background skybox is not a valid DDS file.");
+    background.skybox_width = static_cast<std::uint32_t>(width);
+    background.skybox_mip_count = static_cast<std::uint32_t>(mipCount);
+    background.skybox_data_offset = static_cast<std::uint32_t>(dataOffset);
+    background.has_skybox = true;
 }
 
 ${this.lowerSceneSize()}
 
-void apply_scene_size(Scene& scene, std::optional<double> requested_skybox_size) {
+void apply_scene_size(Scene scene, SceneBackground& background, std::optional<double> requested_skybox_size) {
     const auto size = compute_scene_size(scene, requested_skybox_size);
-    scene.environment.ground_size = size.ground_size;
-    scene.environment.skybox_size = size.skybox_size;
-    scene.environment.ground_position = Vec3d{
+    background.ground_size = size.ground_size;
+    background.skybox_size = size.skybox_size;
+    background.root_position = Vec3d{
         size.root_position[0], size.root_position[1], size.root_position[2]};
-    scene.environment.skybox_position = scene.environment.ground_position;
 }
 
 } // namespace
@@ -548,14 +492,14 @@ ${
 void add_dds_environment_background(
     Scene& scene,
     DdsEnvironmentBackgroundOptions options) {
-    upstream::apply_environment_defaults(scene.environment);
-    scene.environment.ground_texture.bytes =
+    const auto background = upstream::make_scene_background();
+    background->ground_texture.bytes =
         pal::read_binary_file(options.ground_texture_url);
-    scene.environment.has_ground = true;
-    read_dds_skybox(scene.environment, options.skybox_url);
-    scene.environment.enable_noise = options.enable_noise;
+    background->has_ground = true;
+    read_dds_skybox(*background, options.skybox_url);
+    background->enable_noise = options.enable_noise;
     const double requested_skybox_size = options.skybox_size;
-${DEFERRED_SCENE_SIZE_CPP}
+${DEFERRED_BACKGROUND_CPP}
 }
 `
         : ""
@@ -566,7 +510,6 @@ std::shared_ptr<const EnvironmentState> load_environment(Scene& scene, Environme
     upstream::ParsedEnvironment parsed =
         upstream::parse_env_file(pal::read_binary_file(options.environment_url));
     EnvironmentState environment = scene.environment;
-    upstream::apply_environment_defaults(environment);
     environment.has_irradiance = true;
     environment.lod_generation_scale = ${this.context.floatLiteral(lodGenerationScale)};
     environment.spherical_harmonics = parsed.spherical_harmonics;
@@ -578,39 +521,35 @@ std::shared_ptr<const EnvironmentState> load_environment(Scene& scene, Environme
     if (!options.brdf_url.empty()) {
         environment.brdf_lut.bytes = pal::read_binary_file(options.brdf_url);
     }
-    scene.environment = std::move(environment);
-    scene.state->environment_identity = next_scene_uniform_object_identity();
+    environment.exposure = ${this.context.floatLiteral(exposure)};
+    environment.contrast = ${this.context.floatLiteral(contrast)};
+    environment.tone_mapping_enabled = true;
+    set_scene_environment(*scene.state, std::move(environment), next_scene_uniform_object_identity());
+    const auto background = upstream::make_scene_background();
     if (!options.ground_texture_url.empty()) {
-        scene.environment.ground_texture.bytes =
+        background->ground_texture.bytes =
             pal::read_binary_file(options.ground_texture_url);
     }
     // buildGroundRenderable takes the texture URL as optional and uploads a
     // 1x1 white texel when it has none, so the ground follows skipGround
     // alone; the PAL already carries that same white fallback.
-    scene.environment.has_ground = options.ground;
+    background->has_ground = options.ground;
     // src/loader-env/load-env.ts, the !bgOptions.skipSkybox arm: the cube is
     // pushed before the DDS and .env arms and is the only background this
     // scene reaches when neither of those applies.
-    scene.environment.has_solid_skybox = options.solid_skybox;
-    if (options.solid_skybox) {
-        scene.environment.background_enabled_by_default = true;
-    }
+    background->has_solid_skybox = options.solid_skybox;
     if (options.skybox_uses_environment) {
         // src/loader-env/load-env.ts, the skyboxIsEnv branch: the skybox is
         // the environment's own cubemap, drawn through the same renderable
         // the HDR path builds, so nothing further is loaded.
-        scene.environment.has_skybox = true;
-        scene.environment.background_enabled_by_default = true;
-        scene.environment.skybox_uses_environment = true;
+        background->has_skybox = true;
+        background->skybox_environment = hold_environment(*scene.state);
     } else if (!options.skybox_url.empty()) {
-        read_dds_skybox(scene.environment, options.skybox_url);
+        read_dds_skybox(*background, options.skybox_url);
     }
     const std::optional<double> requested_skybox_size =
         options.skybox_size;
-${DEFERRED_SCENE_SIZE_CPP}
-    scene.environment.exposure = ${this.context.floatLiteral(exposure)};
-    scene.environment.contrast = ${this.context.floatLiteral(contrast)};
-    scene.environment.tone_mapping_enabled = true;
+${DEFERRED_BACKGROUND_CPP}
     return std::make_shared<const EnvironmentState>(scene.environment);
 }
 `
@@ -619,6 +558,50 @@ ${DEFERRED_SCENE_SIZE_CPP}
 } // namespace bbl
 `,
         };
+    }
+
+    /** The size, mip count and data offset `loadDdsCube` reads from the header words. */
+    private lowerDdsCubeHeader(): string {
+        const { file, declaration } = this.context.functionDeclaration(
+            DDS_SKYBOX_BACKGROUND_MODULE,
+            "loadDdsCube",
+        );
+        const header = this.context.variableInitializer(declaration, "header");
+        if (!sameSource(header, "new I32(buf, 0, 32)")) {
+            this.context.contractError(
+                header,
+                "Expected loadDdsCube to read the header as 32 leading words.",
+            );
+        }
+        const names = ["width", "mipCount", "dataOffset"];
+        const statements = declaration.body!.statements.filter(
+            (statement) =>
+                ts.isVariableStatement(statement) &&
+                statement.declarationList.declarations.some(
+                    ({ name }) =>
+                        ts.isIdentifier(name) && names.includes(name.text),
+                ),
+        );
+        if (statements.length !== names.length) {
+            this.context.contractError(
+                declaration,
+                `Expected loadDdsCube to declare ${names.join(", ")}.`,
+            );
+        }
+        return lowerPinnedBody(file, statements, {
+            calls: new Map(),
+            bindings: new Map<string, PinnedBinding>([
+                [
+                    "header",
+                    {
+                        cpp: "words",
+                        type: "i32",
+                        indexedRead: (owner, index) =>
+                            `static_cast<std::int32_t>(${owner}.u32(static_cast<std::size_t>(${index}) * 4))`,
+                    },
+                ],
+            ]),
+        });
     }
 
     /**
@@ -737,7 +720,6 @@ ${DEFERRED_SCENE_SIZE_CPP}
             symbolName,
             provenanceExtra:
                 "src/loader-env/load-dds-env.ts#computeSH is compiled into the package by src/dds-packager.ts",
-            prefix: "package",
             label: "DDS",
             functionName: "load_dds_environment",
             optionsType: "DdsEnvironmentOptions",
@@ -751,14 +733,11 @@ ${DEFERRED_SCENE_SIZE_CPP}
             pal::read_binary_file(options.brdf_url);
     }
 `,
-            tail: `    // A DDS environment creates no background of its own: the pinned loader
-    // takes a cubemap and nothing else.
-    scene.environment.has_ground = false;
-    scene.environment.has_skybox = false;
-    scene.environment.background_enabled_by_default = false;
-    scene.environment.lod_generation_scale =
+            state: `    environment.lod_generation_scale =
         ${this.context.floatLiteral(lodGenerationScale)};
 `,
+            // The pinned loader takes a cubemap and nothing else.
+            background: "",
         });
     }
 
@@ -830,7 +809,6 @@ ${DEFERRED_SCENE_SIZE_CPP}
             symbolName,
             provenanceExtra:
                 "src/loader-hdr/hdr-parser.ts#parseRGBE,computeSHFromEquirect and src/loader-hdr/hdr-ibl-pipeline.ts",
-            prefix: "hdr",
             label: "HDR",
             functionName: "load_hdr_environment",
             optionsType: "HdrEnvironmentOptions",
@@ -845,19 +823,23 @@ ${DEFERRED_SCENE_SIZE_CPP}
         environment.brdf_lut_rgba16f = true;
     }
 `,
-            tail: `    scene.environment.has_ground = false;
-    scene.environment.has_skybox = options.use_cubemap_skybox;
-    scene.environment.background_enabled_by_default =
-        options.use_cubemap_skybox;
-    scene.environment.skybox_uses_environment =
-        options.use_cubemap_skybox;
-    scene.environment.skybox_size = options.skybox_size;
-    scene.environment.skybox_position = options.skybox_position;
-    scene.environment.exposure = ${this.context.floatLiteral(exposure)};
-    scene.environment.contrast = ${this.context.floatLiteral(contrast)};
-    scene.environment.lod_generation_scale =
+            state: `    environment.exposure = ${this.context.floatLiteral(exposure)};
+    environment.contrast = ${this.context.floatLiteral(contrast)};
+    environment.lod_generation_scale =
         ${this.context.floatLiteral(lodGenerationScale)};
-    scene.environment.tone_mapping_enabled = false;
+    environment.tone_mapping_enabled = false;
+`,
+            background: `    if (options.use_cubemap_skybox) {
+        const auto background = upstream::make_scene_background();
+        background->has_skybox = true;
+        background->skybox_environment = hold_environment(*scene.state);
+        background->skybox_size = options.skybox_size;
+        background->root_position = options.skybox_position;
+        scene.deferred_builders.emplace_back(
+            [owner = std::weak_ptr<SceneState>(scene.state), background]() {
+                if (const auto state = owner.lock()) publish_scene_background(*state, background);
+            }, SceneDeferredFailure::promise_rejection);
+    }
 `,
         });
     }
@@ -875,8 +857,7 @@ ${DEFERRED_SCENE_SIZE_CPP}
         modulePath: string;
         symbolName: string;
         provenanceExtra: string;
-        /** The helper prefix and the message label the loader spells. */
-        prefix: string;
+        /** The source a refusal names. */
         label: string;
         functionName: string;
         optionsType: string;
@@ -885,15 +866,13 @@ ${DEFERRED_SCENE_SIZE_CPP}
         beforeState: string;
         /** The BRDF lookup fill, before the state is stored. */
         brdf: string;
-        /** The state the loader leaves past the identity bump. */
-        tail: string;
+        /** The rest of the state the loader leaves on the scene. */
+        state: string;
+        /** What it queues to draw around the scene. */
+        background: string;
     }): LoweredSource {
-        const { prefix, label } = spec;
         const defaultsInclude = spec.includeDefaults
             ? "#include <bblite/upstream/environment_defaults.hpp>\n"
-            : "";
-        const applyDefaults = spec.includeDefaults
-            ? "    upstream::apply_environment_defaults(environment);\n"
             : "";
         return {
             modulePath: spec.modulePath,
@@ -904,100 +883,23 @@ ${DEFERRED_SCENE_SIZE_CPP}
                 spec.symbolName,
                 spec.provenanceExtra,
             )}
+#include <bblite/environment_package.hpp>
 #include <bblite/pal.hpp>
 #include <bblite/runtime.hpp>
 ${defaultsInclude}
-#include <algorithm>
-#include <array>
-#include <cstring>
-#include <stdexcept>
+#include <utility>
 
 namespace bbl {
-namespace {
-
-std::uint32_t ${prefix}_u32(
-    const std::vector<std::uint8_t>& bytes,
-    std::size_t offset) {
-    if (offset + 4 > bytes.size()) {
-        throw std::runtime_error("Compiled ${label} package is truncated.");
-    }
-    return
-        static_cast<std::uint32_t>(bytes[offset]) |
-        (static_cast<std::uint32_t>(bytes[offset + 1]) << 8) |
-        (static_cast<std::uint32_t>(bytes[offset + 2]) << 16) |
-        (static_cast<std::uint32_t>(bytes[offset + 3]) << 24);
-}
-
-float ${prefix}_f32(
-    const std::vector<std::uint8_t>& bytes,
-    std::size_t offset) {
-    const std::uint32_t bits = ${prefix}_u32(bytes, offset);
-    float result = 0.0f;
-    static_assert(sizeof(result) == sizeof(bits));
-    std::memcpy(&result, &bits, sizeof(result));
-    return result;
-}
-
-} // namespace
 
 void ${spec.functionName}(
     Scene& scene,
     ${spec.optionsType} options) {
     const std::vector<std::uint8_t> bytes =
         pal::read_binary_file(options.environment_url);
-    static constexpr std::array<std::uint8_t, 8> magic{
-        0x42, 0x42, 0x4c, 0x48, 0x44, 0x52, 0x31, 0x00};
-    if (
-        bytes.size() < 124 ||
-        !std::equal(magic.begin(), magic.end(), bytes.begin())) {
-        throw std::runtime_error("Invalid compiled ${label} environment package.");
-    }
-    const std::uint32_t width = ${prefix}_u32(bytes, 8);
-    const std::uint32_t mip_count = ${prefix}_u32(bytes, 12);
-    if (width == 0 || mip_count == 0) {
-        throw std::runtime_error("Compiled ${label} environment has invalid dimensions.");
-    }
 ${spec.beforeState}    EnvironmentState environment = scene.environment;
-${applyDefaults}    environment.has_irradiance = true;
-    for (std::size_t coefficient = 0; coefficient < 9; ++coefficient) {
-        environment.spherical_harmonics[coefficient] = Color3{
-            ${prefix}_f32(bytes, 16 + coefficient * 12),
-            ${prefix}_f32(bytes, 20 + coefficient * 12),
-            ${prefix}_f32(bytes, 24 + coefficient * 12),
-        };
-    }
-    environment.specular_width = width;
-    environment.specular_mip_count = mip_count;
-    environment.specular_rgba16f = true;
-    environment.specular_faces.clear();
-    environment.specular_faces.reserve(
-        static_cast<std::size_t>(mip_count) * 6);
-    std::size_t offset = 124;
-    for (std::uint32_t mip = 0; mip < mip_count; ++mip) {
-        const std::uint32_t size = std::max(width >> mip, 1u);
-        const std::size_t byte_size =
-            static_cast<std::size_t>(size) * size * 8;
-        for (std::uint32_t face = 0; face < 6; ++face) {
-            if (offset + byte_size > bytes.size()) {
-                throw std::runtime_error(
-                    "Compiled ${label} environment pixel data is truncated.");
-            }
-            TextureData data;
-            data.bytes.assign(
-                bytes.begin() + static_cast<std::ptrdiff_t>(offset),
-                bytes.begin() +
-                    static_cast<std::ptrdiff_t>(offset + byte_size));
-            environment.specular_faces.push_back(std::move(data));
-            offset += byte_size;
-        }
-    }
-    if (offset != bytes.size()) {
-        throw std::runtime_error(
-            "Compiled ${label} environment has trailing pixel data.");
-    }
-${spec.brdf}    scene.environment = std::move(environment);
-    scene.state->environment_identity = next_scene_uniform_object_identity();
-${spec.tail}}
+    read_environment_package(bytes, "${spec.label}", environment);
+${spec.brdf}${spec.state}    set_scene_environment(*scene.state, std::move(environment), next_scene_uniform_object_identity());
+${spec.background}}
 
 } // namespace bbl
 `,
@@ -1079,18 +981,17 @@ ${spec.tail}}
                     [
                         "expandWorldAabbForMesh",
                         ([acc, mesh]) =>
-                            `expand_scene_mesh_bounds(${acc}, scene, ${mesh})`,
+                            `expand_world_aabb_for_mesh(${acc}, world_aabb_mesh(*scene.engine, ${recordAt("scene.engine->meshes", mesh!)}))`,
                     ],
                     ["isFinite", ([value]) => `std::isfinite(${value})`],
                 ]),
                 statement: (statement, lowerer, indent) => {
+                    const local = soleDeclaration(statement);
                     if (
-                        !ts.isVariableStatement(statement) ||
-                        statement.declarationList.declarations.length !== 1
+                        !local ||
+                        !ts.isIdentifier(local.name) ||
+                        !local.initializer
                     )
-                        return undefined;
-                    const local = statement.declarationList.declarations[0]!;
-                    if (!ts.isIdentifier(local.name) || !local.initializer)
                         return undefined;
                     if (local.name.text === "cam") {
                         this.context.assertExpressionShape(
@@ -1157,12 +1058,7 @@ ${spec.tail}}
                 },
             },
         );
-        return `struct SceneSize {
-    double ground_size;
-    double skybox_size;
-    std::array<double, 3> root_position;
-};
-${body}`;
+        return `${body}`;
     }
 
     private extractConstants(): EnvironmentConstants {

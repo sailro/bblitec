@@ -4,7 +4,6 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { LoweringContext } from "../src/lowering/context.js";
-import { GltfLowerer } from "../src/lowering/gltf/loader.js";
 import { lowerGltfInverseBindMatrices } from "../src/lowering/gltf/skin-data.js";
 import { lowerGltfParserJson } from "../src/lowering/gltf/parser-json.js";
 import {
@@ -13,7 +12,6 @@ import {
 } from "../src/typescript-transpile.js";
 import { doctoredContext } from "./doctored-store.js";
 import {
-    cppFunction,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
@@ -73,17 +71,16 @@ test("inverse bind selection, count and initialization execute the pinned source
         join(output, "cases.json"),
         JSON.stringify({ inputs, expected }),
     );
-    const loader = new GltfLowerer(contexts[0]!).lowerLoaderAdapter().source;
     const file = join(output, "check.cpp"),
         executable = join(output, "check.exe");
     writeFileSync(
         file,
         `#include <bblite/ts_runtime.hpp>
+        #include <bblite/units/gltf_document.hpp>
         #include <cassert>
         #include <fstream>
         namespace bbl {
-            using JsonArray = ts::JsonValue::Array;
-            ${["ts::JsonValue required(", "std::optional<ts::JsonValue> optional("].map((signature) => cppFunction(loader, signature)).join("\n")}
+            using namespace gltf_detail;
             ${lowerGltfParserJson(contexts[0]!)}
             ${contexts.map((context, index) => `namespace variant${index} { ${lowerGltfInverseBindMatrices(context)} }`).join("\n")}
         }

@@ -3,7 +3,6 @@
  * (`call`, `valueMethod`, `partsTexture`, `method`).
  */
 import type ts from "typescript";
-import { recordAt } from "../compiler/record-access.js";
 import {
     gpuTextureViewCpp,
     TEXTURE2D_PARTS,
@@ -22,10 +21,12 @@ import {
 import { runtimeMeshCreationCpp } from "../compiler/runtime-construction.js";
 import {
     lowerResizeSurface,
-    surfaceResizeInstallCpp,
+    surfaceResizeCpp,
 } from "../compiler/surface-pixel-ratio.js";
+import { readOften } from "../cpp-in-place.js";
 import { stringLiteral } from "../cpp-literals.js";
 import {
+    FRAME_TASK_METHODS,
     DEFAULT_TASK_SCENE_REGISTRATION,
     deviceRecoveryDisableCpp,
     engineCreationCpp,
@@ -155,20 +156,23 @@ export function emitEngineCall(
                     spelledField(canvas, name).asHandle?.("ui-element")
                   : undefined;
         const created = held
-            ? `bbl::ir::create_realm_engine(${engineOptionsCpp(
-                  options.title,
-                  options.width,
-                  options.height,
-                  engineCreation(),
-              )}, canvas)`
-            : element &&
-              realmEngineCreationCpp(
-                  options.title,
-                  options.width,
-                  options.height,
-                  "canvas",
-                  engineCreation(),
-              );
+            ? (value: string): string =>
+                  `bbl::ir::create_realm_engine(${engineOptionsCpp(
+                      options.title,
+                      options.width,
+                      options.height,
+                      engineCreation(),
+                  )}, ${value})`
+            : element
+              ? (value: string): string =>
+                    realmEngineCreationCpp(
+                        options.title,
+                        options.width,
+                        options.height,
+                        value,
+                        engineCreation(),
+                    )
+              : undefined;
         if (!created)
             return refuse(
                 node,
@@ -180,7 +184,12 @@ export function emitEngineCall(
         );
         // Its canvas element kept for `engine.canvas`.
         return {
-            cpp: `[&]() { const auto& canvas = ${held ?? element}; auto engine = ${created}; bbl::ir::remember_engine_canvas(*engine, canvas); ${surfaceResizeInstallCpp("engine", resize)} return engine; }()`,
+            cpp: readOften(
+                held ?? element!,
+                "canvas",
+                (value) =>
+                    `bbl::ir::engine_on(${created(value)}, ${value}, ${surfaceResizeCpp(resize)})`,
+            ),
             handle: "engine",
         };
     }
@@ -674,12 +683,15 @@ export function emitEngineMethod(
             ),
         )};`;
     if (object.handle === "gpu-device") {
-        if (method === ENGINE_METHOD_DISPATCH.addEventListener)
-            return gpuErrorListenerCpp(object, args, node);
-        if (method === "removeEventListener" || method === "pushErrorScope")
-            return "static_cast<void>(0);";
-        if (method === "popErrorScope")
-            return "bbl::ir::promise_resolve(bbl::ir::Value(bbl::js::Null{}))";
+        const removing = method === ENGINE_METHOD_DISPATCH.removeEventListener;
+        if (removing || method === ENGINE_METHOD_DISPATCH.addEventListener)
+            return gpuErrorListenerCpp(object, args, removing, node);
+        // A native failure throws from the call or the frame it is of: no scope holds one.
+        if (method === "pushErrorScope" || method === "popErrorScope")
+            return args
+                .map((arg) => `static_cast<void>(${arg.cpp});`)
+                .concat("static_cast<void>(0);")
+                .join(" ");
     }
     if (
         object.handle === "device-recovery" &&
@@ -696,8 +708,20 @@ export function emitEngineMethod(
             requireEngineCpp(options.engine, node),
             object.cpp,
         );
-    if (object.handle === "task" && method === "dispose" && args.length === 0)
-        return `{ auto& t = ${recordAt(`${requireEngineCpp(options.engine, node)}.frame_tasks`, object.cpp)}; if (t.dispose_override) t.dispose_override(); t.disposed = true; }`;
+    if (object.handle === "task" && args.length === 0) {
+        const owner = FRAME_TASK_METHODS.owner(
+            object.expression.type,
+            method,
+            "call",
+        );
+        if (owner === "effect" || owner === "render")
+            return FRAME_TASK_METHODS.callCpp(
+                owner,
+                requireEngineCpp(options.engine, node),
+                object.cpp,
+                method,
+            );
+    }
     // A splat cloud's rows, replaced by a buffer's (the reach
     // reached its feature).
     if (

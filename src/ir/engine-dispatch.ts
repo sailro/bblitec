@@ -4,6 +4,7 @@
  * the handle-member / method / call / `in`-test dispatch keys both sides
  * inspect, owned in one place with compile-time exhaustiveness.
  */
+import { inPlaceDeclaration } from "../cpp-in-place.js";
 import type { EngineObjectKind } from "../compiler/data-types/handles.js";
 import type { standardDiffuseTexture } from "../compiler/assignments.js";
 import type {
@@ -11,6 +12,7 @@ import type {
     SsaoRecordField,
 } from "../compiler/intrinsics/ssao-options.js";
 import type { PbrTextureSlot } from "../compiler/pbr-texture-slots.js";
+import type { Feature } from "../compiler/types.js";
 import type { UiAuthoredMarkupNode } from "../compiler/ui-authored-markup.js";
 import type {
     UiMarkupElement,
@@ -19,6 +21,45 @@ import type {
 import { sanitizeCppIdentifier } from "../cpp-literals.js";
 import type { RunTimePluginMember } from "./material-plugins.js";
 import type { IrExpression, IrFunction } from "./model.js";
+
+/** A member read answered by the runtime function `helper`, reaching `features`. */
+const shaderRead = (helper: string, ...features: readonly Feature[]) => ({
+    helper,
+    features,
+});
+const declarationRead = (helper: string) =>
+    shaderRead(helper, "material:shader-declaration-lists");
+const slotMapRead = (helper: string) =>
+    shaderRead(
+        helper,
+        "material:shader-declaration-lists",
+        "material:shader-slot-maps",
+    );
+
+/**
+ * A ShaderMaterial's own members, by the runtime function answering each off
+ * its record (`undefined` for a material of another family).
+ */
+export const SHADER_MATERIAL_READS: ReadonlyMap<
+    string,
+    ReturnType<typeof shaderRead>
+> = new Map([
+    ["uniformDecls", declarationRead("shader_uniform_decls_value")],
+    [
+        "storageBufferDecls",
+        declarationRead("shader_storage_buffer_decls_value"),
+    ],
+    ["samplerDecls", declarationRead("shader_sampler_decls_value")],
+    ["attributes", declarationRead("shader_attributes_value")],
+    ["vertexSource", declarationRead("shader_vertex_source_value")],
+    ["fragmentSource", declarationRead("shader_fragment_source_value")],
+    ["_uniformValues", slotMapRead("shader_uniform_slots_value")],
+    ["_textureSlots", slotMapRead("shader_texture_slots_value")],
+    ["_storageBufferSlots", slotMapRead("shader_storage_buffer_slots_value")],
+    ["_uniformVersion", shaderRead("shader_uniform_version_value")],
+    ["_resourceVersion", shaderRead("shader_resource_version_value")],
+    ["_uboVersion", shaderRead("material_ubo_version_value")],
+]);
 
 /** What emission spells a recorded store from (`EngineReach.storeSpellings`). */
 export type StoreSpelling =
@@ -78,13 +119,13 @@ export type StoreSpelling =
           readonly height: number;
           readonly indices: IrExpression;
       }
-    /** A live pure-2D bridge's simulated count, read whole (`particleSprite2DAliveCpp`). */
+    /** A pure-2D bridge's simulated count, read whole (`particleSprite2DAliveCpp`). */
     | {
           readonly kind: "particle-2d-alive";
           readonly request: number;
           readonly bridge: number;
       }
-    /** A live pure-2D bridge's origin lane (`particleSprite2DOriginCpp`). */
+    /** A pure-2D bridge's origin lane (`particleSprite2DOriginCpp`). */
     | {
           readonly kind: "particle-2d-origin";
           readonly request: number;
@@ -177,6 +218,18 @@ export type StoreSpelling =
           readonly kind: "material-plugins";
           readonly signature: number;
           readonly members: readonly RunTimePluginMember[];
+          /** The list grows the material's own, whose members stay on the material. */
+          readonly appended: boolean;
+          /** The `folded-read`s the list was folded with, which the store checks. */
+          readonly checked?: number;
+      }
+    /** A material's own `plugins` spread at the head of the list appended to it: its run-time members stay on the material. */
+    | { readonly kind: "appended-plugins" }
+    /** A read whose `value` generation composed the WGSL of the fold `fold` with: the run's is compared with it. */
+    | {
+          readonly kind: "folded-read";
+          readonly fold: number;
+          readonly value: number;
       }
     /** `setAttribute("style", known)`: its declarations, lowered at generation. */
     | { readonly kind: "style-attribute"; readonly declarations: string }
@@ -222,6 +275,15 @@ export type StoreSpelling =
           /** The lowering's fixed text and its holes, by operand order. */
           readonly chunks: readonly (string | number)[];
           readonly substitutions: readonly IrExpression[];
+          /**
+           * The operands that may hold markup of their own: where one does
+           * at run time (`ui_holds_markup`), the store parses its own
+           * chunks, those operands' markup included (`ui_set_inner_html`).
+           */
+          readonly parsed?: {
+              readonly operands: readonly number[];
+              readonly chunks: readonly (string | number)[];
+          };
       }
     /**
      * An `innerHTML` store of markup creating form controls, which builds
@@ -240,14 +302,13 @@ export type StoreSpelling =
           readonly alternatives: readonly string[];
       }
     /**
-     * A query of an element's known markup: the lowered elements it finds,
-     * in document order; where a run chooses the markup, every element of
-     * its alternatives, which `query` tests at run time.
+     * A query of an element's known markup: every element the markup, or
+     * its alternatives, may hold, which `query` tests at run time.
      */
     | {
           readonly kind: "markup-query";
           readonly nodes: readonly UiMarkupElement[];
-          readonly query?: UiMarkupQuery;
+          readonly query: UiMarkupQuery;
       }
     /** A run-time fetch's packaged candidates, spelled over the URL it selects by (`packagedFetchCpp`). */
     | {
@@ -316,6 +377,8 @@ export const STORE_SPELLING_KIND = {
     trackedLayerField: "tracked-layer-field",
     textureUv: "texture-uv",
     materialPlugins: "material-plugins",
+    appendedPlugins: "appended-plugins",
+    foldedRead: "folded-read",
     styleAttribute: "style-attribute",
     imageSource: "image-source",
     styleSheet: "style-sheet",
@@ -400,6 +463,7 @@ export const ENGINE_METHOD_DISPATCH = {
     createSampler: "createSampler",
     createView: "createView",
     disable: "disable",
+    removeEventListener: "removeEventListener",
     set: "set",
     setInstances: "setInstances",
     updateData: "updateData",
@@ -422,6 +486,22 @@ export const STORED_ENGINE_HANDLE_CPP = "stored_engine";
 
 /** The program's engine through its stored engine, which any function reaches once the engine is created. */
 export const STORED_ENGINE_CPP = `(*${STORED_ENGINE_HANDLE_CPP})`;
+
+/**
+ * The scope answering the dynamic reads of `engine`'s objects held as values, an element's URLs
+ * against the document's (`documentUrlCpp`); `slot` is the stored handle it resets as it ends.
+ */
+export function installEngineReadsCpp(
+    engine: string,
+    documentUrl: string,
+    slot?: string,
+): string {
+    return `bbl::ir::install_engine_object_reads(${[
+        engine,
+        `[] { return std::string(${documentUrl}); }`,
+        ...(slot ? [slot] : []),
+    ].join(", ")})`;
+}
 
 /** The C++ name of a program function, in `bbl_program`. */
 export function functionCppName(fn: IrFunction): string {
@@ -458,6 +538,9 @@ export function evaluatedOnceCpp(
             ? `${attribute}const ${type}& ${name} = ${cpp};`
             : `${attribute}auto& ${name} = ${cpp};`;
     const qualifier = options.isConst ? "const " : "";
+    const declared = inPlaceDeclaration(cpp);
+    if (declared)
+        return `${declared.run ? `${declared.run} ` : ""}${attribute}${qualifier}${type === "auto" ? declared.type : type} ${name} = ${declared.value};`;
     return options.copyVariable
         ? `${attribute}${qualifier}${type} ${name} = bbl::ir::read_now(${cpp});`
         : `${attribute}${qualifier}${type} ${name} = ${cpp};`;

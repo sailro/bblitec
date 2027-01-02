@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../../compiler/syntax.js";
 import type { LoweringContext } from "../context.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
 import type { PinnedBinding } from "../pinned-numeric-lowerer.js";
@@ -302,11 +303,8 @@ ${lowerPinnedBody(file, declaration.body!.statements, {
                 return undefined;
             },
             statement(statement, lowerer, indent) {
-                if (
-                    ts.isVariableStatement(statement) &&
-                    statement.declarationList.declarations.length === 1
-                ) {
-                    const variable = statement.declarationList.declarations[0]!;
+                const variable = soleDeclaration(statement);
+                if (variable) {
                     if (ts.isObjectBindingPattern(variable.name)) {
                         if (!variable.initializer)
                             context.contractError(
@@ -525,13 +523,12 @@ function lowerWeightedMask(context: LoweringContext): string {
             return undefined;
         },
         statement(statement, lowerer, indent) {
+            const variable = soleDeclaration(statement);
             if (
-                !ts.isVariableStatement(statement) ||
-                statement.declarationList.declarations.length !== 1
+                !variable ||
+                !ts.isIdentifier(variable.name) ||
+                !variable.initializer
             )
-                return undefined;
-            const variable = statement.declarationList.declarations[0]!;
-            if (!ts.isIdentifier(variable.name) || !variable.initializer)
                 return undefined;
             if (variable.name.text === "mask")
                 return [
@@ -545,11 +542,7 @@ function lowerWeightedMask(context: LoweringContext): string {
         },
         returnValue: (expression, lowerer) => lowerer.expression(expression!),
     });
-    return `double weighted_mask_name_index(const std::vector<std::string>& names, const std::string& name) {
-    const auto found = std::find(names.begin(), names.end(), name);
-    return found == names.end() ? -1.0 : static_cast<double>(found - names.begin());
-}
-// ${context.provenance(module, "channelMaskedOut")}
+    return `// ${context.provenance(module, "channelMaskedOut")}
 template<class Group> bool gltf_weighted_channel_masked_out(const Group& group, double channel_index, double node_index) {
 ${body}
 }`;

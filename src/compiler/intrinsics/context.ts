@@ -1,4 +1,4 @@
-import type { LoweringServices } from "../lowering-services.js";
+import type { ReachServices } from "../reach-services.js";
 // What every intrinsic lowerer needs from the compiler.
 //
 // Each family declares the surface it uses, which is the point of the
@@ -10,9 +10,6 @@ import type { LoweringServices } from "../lowering-services.js";
 // so a family's own interface says only what makes it different.
 
 export interface IntrinsicCallContext extends Pick<
-    LoweringServices,
-    | "compileValue"
-    | "reachFeature"
-    | "sceneManifest"
-    | "isRuntimeResourceConstruction"
+    ReachServices,
+    "reachFeature" | "sceneManifest" | "isRuntimeResourceConstruction"
 > {}

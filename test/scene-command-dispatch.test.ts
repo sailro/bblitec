@@ -54,7 +54,7 @@ test("help prints the usage generated from the command table and exits 0", () =>
         );
         assert.match(
             result.stdout,
-            /\n {2}validate <id\|source\.ts\|all> \[--backend <value>\] \[--site-root <value>\] \[--public-dir <value>\] \[--cold\] \[--gpu-debug\]\n/,
+            /\n {2}validate <id\|source\.ts\|all> \[--backend <value>\] \[--compiler <value>\] \[--shader <value>\] \[--site-root <value>\] \[--public-dir <value>\] \[--cold\] \[--gpu-debug\]\n/,
         );
     }
 });
@@ -112,6 +112,8 @@ test("offers one command per question: the consolidated set, nothing else", () =
         "measure",
         "probe",
         "neutrality",
+        "emission",
+        "syntax",
         "survey",
     ]);
     // Each retired command is refused, not silently mapped.
@@ -134,26 +136,23 @@ test("refuses flag combinations across the consolidated readings", () => {
     const refusals: Array<[string[], RegExp]> = [
         [
             ["diff", "scene1", "--uniforms", "--compose"],
-            /--uniforms and --compose are separate readings/,
+            /--uniforms and --compose are separate modes/,
         ],
-        [["diff", "scene1", "--size", "64"], /--size does not apply/],
+        [["diff", "scene1", "--size", "64"], /--size requires --uniforms/],
         [
             ["diff", "scene1", "--uniforms", "--backend", "dawn"],
-            /--backend does not apply to --uniforms/,
+            /--uniforms does not compose with --backend/,
         ],
         [
             ["diff", "scene1", "--compose", "--recapture"],
-            /--recapture does not apply to --compose/,
+            /--compose does not compose with --recapture/,
         ],
         [["diff", "all"], /'all' applies to --compose only/],
         [
             ["check", "scene149", "--observe", "--keep"],
-            /--keep selects native phases and does not compose with --observe/,
+            /--observe does not compose with --keep/,
         ],
-        [
-            ["check", "scene149", "--headed"],
-            /--headed shows the browser of --observe/,
-        ],
+        [["check", "scene149", "--headed"], /--headed requires --observe/],
         [
             ["probe", "scene1", "--wgsl", "x", "--backend", "dawn"],
             /Unknown probe argument '--backend'/,
@@ -180,7 +179,7 @@ test("refuses flag combinations across the consolidated readings", () => {
         ],
         [
             ["survey", "no-such-entry.ts"],
-            /survey: no TypeScript entry or HTML page at /,
+            /Unknown scene, TypeScript source or HTML page 'no-such-entry\.ts'/,
         ],
     ];
     for (const [invocation, message] of refusals) {

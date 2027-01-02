@@ -9,6 +9,7 @@ import {
     statSync,
     utimesSync,
     writeFileSync,
+    rmSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import test from "node:test";
@@ -17,6 +18,8 @@ import {
     discoverDevelopmentTools,
     discoverWindowsBuildTools,
 } from "../src/development-tools.js";
+import { tmpdir } from "node:os";
+import { cmakePath, runCmakeScript } from "./cmake-script.js";
 
 const compiler = "clangcl";
 test(`clang-cl reuses native objects across build directories and invalidates changed headers`, (t) => {
@@ -452,6 +455,102 @@ target_sources(check PRIVATE $<TARGET_OBJECTS:app>)
     assert.deepEqual(rebuild("46"), ["direct_cache_hit", "direct_cache_hit"]);
 });
 
+test("a tree whose headers reach Ninja's path limit builds, without the paths other checkouts share", (t) => {
+    const tools = discoverDevelopmentTools();
+    if (process.platform !== "win32" || !tools.cmake || !tools.ccache) {
+        t.skip("Windows, CMake and ccache are required.");
+        return;
+    }
+    const windows = discoverWindowsBuildTools("clangcl");
+    const root = mkdtempSync(join(tmpdir(), "bblite-path-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const native = join(root, "native");
+    const file = (path: string, text: string): void => {
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, text);
+    };
+    file(
+        join(native, "main.cpp"),
+        `#include <bblite/value.hpp>
+#if FIXTURE_PHYSICS
+#include <bullet/btDispatcher.h>
+#endif
+int main() { return 0; }
+`,
+    );
+    file(
+        join(native, "CMakeLists.txt"),
+        `cmake_minimum_required(VERSION 3.24)
+project(path_fixture LANGUAGES CXX)
+set(BBLITE_NATIVE_ROOT "${cmakePath(native)}")
+include("${cmakePath(resolve("native/compiler-cache.cmake"))}")
+add_executable(check main.cpp)
+target_include_directories(check PRIVATE
+    "\${BBLITE_GENERATED_DIR}/upstream/include"
+    "\${VCPKG_INSTALLED_DIR}/\${VCPKG_TARGET_TRIPLET}/include")
+target_compile_definitions(check PRIVATE "$<$<IN_LIST:physics,\${BBLITE_DEPENDENCIES}>:FIXTURE_PHYSICS=1>")
+`,
+    );
+    // Builds a tree in which the header Ninja resolves from the build folder,
+    // the generated one or Bullet's, takes `length` characters, and says
+    // whether ccache kept base_dir.
+    const keepsBaseDirectory = (
+        padded: "generated" | "install",
+        length: number,
+        dependencies = "",
+    ): boolean => {
+        const name = `${padded}-${length}-${dependencies}`;
+        const build = join(native, name);
+        const headers = {
+            generated: "upstream/include/bblite/value.hpp",
+            install: "x64-windows/include/bullet/btDispatcher.h",
+        };
+        const folder = (tree: "generated" | "install"): string => {
+            const parent = join(root, `${name}-${tree}`);
+            const spelled = `${build}\\${relative(build, join(parent, "x", headers[tree]))}`;
+            const directory = join(
+                parent,
+                "x".repeat(tree === padded ? length - spelled.length + 1 : 1),
+            );
+            file(join(directory, headers[tree]), "#pragma once\n");
+            return directory;
+        };
+        const run = (args: string[]): string =>
+            execFileSync(tools.cmake!, args, {
+                env: windows.environment,
+                encoding: "utf8",
+                stdio: "pipe",
+            });
+        run([
+            "-S",
+            native,
+            "-B",
+            build,
+            "-G",
+            "Ninja",
+            `-DCMAKE_MAKE_PROGRAM=${windows.ninja}`,
+            `-DCMAKE_CXX_COMPILER=${windows.compiler}`,
+            `-DBBLITE_GENERATED_DIR=${cmakePath(folder("generated"))}`,
+            `-DBBLITE_CCACHE=${tools.ccache}`,
+            `-DBBLITE_NATIVE_CACHE_DIR=${join(root, "cache")}`,
+            `-DBBLITE_DEPENDENCIES=${dependencies}`,
+            `-DVCPKG_INSTALLED_DIR=${cmakePath(folder("install"))}`,
+            "-DVCPKG_TARGET_TRIPLET=x64-windows",
+            "-DCMAKE_BUILD_TYPE=Release",
+        ]);
+        run(["--build", build]);
+        return ["build.ninja", "CMakeFiles/rules.ninja"].some((path) =>
+            readFileSync(join(build, path), "utf8").includes("base_dir="),
+        );
+    };
+    assert.equal(keepsBaseDirectory("generated", 259), true);
+    assert.equal(keepsBaseDirectory("generated", 260), false);
+    assert.equal(keepsBaseDirectory("install", 259, "physics"), true);
+    assert.equal(keepsBaseDirectory("install", 260, "physics"), false);
+    // Only a physics build reads Bullet's headers, the longest of the install.
+    assert.equal(keepsBaseDirectory("install", 260), true);
+});
+
 test("content-addressed compile inputs stay under the cache root without ccache", (t) => {
     const tools = discoverDevelopmentTools();
     const ninja =
@@ -550,3 +649,144 @@ message(STATUS "fixture input=\${sources}")
         /requires\s+the\s+cache\s+root/,
     );
 });
+
+const tools = discoverDevelopmentTools();
+
+test(
+    "pruning cached objects deletes the orphaned hashed ones and keeps the active ones",
+    { skip: !tools.cmake },
+    (t) => {
+        const root = mkdtempSync(join(tmpdir(), "bblite-prune-"));
+        t.after(() => rmSync(root, { recursive: true, force: true }));
+        const binDir = join(root, "build");
+        const objDir = join(binDir, "CMakeFiles", "bblite_native.dir", "cache");
+        mkdirSync(objDir, { recursive: true });
+        const activeBase = "scene_unit-0123456789abcdef.cpp";
+        const staleBase = "scene_unit-fedcba9876543210.cpp";
+        const activeObj = join(objDir, `${activeBase}.obj`);
+        const activeDep = join(objDir, `${activeBase}.obj.d`);
+        const staleObj = join(objDir, `${staleBase}.obj`);
+        const staleDep = join(objDir, `${staleBase}.obj.d`);
+        const unrelated = join(objDir, "manual.cpp.obj");
+        for (const file of [
+            activeObj,
+            activeDep,
+            staleObj,
+            staleDep,
+            unrelated,
+        ])
+            writeFileSync(file, "x");
+        const script = join(root, "prune.cmake");
+        writeFileSync(
+            script,
+            [
+                `set(CMAKE_CURRENT_BINARY_DIR "${cmakePath(binDir)}")`,
+                `set(BBLITE_NATIVE_CACHE_DIR "${cmakePath(join(root, "cache"))}")`,
+                `set(BBLITE_NATIVE_ROOT "${cmakePath(resolve("native"))}")`,
+                `set(BBLITE_GENERATED_DIR "${cmakePath(join(root, "generated"))}")`,
+                `include("${cmakePath(resolve("native/native-header-cache.cmake"))}")`,
+                `set_property(GLOBAL APPEND PROPERTY BBLITE_ACTIVE_CACHED_SOURCES "${activeBase}")`,
+                `bblite_prune_stale_cached_objects()`,
+            ].join("\n") + "\n",
+        );
+        runCmakeScript(script);
+        assert.equal(existsSync(activeObj), true);
+        assert.equal(existsSync(activeDep), true);
+        assert.equal(existsSync(staleObj), false);
+        assert.equal(existsSync(staleDep), false);
+        assert.equal(existsSync(unrelated), true);
+    },
+);
+
+test("content-addressed sources are no configure dependency", () => {
+    const headerCache = readFileSync(
+        "native/native-header-cache.cmake",
+        "utf8",
+    );
+    const start = headerCache.indexOf(
+        "function(bblite_content_addressed_sources",
+    );
+    const end = headerCache.indexOf("endfunction()", start);
+    assert.ok(start >= 0 && end > start);
+    const fnBody = headerCache.slice(start, end);
+    assert.doesNotMatch(fnBody, /CMAKE_CONFIGURE_DEPENDS/);
+});
+
+test(
+    "content-addressed application sources normalize the application header and separate the units that include it",
+    { skip: !tools.cmake },
+    (t) => {
+        const root = mkdtempSync(join(tmpdir(), "bblite-appsrc-"));
+        t.after(() => rmSync(root, { recursive: true, force: true }));
+        const genDir = join(root, "generated");
+        const cacheDir = join(root, "cache");
+        mkdirSync(join(genDir, "sources/sub"), { recursive: true });
+        const withHeader = join(genDir, "sources/sub/scene_part.cpp");
+        const standalone = join(genDir, "sources/standalone.cpp");
+        const conditional = join(genDir, "sources/conditional.cpp");
+        const local = join(genDir, "sources/local.cpp");
+        const bomHeader = join(genDir, "sources/sub/bom.cpp");
+        const bomLocal = join(genDir, "sources/sub/bom-local.cpp");
+        writeFileSync(bomHeader, '\uFEFF#include "../application.hpp"\n');
+        writeFileSync(
+            bomLocal,
+            '\uFEFF#include "local.hpp"\n#include "../application.hpp"\n',
+        );
+        writeFileSync(
+            local,
+            '#include "application.hpp"\r\nint v = 1;\r\n  # include "local.hpp"\r\n',
+        );
+        writeFileSync(
+            conditional,
+            '#define LOCAL_OPTION 1\n#include "application.hpp"\n',
+        );
+        writeFileSync(
+            withHeader,
+            '#include "../application.hpp"\nint part() { return 1; }\n',
+        );
+        writeFileSync(standalone, "int solo() { return 2; }\n");
+        const outFile = join(root, "out.txt");
+        const script = join(root, "run.cmake");
+        writeFileSync(
+            script,
+            [
+                `set(CMAKE_CURRENT_BINARY_DIR "${cmakePath(join(root, "build"))}")`,
+                `set(BBLITE_NATIVE_CACHE_DIR "${cmakePath(cacheDir)}")`,
+                `set(BBLITE_NATIVE_ROOT "${cmakePath(resolve("native"))}")`,
+                `set(BBLITE_GENERATED_DIR "${cmakePath(genDir)}")`,
+                `include("${cmakePath(resolve("native/native-header-cache.cmake"))}")`,
+                `bblite_content_addressed_application_sources(ALL_OUT APP_OUT PREAMBLE "${cmakePath(withHeader)}" "${cmakePath(standalone)}" "${cmakePath(conditional)}" "${cmakePath(bomHeader)}" "${cmakePath(bomLocal)}" "${cmakePath(local)}")`,
+                `file(WRITE "${cmakePath(outFile)}" "ALL=\${ALL_OUT}\\nAPP=\${APP_OUT}\\nPREAMBLE=\${PREAMBLE}\\n")`,
+            ].join("\n") + "\n",
+        );
+        runCmakeScript(script);
+        const lines = Object.fromEntries(
+            readFileSync(outFile, "utf8")
+                .trim()
+                .split(/\r?\n/)
+                .map((l) => [
+                    l.slice(0, l.indexOf("=")),
+                    l.slice(l.indexOf("=") + 1),
+                ]),
+        );
+        const allOut = (lines.ALL ?? "").split(";").filter(Boolean);
+        const appOut = (lines.APP ?? "").split(";").filter(Boolean);
+        assert.equal(allOut.length, 6);
+        assert.equal(appOut.length, 5);
+        assert.equal(allOut.at(-2), cmakePath(bomLocal));
+        assert.equal(appOut.at(-2), cmakePath(bomLocal));
+        assert.equal(allOut.at(-1), cmakePath(local));
+        assert.equal(appOut.at(-1), cmakePath(local));
+        assert.deepEqual(lines.PREAMBLE?.split(";"), [appOut[0], appOut[2]]);
+        assert.equal(
+            readFileSync(appOut[2]!, "utf8").replaceAll("\r\n", "\n"),
+            '\uFEFF#include "application.hpp"\n',
+        );
+        const normalizedCopy = readFileSync(appOut[0]!, "utf8");
+        assert.equal(
+            normalizedCopy.replaceAll("\r\n", "\n"),
+            '#include "application.hpp"\nint part() { return 1; }\n',
+        );
+        assert.doesNotMatch(normalizedCopy, /\.\.\/application\.hpp/);
+    },
+);

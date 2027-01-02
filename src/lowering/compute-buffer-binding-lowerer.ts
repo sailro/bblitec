@@ -15,7 +15,7 @@ import {
     pinnedRecordLiteral,
     type PinnedRecordSchema,
 } from "./pinned-record-literal.js";
-import { soleBindingName } from "../compiler/syntax.js";
+import { soleBindingName, soleDeclaration } from "../compiler/syntax.js";
 
 const path = "src/compute/compute-buffer-binding.ts";
 const bufferHelpers: Record<string, string> = {
@@ -160,11 +160,8 @@ function bufferScope(context: LoweringContext): PinnedNumericScope {
             return undefined;
         },
         statement(node, l, indent) {
-            if (
-                ts.isVariableStatement(node) &&
-                node.declarationList.declarations.length === 1
-            ) {
-                const declaration = node.declarationList.declarations[0]!;
+            const declaration = soleDeclaration(node);
+            if (declaration) {
                 if (
                     !ts.isIdentifier(declaration.name) ||
                     !declaration.initializer
@@ -388,7 +385,7 @@ function lowerBufferHelpers(context: LoweringContext): string {
                             input,
                             "Unrepresented compute buffer limit.",
                         );
-                    return `js::or_number(${native},${l.expression(node.right)})`;
+                    return `js::number_or(${native},${l.expression(node.right)})`;
                 }
             }
             return baseExpression?.(node, l);

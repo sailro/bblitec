@@ -136,15 +136,20 @@ struct IdbDatabaseState {
     return Error(dom_exception_error(std::move(message), std::move(name)));
 }
 
-using IdbHandler = Callback<void()>;
+/** An event of a request or a transaction, one for the handlers it reaches. */
+struct IdbEvent : TargetEventFlags {
+    /** The event object a handler was given, which the next one is given too. */
+    mutable std::shared_ptr<void> object;
+};
+using IdbHandler = Callback<void(const IdbEvent&)>;
 
 /** Runs one event handler as its own callback, the microtask checkpoint after it; false if it threw. */
-[[nodiscard]] inline bool idb_fire(const IdbHandler& handler) {
+[[nodiscard]] inline bool idb_fire(const IdbHandler& handler, const IdbEvent& event = {}) {
     if (!handler)
         return true;
     bool returned = false;
-    pal::EventLoop::current().dispatch_callback([handler, &returned] {
-        handler();
+    pal::EventLoop::current().dispatch_callback([handler, &event, &returned] {
+        handler(event);
         returned = true;
     });
     return returned;
@@ -333,7 +338,10 @@ struct IdbTransactionState {
         if (self->finished_callback)
             self->finished_callback(false);
     }
-    /** Settles `request` through `run`; a failure fires the error handlers and aborts. */
+    /**
+     * Settles `request` through `run`. A failure's event goes from the request to the
+     * transaction, which it aborts unless a handler prevents it; a handler that throws aborts.
+     */
     template <typename State, typename Run>
     static void settle(const std::shared_ptr<IdbTransactionState>& self, State& state, Run run) {
         state.done = true;
@@ -342,9 +350,14 @@ struct IdbTransactionState {
             run();
         } catch (...) {
             state.error = Error(std::current_exception());
-            static_cast<void>(idb_fire(state.onerror));
-            static_cast<void>(idb_fire(self->onerror));
-            abort(self, *state.error);
+            const IdbEvent event;
+            bool returned = idb_fire(state.onerror, event);
+            if (!event.propagation_stopped)
+                returned = idb_fire(self->onerror, event) && returned;
+            if (!returned)
+                abort(self, idb_error("A request's error handler threw.", "AbortError"));
+            else if (!event.default_prevented)
+                abort(self, *state.error);
             return;
         }
         if (!idb_fire(state.onsuccess))
@@ -364,6 +377,7 @@ template <typename T> struct IdbCursorState {
 
 } // namespace detail
 
+using IdbEvent = detail::IdbEvent;
 using IdbHandler = detail::IdbHandler;
 
 /** `DOMStringList`: `objectStoreNames`, sorted as the standard sorts it. */
@@ -424,12 +438,9 @@ public:
 private:
     std::shared_ptr<detail::IdbCursorState<T>> state_;
 };
-using IdbCursor = IdbCursorOf<JsonValue>;
 
 /** `IDBRequest` for get, put and delete: the read value, or the written key. */
 using IdbRequest = IdbRequestOf<JsonValue>;
-/** `IDBRequest` for openCursor: the cursor at a record, or null after the last. */
-using IdbCursorRequest = IdbRequestOf<Nullable<IdbCursor>>;
 
 /** `IDBObjectStore`, reached through its transaction. */
 class IdbObjectStore {

@@ -253,15 +253,12 @@ EncodedImage encode_image(std::span<const std::uint8_t> rgba, int width, int hei
     });
     const bool jpeg = mime == "image/jpeg";
     std::vector<std::uint8_t> pixels(rgba.begin(), rgba.end());
-    if (jpeg)
+    if (jpeg) {
         // JPEG has no alpha: the image composites onto opaque black.
-        for (std::size_t offset = 0; offset + 3 < pixels.size(); offset += 4) {
-            const std::uint32_t alpha = pixels[offset + 3];
-            for (std::size_t channel = 0; channel < 3; ++channel)
-                pixels[offset + channel] = static_cast<std::uint8_t>(
-                    (static_cast<std::uint32_t>(pixels[offset + channel]) * alpha + 127u) / 255u);
-            pixels[offset + 3] = 255;
-        }
+        premultiply_image_alpha(pixels);
+        for (std::size_t offset = 3; offset < pixels.size(); offset += 4)
+            pixels[offset] = 255;
+    }
     using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
     const Surface surface{
         SDL_CreateSurfaceFrom(width, height, SDL_PIXELFORMAT_RGBA32, pixels.data(), width * 4),

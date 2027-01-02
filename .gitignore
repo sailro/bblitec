@@ -2,6 +2,7 @@ dist/
 generated/
 node_modules/
 native/build*/
+native/build*.lock
 native/vcpkg_installed/
 tools/shader-compiler/vcpkg_installed/
 artifacts/

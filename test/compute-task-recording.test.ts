@@ -16,6 +16,7 @@ test("compute task recording preserves dispatch order, binding caches and dynami
         tools,
         "compute-task-recording-check",
         `#include <bblite/js_data.hpp>
+#include <bblite/units/compute_task_recording.hpp>
 #include <cassert>
 #include <functional>
 namespace bbl {${computeTaskDispatchRecordingCpp(new LoweringContext())}}

@@ -8,6 +8,7 @@ import {
     variableKind,
     type VariableKind,
     type WriteSite,
+    soleDeclaration,
 } from "./syntax.js";
 
 /** A comparison of a loop counter against its bound, the counter on the left. */
@@ -33,19 +34,14 @@ interface CountedLoopShape {
     readonly step?: { readonly sign: 1 | -1; readonly amount?: ts.Expression };
 }
 
-/**
- * Whether a loop counts up by one: `i++`, `++i` or `i += 1`. `valueOf` reads
- * a step amount's number: its literal's, unless the caller folds more.
- */
-function stepsUpByOne(
-    shape: CountedLoopShape,
-    valueOf: (amount: ts.Expression) => number | undefined = (amount) =>
-        ts.isNumericLiteral(amount) ? Number(amount.text) : undefined,
-): boolean {
+/** Whether a loop counts up by one: `i++`, `++i` or `i += 1`. */
+function stepsUpByOne(shape: CountedLoopShape): boolean {
     const step = shape.step;
     return (
         step?.sign === 1 &&
-        (step.amount === undefined || valueOf(step.amount) === 1)
+        (step.amount === undefined ||
+            (ts.isNumericLiteral(step.amount) &&
+                Number(step.amount.text) === 1))
     );
 }
 
@@ -87,15 +83,12 @@ function countedLoopShape(
     loop: ts.ForStatement,
     symbolOf: (identifier: ts.Identifier) => ts.Symbol | undefined,
 ): CountedLoopShape | undefined {
-    const list = loop.initializer;
+    const declaration = soleDeclaration(loop.initializer);
     if (
-        !list ||
-        !ts.isVariableDeclarationList(list) ||
-        list.declarations.length !== 1
+        !declaration ||
+        !ts.isIdentifier(declaration.name) ||
+        !declaration.initializer
     )
-        return undefined;
-    const declaration = list.declarations[0]!;
-    if (!ts.isIdentifier(declaration.name) || !declaration.initializer)
         return undefined;
     const symbol = symbolOf(declaration.name);
     if (!symbol) return undefined;
@@ -106,7 +99,7 @@ function countedLoopShape(
     return {
         binding: declaration.name,
         symbol,
-        keyword: variableKind(list),
+        keyword: variableKind(declaration),
         start: declaration.initializer,
         ...condition(loop.condition, names),
         ...step(loop.incrementor, names),

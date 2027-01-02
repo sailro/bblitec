@@ -5,8 +5,11 @@
  */
 import type ts from "typescript";
 import { isNullable } from "../compiler/type-facts.js";
+import { clearColorObserved } from "./scene-clear-color.js";
 import {
-    directPropertyPrecision,
+    CLUSTERED_CONTAINER_FIELDS,
+    CLUSTERED_LIGHT_FIELDS,
+    sharedLanes,
     gltfGroupFieldStore,
     lightProperties,
     lightSetter,
@@ -34,7 +37,9 @@ import { audioWrite, isAudioNodeType } from "../compiler/audio-surface.js";
 import {
     cameraScalarWrite,
     cameraTargetWrite,
+    cameraVectorComponentRead,
     cameraVectorComponentWrite,
+    cameraVectorSet,
     cameraVectorField,
 } from "../compiler/camera-setters.js";
 import { CAMERA_SCALAR_WRITES } from "../compiler/camera-writes.js";
@@ -101,17 +106,15 @@ import {
     textTransformArity,
     textTransformSetCpp,
 } from "../compiler/text-surface.js";
-import type { Value } from "../compiler/types.js";
+import type { ObjectFacts } from "../compiler/types.js";
 import { doubleLiteral, stringLiteral } from "../cpp-literals.js";
 import {
+    FRAME_TASK_METHODS,
     animationGroupMaskCpp,
     CHILD_PUSH,
-    includedMeshesDefinition,
     LIGHT_PARENT_KINDS,
     lightParentCpp,
     MESH_DEFORMATIONS,
-    meshIdsDefinition,
-    meshIdWriteDefinition,
     meshMaterialAssignmentCpp,
     optionalRenderTextureValueCpp,
     PARENT_STORE,
@@ -147,12 +150,14 @@ import {
 } from "../lowering/web-platform-schema.js";
 import { toneMappingExportNames } from "../pinned-tone-mapping.js";
 import {
+    laneWithComponentCpp,
     meshTransformComponentCpp,
     meshTransformSetCpp,
     nodeTransformSetCpp,
     sceneNodeComponentCpp,
     sceneNodeTransformDescriptor,
     sceneNodeVectorCpp,
+    splatTransformPlaceCpp,
     SPLAT_TRANSFORM_LANES,
 } from "../scene-node-transform-descriptor.js";
 import {
@@ -172,6 +177,7 @@ import {
     type EngineOperand,
     type EngineSpelled,
 } from "./emit-engine-args.js";
+import { volumetricFogDustField } from "./emit-engine-reads.js";
 import {
     ENGINE_MEMBER_DISPATCH,
     isSceneNodeHandle,
@@ -180,6 +186,7 @@ import {
 import {
     engineConstantName,
     generationValue,
+    objectFields,
     possibleValues,
     recordMember,
     unview,
@@ -435,46 +442,45 @@ export function emitEngineWrite(
         object.handle === "material" &&
         name === ENGINE_MEMBER_DISPATCH.plugins &&
         spelling?.kind === STORE_SPELLING_KIND.materialPlugins
-    )
-        return spelling.signature < 0
-            ? `throw std::runtime_error("Runtime-generated MaterialPlugin WGSL is not supported natively.");`
-            : spelling.members.length === 0
-              ? materialPluginsAttachCpp(
-                    engine(),
-                    object.cpp,
-                    spelling.signature,
-                )
-              : `[&](const bbl::ir::Value& plugin_list) { ${pluginListAttachCpp(
-                    engine(),
-                    object.cpp,
-                    spelling.signature,
-                    spelling.members,
-                    "plugin_list",
-                )} }(${value.boxed?.() ?? refuse(node, "A plugin list is not held as a value here.")});`;
-    // `Mesh.id` and a light's `includedOnlyMeshIds`, joined at the
-    // store (`meshIdsDefinition`; the engine reach refuses an id
-    // written after a set resolved).
-    if (object.handle === "mesh" && name === ENGINE_MEMBER_DISPATCH.id) {
-        const table = options.native.define("bbl_mesh_ids", meshIdsDefinition);
-        const write = options.native.define("bbl_write_mesh_id", (each) =>
-            meshIdWriteDefinition(each, table),
+    ) {
+        if (spelling.signature < 0)
+            return `throw std::runtime_error("Runtime-generated MaterialPlugin WGSL is not supported natively.");`;
+        const check =
+            spelling.checked === undefined
+                ? ""
+                : `bbl::ir::check_folded_reads<${spelling.checked}>(); `;
+        return (
+            check +
+            (spelling.members.length === 0
+                ? materialPluginsAttachCpp(
+                      engine(),
+                      object.cpp,
+                      spelling.signature,
+                      spelling.appended,
+                  )
+                : `[&](const bbl::ir::Value& plugin_list) { ${pluginListAttachCpp(
+                      engine(),
+                      object.cpp,
+                      spelling.signature,
+                      spelling.members,
+                      "plugin_list",
+                      spelling.appended,
+                  )} }(${value.boxed?.() ?? refuse(node, "A plugin list is not held as a value here.")});`)
         );
-        return `${write}(${object.cpp}, ${value.text?.() ?? refuse(node, "A mesh's id is a string here.")});`;
     }
+    if (object.handle === "mesh" && name === ENGINE_MEMBER_DISPATCH.id)
+        return `${recordAt(`${engine()}.meshes`, object.cpp)}.id = ${value.text?.() ?? refuse(node, "A mesh's id is a string here.")};`;
     if (
         object.handle === "light" &&
         name === ENGINE_MEMBER_DISPATCH.includedOnlyMeshIds
-    ) {
-        const table = options.native.define("bbl_mesh_ids", meshIdsDefinition);
-        const resolve = options.native.define("bbl_included_meshes", (each) =>
-            includedMeshesDefinition(each, table),
-        );
-        return `${recordAt(`${engine()}.lights`, object.cpp)}.included_meshes = ${resolve}(${value.boxed?.() ?? value.cpp});`;
-    }
+    )
+        return `${recordAt(`${engine()}.lights`, object.cpp)}.included_mesh_ids = bbl::ir::light_mesh_ids(${value.boxed?.() ?? value.cpp});`;
     if (object.handle === "camera" && name === ENGINE_MEMBER_DISPATCH.target)
         return cameraTargetWrite(
-            recordAt(`${engine()}.cameras`, object.cpp),
-            spellArgument({ kind: "vec3", precision: "double" }, value, name),
+            engine(),
+            object.cpp,
+            value.boxed?.() ??
+                refuse(node, "A camera's target is not held as a value here."),
         );
     if (spelling?.kind === STORE_SPELLING_KIND.ssrSetting)
         return `${recordAt(`${engine()}.frame_tasks`, object.cpp)}.${spelling.field} = ${
@@ -495,7 +501,7 @@ export function emitEngineWrite(
     if (vfSetting) {
         const target = `${recordAt(`${engine()}.volumetric_fogs`, object.cpp)}.${vfSetting.field}`;
         if (vfSetting.value === "color3") {
-            return `${target} = ${spellArgument({ kind: "color3" }, value, name)};`;
+            return `${target} = ${spellArgument({ kind: "color3", precision: "double" }, value, name)};`;
         }
         return `${target} = ${
             vfSetting.value === "boolean"
@@ -533,7 +539,7 @@ export function emitEngineWrite(
         return `${object.cpp}->source = ${value.cpp};`;
     }
     if (object.handle === "light-cookie" && name === "color") {
-        return `${recordAt(`${engine()}.light_cookies`, object.cpp)}.color = ${spellArgument({ kind: "color3" }, value, name)};`;
+        return `${recordAt(`${engine()}.light_cookies`, object.cpp)}.color = ${spellArgument({ kind: "vec3", precision: "double" }, value, name)};`;
     }
     if (!spelling && object.handle === "task") {
         const ssField: Record<string, string> = {
@@ -550,27 +556,9 @@ export function emitEngineWrite(
         if (options.realm && name === "kernel") {
             return `{ static_cast<void>(${object.cpp}); static_cast<void>(${spellDouble(value, name)}); throw std::runtime_error("Runtime bloom kernel changes require dynamic blur shader recompilation."); }`;
         }
-        const typeName =
-            object.expression.type.aliasSymbol?.name ??
-            object.expression.type.getSymbol()?.name;
-        if (typeName === "VolumetricFogDustTask") {
-            const rec = `${recordAt(`${engine()}.frame_tasks`, object.cpp)}.volumetric_fog_dust`;
-            const dustNum: Record<string, string> = {
-                count: "count",
-                radius: "radius",
-                size: "size",
-                intensity: "intensity",
-                turbulence: "turbulence",
-                twinkle: "twinkle",
-                timeScale: "time_scale",
-                time: "time",
-            };
-            const field = dustNum[name];
-            if (field) return `${rec}.${field} = ${spellDouble(value, name)};`;
-            if (name === "drift") {
-                return `${rec}.drift = ${spellArgument({ kind: "vec3", precision: "double" }, value, name)};`;
-            }
-        }
+        const dust = volumetricFogDustField(object, name, engine);
+        if (dust)
+            return `${dust.location} = ${dust.vector ? spellArgument({ kind: "vec3", precision: "double" }, value, name) : spellDouble(value, name)};`;
     }
     // An SSAO record's setting, or a task's normal input: none, an
     // attachment, or a choice only run time makes.
@@ -730,10 +718,6 @@ export function emitEngineWrite(
                 "scene.camera",
             ),
         );
-    // A light's name, which no read names: evaluated and kept
-    // nowhere.
-    if (object.handle === "light" && name === ENGINE_MEMBER_DISPATCH.name)
-        return `static_cast<void>(${value.cpp});`;
     // A glTF group's mask, which generation folded (`storeSpellings`).
     if (
         object.handle === "animation-group" &&
@@ -754,8 +738,7 @@ export function emitEngineWrite(
     // A property group's time, the field its manager's next tick reads.
     if (
         object.handle === "property-animation-group" &&
-        name === ENGINE_MEMBER_DISPATCH.currentTime &&
-        operator === undefined
+        name === ENGINE_MEMBER_DISPATCH.currentTime
     )
         return propertyGroupCurrentTimeCpp(
             object.cpp,
@@ -820,8 +803,7 @@ export function emitEngineWrite(
     // or a mesh's dynamic parent / IWorldMatrixProvider (`set_mesh_parent_value`).
     if (
         PARENT_STORE.isChild(object.handle) &&
-        name === ENGINE_MEMBER_DISPATCH.parent &&
-        operator === undefined
+        name === ENGINE_MEMBER_DISPATCH.parent
     ) {
         const isNull = generationValue(value.expression) === null;
         const row = PARENT_STORE.row(
@@ -839,14 +821,19 @@ export function emitEngineWrite(
             return `bbl::ir::set_mesh_parent_value(${engine()}, ${object.cpp}, ${value.boxed()});`;
         return refuse(node, PARENT_STORE.refusal(object.handle));
     }
-    // A mesh's or a splat cloud's name, its record's.
-    if (
-        (object.handle === "mesh" || object.handle === "splat-mesh") &&
-        name === ENGINE_MEMBER_DISPATCH.name
-    )
+    // A mesh's, a splat cloud's or a light's name, its record's.
+    const named =
+        object.handle === "mesh"
+            ? "meshes"
+            : object.handle === "splat-mesh"
+              ? "splat_meshes"
+              : object.handle === "light"
+                ? "lights"
+                : undefined;
+    if (named && name === ENGINE_MEMBER_DISPATCH.name)
         return recordNameStoreCpp(
             engine(),
-            object.handle === "mesh" ? "meshes" : "splat_meshes",
+            named,
             object.cpp,
             value.text?.() ??
                 refuse(node, "A name not held as a string is not spelled yet."),
@@ -948,9 +935,7 @@ export function emitEngineWrite(
         );
     if (object.handle === "light") {
         const kind = lightKind(object.expression);
-        const light: Value | undefined = kind && {
-            kind: "light",
-            cpp: object.cpp,
+        const light: ObjectFacts | undefined = kind && {
             lightKind: kind,
         };
         // An accessor the pin installs (a spot's `angle`): its setter.
@@ -967,11 +952,8 @@ export function emitEngineWrite(
             const place = `${recordAt(`${engine()}.${assignment.collection}`, object.cpp)}.${assignment.nativeProperty}`;
             return `${place} = ${spellArgument(
                 assignment.valueKind === "color3"
-                    ? { kind: "color3" }
-                    : {
-                          kind: "number",
-                          precision: directPropertyPrecision(assignment),
-                      },
+                    ? { kind: "color3", precision: "double" }
+                    : { kind: "number", precision: "double" },
                 value,
                 name,
             )};`;
@@ -1046,8 +1028,6 @@ export function emitEngineWrite(
                 node,
                 "An engine's maxDevicePixelRatio is stored in an application realm, whose DOM canvas it sizes.",
             );
-        if (operator !== undefined)
-            return refuse(node, "maxDevicePixelRatio takes a plain store.");
         return `${surfaceMaxPixelRatioStoreCpp(
             object.cpp,
             spellDouble(value, name),
@@ -1063,8 +1043,6 @@ export function emitEngineWrite(
             ? MESH_PRIMITIVE_RECORD_FIELDS[name]
             : undefined;
     if (primitiveField) {
-        if (operator !== undefined)
-            return refuse(node, `Mesh.${name} takes a plain store.`);
         const arms = (expression: IrExpression): IrExpression[] => {
             const read = unview(expression);
             return read.kind === "conditional"
@@ -1175,18 +1153,16 @@ export function emitEngineWrite(
     if (object.handle === "mesh" && name === "renderOnTop") {
         return `${recordAt(`${engine()}.meshes`, object.cpp)}.render_on_top = ${recordBoolean(value, name, node)};`;
     }
-    if (object.handle === "task" && (name === "dispose" || name === "record")) {
-        const field =
-            name === "dispose" ? "dispose_override" : "record_override";
-        const valCpp = value.boxed ? value.boxed() : value.cpp;
-        return `${recordAt(`${engine()}.frame_tasks`, object.cpp)}.${field} = bbl::ir::void_callback(${valCpp});`;
-    }
+    if (object.handle === "task" && FRAME_TASK_METHODS.has(name))
+        return FRAME_TASK_METHODS.storeCpp(
+            engine(),
+            object.cpp,
+            name,
+            value.boxed?.() ?? value.cpp,
+        );
     if (object.handle === "task" && name === "scissor") {
         const valCpp = value.boxed ? value.boxed() : value.cpp;
         return `[&](const bbl::ir::Value& v) { auto& t = ${recordAt(`${engine()}.frame_tasks`, object.cpp)}; if (bbl::ir::is_nullish(v)) { t.effect_scissor = std::nullopt; } else { bbl::ir::PropertyCache c1, c2, c3, c4; bbl::NormalizedViewport vp{}; vp.x = bbl::ir::to_number(bbl::ir::get(v, "x", c1)); vp.y = bbl::ir::to_number(bbl::ir::get(v, "y", c2)); vp.width = bbl::ir::to_number(bbl::ir::get(v, "width", c3)); vp.height = bbl::ir::to_number(bbl::ir::get(v, "height", c4)); t.effect_scissor = vp; } }(${valCpp});`;
-    }
-    if (object.handle === "gpu-texture" && name === "destroy") {
-        return `static_cast<void>(${value.cpp});`;
     }
     // A field its helper answers itself (`helperStoreCpp`).
     const helperStore = object.handle && helperStoreCpp(object.handle, name);
@@ -1203,10 +1179,7 @@ export function emitEngineWrite(
             value.text?.() ?? refuse(node, `${name} takes a string here.`),
         );
     // A native callback (a compute task's `dispose`): the function value.
-    if (
-        helperStore?.dataType?.kind === "function" &&
-        helperStore.dataType.parameters.length === 0
-    )
+    if (helperStore?.dataType?.kind === "function")
         return helperStore.cpp(
             object.cpp,
             engine(),
@@ -1322,19 +1295,38 @@ export function emitEngineWrite(
         const valCpp = value.boxed ? value.boxed() : value.cpp;
         return `static_cast<void>(${valCpp});`;
     }
-    if (object.handle === "clustered-light") {
-        if (name === "intensity" || name === "range" || name === "angle") {
-            const num = spellDouble(value, name);
-            return `bbl::clustered_light_at(${engine()}, ${object.cpp}).${name} = ${num};`;
-        }
-        if (name === "position" || name === "diffuse" || name === "direction") {
-            const vec = spellArgument(
-                { kind: "vec3", precision: "double" },
-                value,
-                name,
-            );
-            return `{ const auto v = ${vec}; bbl::clustered_light_at(${engine()}, ${object.cpp}).${name} = bbl::js::Tuple<3>{v.x, v.y, v.z}; }`;
-        }
+    if (object.handle === "clustered-light-container") {
+        const field = CLUSTERED_CONTAINER_FIELDS[name];
+        if (field)
+            return `${recordAt(`${engine()}.clustered_light_containers`, object.cpp)}.${field} = ${spellDouble(value, name)};`;
+    }
+    if (
+        object.handle === "clustered-light" &&
+        CLUSTERED_LIGHT_FIELDS[name]?.kind === "number"
+    )
+        return `bbl::clustered_light_at(${engine()}, ${object.cpp}).${name} = ${spellDouble(value, name)};`;
+    const shared = sharedLanes(object.handle, name, object.cpp, engine);
+    if (
+        shared &&
+        (object.handle !== "scene" || clearColorObserved(options.program))
+    ) {
+        // A colour written at the store is no other object of the program's.
+        const written = objectFields(value.expression);
+        const lanes =
+            object.handle === "scene" &&
+            written &&
+            [...written.keys()].join() === shared.lanes.join()
+                ? shared.lanes.map((lane) => value.field?.(lane))
+                : [];
+        if (lanes.length > 0 && lanes.every((lane) => lane !== undefined))
+            return `${shared.cpp} = bbl::ClearColor{${lanes.map((lane) => spellDouble(lane, name)).join(", ")}};`;
+        return `${shared.cpp} = ${shared.hold}(${
+            value.boxed?.() ??
+            refuse(
+                node,
+                `The ${name} of a ${object.handle} is not held as a value here.`,
+            )
+        });`;
     }
     const location =
         object.handle &&
@@ -1410,19 +1402,16 @@ export function emitEngineVectorComponentWrite(
             ),
         ];
     }
-    if (
-        object.handle === "clustered-light" &&
-        (vector === "position" ||
-            vector === "diffuse" ||
-            vector === "direction") &&
-        (component === "0" || component === "1" || component === "2")
-    ) {
-        const num = spellDouble(value, component);
-        const ref = `bbl::clustered_light_at(${engine()}, ${object.cpp}).${vector}[${component}]`;
+    const shared = sharedLanes(object.handle, vector, object.cpp, engine);
+    if (shared?.lanes.includes(component)) {
+        const lane = shared.lanes.indexOf(component);
+        const number = spellDouble(value, component);
         return [
-            operator === undefined
-                ? `${ref} = ${num};`
-                : `${ref} = ${ref} ${arithmetic(operator, node)} (${num});`,
+            `${shared.cpp}.set(${lane}, ${
+                operator === undefined
+                    ? number
+                    : `${shared.cpp}[${lane}] ${arithmetic(operator, node)} (${number})`
+            });`,
         ];
     }
     // A text layer's position lane, the previous value read first
@@ -1453,7 +1442,7 @@ export function emitEngineVectorComponentWrite(
                 component,
                 operator === undefined
                     ? number
-                    : `${record}.${cameraVector}.${component} ${arithmetic(operator, node)} (${number})`,
+                    : `${cameraVectorComponentRead(record, cameraVector, component, true)} ${arithmetic(operator, node)} (${number})`,
                 true,
             )};`,
         ];
@@ -1466,11 +1455,7 @@ export function emitEngineVectorComponentWrite(
     if (
         light &&
         axis !== undefined &&
-        lightSetter(
-            { kind: "light", cpp: object.cpp, lightKind: light },
-            vector,
-            "vector",
-        )
+        lightSetter({ lightKind: light }, vector, "vector")
     ) {
         if (operator !== undefined)
             return refuse(
@@ -1483,11 +1468,7 @@ export function emitEngineVectorComponentWrite(
                 object.cpp,
                 vector,
                 axis,
-                spellArgument(
-                    { kind: "number", precision: "float" },
-                    value,
-                    component,
-                ),
+                spellDouble(value, component),
             ),
         ];
     }
@@ -1500,17 +1481,31 @@ export function emitEngineVectorComponentWrite(
         transform?.components.findIndex((each) => each === component) ?? -1;
     if (object.handle === "fog-volume" && transform && axis_ >= 0) {
         const number = spellDouble(value, vector);
+        const lane = sceneNodeVectorCpp(
+            "fog-volume",
+            object.cpp,
+            engine(),
+            transform,
+        );
         const result =
             operator === undefined
                 ? number
-                : `(static_cast<double>(${sceneNodeVectorCpp("fog-volume", object.cpp, engine(), transform)}.${component}) ${arithmetic(operator, node)} ${number})`;
-        const cast =
-            transform.precision === "float"
-                ? `static_cast<float>(${result})`
-                : result;
-        return [
-            `bbl::set_fog_volume_${transform.nativeField}_component(${engine()}, ${object.cpp}, ${axis_}u, ${cast});`,
-        ];
+                : `(static_cast<double>(${lane}.${component}) ${arithmetic(operator, node)} ${number})`;
+        const statement = nodeTransformSetCpp(
+            transform,
+            "fog-volume",
+            engine(),
+            object.cpp,
+            laneWithComponentCpp(
+                transform,
+                lane,
+                axis_,
+                transform.precision === "float"
+                    ? `static_cast<float>(${result})`
+                    : result,
+            ),
+        );
+        if (statement) return [statement];
     }
     const node_ =
         object.handle === "scene-node"
@@ -1568,7 +1563,7 @@ export function emitEngineVectorComponentWrite(
         SPLAT_TRANSFORM_LANES.includes(vector) &&
         transform.components.some((each) => each === component)
     ) {
-        const place = `${sceneNodeVectorCpp("splat-mesh", object.cpp, engine(), transform)}.${component}`;
+        const place = `${splatTransformPlaceCpp(transform, engine(), object.cpp)}.${component}`;
         const number = spellDouble(value, vector);
         return [
             `${place} = static_cast<float>(${operator === undefined ? number : `static_cast<double>(${place}) ${arithmetic(operator, node)} ${number}`});`,
@@ -1717,38 +1712,29 @@ export function emitEngineVectorSet(
     const light =
         object.handle === "light" ? lightKind(object.expression) : undefined;
     const lightVector =
-        light &&
-        lightSetter(
-            { kind: "light", cpp: object.cpp, lightKind: light },
-            vector,
-            "vector",
-        );
+        light && lightSetter({ lightKind: light }, vector, "vector");
     if (lightVector)
         return [
             lightSetterCpp(
                 lightVector,
                 engine(),
                 object.cpp,
-                `bbl::Vec3{${components(3, "float").join(", ")}}`,
+                `bbl::Vec3d{${components(3, "double").join(", ")}}`,
             ),
         ];
-    // A camera's vector, a component at a time through its
-    // generated setter; the arguments run before any write.
+    // A camera's vector whole, through its generated setter, which marks
+    // the camera dirty once; the arguments run before the write.
     const cameraVector =
         object.handle === "camera" ? cameraVectorField(vector) : undefined;
-    if (cameraVector) {
-        const record = recordAt(`${engine()}.cameras`, object.cpp);
-        const lanes = components(3, "double");
-        const axes = ["x", "y", "z"] as const;
+    if (cameraVector)
         return [
-            `{ ${axes.map((axis, index) => `const double set_${axis} = ${lanes[index]!};`).join(" ")} ${axes
-                .map(
-                    (axis) =>
-                        `${cameraVectorComponentWrite(record, cameraVector, axis, `set_${axis}`, true)};`,
-                )
-                .join(" ")} }`,
+            `{ const bbl::Vec3d set_value{${components(3, "double").join(", ")}}; ${cameraVectorSet(
+                recordAt(`${engine()}.cameras`, object.cpp),
+                cameraVector,
+                "set_value",
+                true,
+            )}; }`,
         ];
-    }
     const nodeSet =
         (object.handle === "scene-node" ||
             object.handle === "transform-node" ||
@@ -1771,24 +1757,6 @@ export function emitEngineVectorSet(
             object.cpp,
             components(transform.components.length, transform.precision),
         );
-    const kind =
-        object.handle === "light" ? lightKind(object.expression) : undefined;
-    const setter =
-        kind &&
-        lightSetter(
-            { kind: "light", cpp: object.cpp, lightKind: kind },
-            vector,
-            "vector",
-        );
-    if (setter)
-        return [
-            lightSetterCpp(
-                setter,
-                engine(),
-                object.cpp,
-                `bbl::Vec3{${components(3, "float").join(", ")}}`,
-            ),
-        ];
     // A text renderable's transform record, through its pinned
     // setter; the arguments run first.
     const textTransform =

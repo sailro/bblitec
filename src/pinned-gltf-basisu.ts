@@ -4,7 +4,7 @@ import {
     importPinnedModuleWithExports,
     installPinnedImportHook,
 } from "./pinned-shader-composer.js";
-const BASISU_EXTENSION = "KHR_texture_basisu";
+export const BASISU_EXTENSION = "KHR_texture_basisu";
 
 /** One upload `gltf-ext-basisu.ts` made: the image it read and its colour space. */
 interface BasisuUpload {

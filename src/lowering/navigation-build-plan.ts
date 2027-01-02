@@ -1,4 +1,5 @@
 import type { PinnedCallSpelling } from "./pinned-numeric-lowerer.js";
+import { recordLiteralCpp } from "./pinned-numeric-lowerer.js";
 import {
     methodAccess,
     provenance,
@@ -41,7 +42,6 @@ import ts from "typescript";
 import { declaredSymbol } from "../compiler/symbols.js";
 import { pinnedCheckerOf, pinnedMember } from "../pinned-program.js";
 import {
-    contractError,
     findNodes,
     hasNode,
     numericValue,
@@ -49,6 +49,7 @@ import {
     unwrapExpression,
     variableInitializer,
 } from "./context.js";
+import { contractError } from "../source-location.js";
 import {
     type PinnedBinding,
     PinnedNumericLowerer,
@@ -65,6 +66,7 @@ import {
     soleBindingName,
     declaredKey,
     isOneOfSources,
+    soleDeclaration,
 } from "../compiler/syntax.js";
 
 const NAVIGATION_MODULE = "src/navigation/navigation.ts";
@@ -539,11 +541,7 @@ function generatorConfig(arm: BuildArm): GeneratorConfig {
         );
     }
     const created = body.statements.flatMap((statement, index) => {
-        const declaration =
-            ts.isVariableStatement(statement) &&
-            statement.declarationList.declarations.length === 1
-                ? statement.declarationList.declarations[0]!
-                : undefined;
+        const declaration = soleDeclaration(statement);
         const call = declaration?.initializer
             ? unwrapExpression(declaration.initializer)
             : undefined;
@@ -1129,7 +1127,8 @@ function boundingBoxFunction(): PlanFunction {
     const lowerer = new PinnedNumericLowerer(file, {
         bindings,
         calls: new Map(),
-        vec3Literal: (x, y, z) => `bbl::Vec3d{${x}, ${y}, ${z}}`,
+        recordLiteral: (type, components) =>
+            `bbl::${recordLiteralCpp(type, components)}`,
         returnValue: (expression) => {
             if (!expression) {
                 return contractError(
@@ -1280,11 +1279,7 @@ function configStepFunction(
     }
     const config = generator.creation.config;
     const measures = body.flatMap((statement, index) => {
-        const declaration =
-            ts.isVariableStatement(statement) &&
-            statement.declarationList.declarations.length === 1
-                ? statement.declarationList.declarations[0]!
-                : undefined;
+        const declaration = soleDeclaration(statement);
         return declaration?.initializer &&
             ts.isIdentifier(declaration.name) &&
             context.expressionMatchesShape(
@@ -1460,11 +1455,7 @@ function offMeshPackingFunction(): PlanFunction {
             }
             // `const verts = []`: a JavaScript array the loop pushes
             // numbers onto.
-            const declared =
-                ts.isVariableStatement(statement) &&
-                statement.declarationList.declarations.length === 1
-                    ? statement.declarationList.declarations[0]!
-                    : undefined;
+            const declared = soleDeclaration(statement);
             const initializer = declared?.initializer
                 ? unwrapExpression(declared.initializer)
                 : undefined;

@@ -5,7 +5,7 @@
 // union selects among its members' entries. A string outside the table
 // refuses with the reader's own message.
 import type ts from "typescript";
-import type { LoweringServices } from "./lowering-services.js";
+import type { ReachServices } from "./reach-services.js";
 
 /** Each accepted string's native spelling. */
 export type OptionTable = Readonly<Record<string, string>>;
@@ -23,7 +23,7 @@ export interface TableOption {
 
 /** A string's entry, or the option's refusal at `node`. */
 export function tableEntry(
-    context: Pick<LoweringServices, "fail">,
+    context: Pick<ReachServices, "fail">,
     option: TableOption,
     key: string,
     node: ts.Node,

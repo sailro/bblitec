@@ -2,19 +2,16 @@
  * Writes the pin's own composed PBR stages into the generated tree.
  *
  * Babylon composes one fragment per renderable feature set, and both
- * backends draw every PBR material through the composed stages written here
- * — the per-scene transcribed fragment these replaced re-expressed every
- * upstream fork as a uniform branch.
+ * backends draw every PBR material through the composed stages written here.
  *
  * These are the composer's own stages: one content-addressed file per distinct
  * vertex or fragment stage, plus the per-pipeline material UBO layout the pin
- * declares for it. A
- * variant carries only the fields its own extensions contribute, in registration
- * order, which is why the layout travels with the fragment instead of being a
- * monolithic struct.
+ * declares for it. A variant carries only the fields its own extensions
+ * contribute, which is why the layout travels with the fragment.
  */
 import type { GeneratedTree } from "./generated-tree.js";
 import type { PinnedRenderableVariant } from "./pinned-material-arms.js";
+import { sceneArmKey, type PinnedSceneArmKey } from "./pinned-scene-arms.js";
 import { createHash } from "node:crypto";
 
 /** Stable stage identity: the file exists exactly once for these bytes. */
@@ -40,20 +37,12 @@ function pipelineDigest(
 }
 
 /** How a renderable selects this variant, as the pin's own composition key. */
-interface PinnedVariantSelector {
+interface PinnedVariantSelector extends PinnedSceneArmKey {
     materialIndex: number;
     materialName: string;
     materialView?: "no-color" | "esm-shadow";
     meshFeatures: number;
     materialFeatures: number;
-    lightMode: 0 | 1 | 2;
-    singleLightType: string;
-    toneMapping: boolean;
-    /** Whether the arm carries `PBR_HAS_ENV`; absent unless both states compose. */
-    environment?: boolean;
-    /** The scene's area lighting (`rectAreaLightingModes` index); absent in a
-     *  program that never enables area lighting. */
-    areaLighting?: number;
     /** Active shadow-filter signature (`shadowFilterSignature`) when a scene
      *  swaps receiver filters at runtime; absent for single-filter scenes. */
     shadowFilter?: number;
@@ -125,15 +114,7 @@ export function writePinnedPbrVariants(
                 : {}),
             meshFeatures: variant.meshFeatures,
             materialFeatures: variant.materialFeatures,
-            lightMode: variant.lightMode,
-            singleLightType: variant.singleLightType,
-            toneMapping: variant.toneMapping,
-            ...(variant.environment !== undefined
-                ? { environment: variant.environment }
-                : {}),
-            ...(variant.areaLighting !== undefined
-                ? { areaLighting: variant.areaLighting }
-                : {}),
+            ...sceneArmKey(variant),
             ...(variant.shadowFilter !== undefined
                 ? { shadowFilter: variant.shadowFilter }
                 : {}),

@@ -59,11 +59,12 @@ int main() {
         assert(text_content(*projected) == "a\xE2\x80\x99"
                                            "b\xE2\x80\x94"
                                            "c");
-        ui_set_inner_rml(engine, markup, "<span>&ldquo;new&rdquo;&nbsp;&copy;&hellip;</span>");
+        ui_set_inner_rml(engine, markup,
+                         "<span>&ldquo;new&rdquo;&nbsp;&copy;&hellip;&Eacute;&LT;</span>");
         pal::update_ui_rml_runtime(runtime, 640, 480);
         assert(runtime.projected_elements.at(markup.value).element == projected);
         assert(text_content(*projected) ==
-               "\xE2\x80\x9Cnew\xE2\x80\x9D\xC2\xA0\xC2\xA9\xE2\x80\xA6");
+               "\xE2\x80\x9Cnew\xE2\x80\x9D\xC2\xA0\xC2\xA9\xE2\x80\xA6\xC3\x89<");
         ui_set_text(engine, markup, "literal &rsquo; <span> &mdash;");
         pal::update_ui_rml_runtime(runtime, 640, 480);
         assert(text_content(*projected) == "literal &rsquo; <span> &mdash;");
@@ -294,14 +295,18 @@ int main() {
             !bbl::pal::resolve_ui_packaged_path("/assets/ui/missing.png", "assets/ui/missing.png"));
         const auto parsed_abs =
             bbl::pal::ui_parse_svg_image_href("http://localhost:5173/assets/ui/icon.png?v=1");
-        assert(parsed_abs && !parsed_abs->is_data_url && parsed_abs->path == "assets/ui/icon.png");
+        assert(parsed_abs && !parsed_abs->base64 && parsed_abs->path == "assets/ui/icon.png");
         const auto parsed_data = bbl::pal::ui_parse_svg_image_href("data:image/png;base64,AA==");
-        assert(parsed_data && parsed_data->is_data_url);
+        assert(parsed_data && parsed_data->base64 == "AA==");
         assert(!bbl::pal::ui_parse_svg_image_href("javascript:alert(1)"));
         assert(!bbl::pal::ui_parse_svg_image_href("/assets/ui/icon.svg"));
+        assert(bbl::pal::ui_parse_svg_image_href("DATA:image/PNG;name=a;BASE64,AA=="));
+        assert(!bbl::pal::ui_parse_svg_image_href("data:image/gif;base64,AA=="));
+        assert(!bbl::pal::ui_parse_svg_image_href("data:image/png,AA=="));
 #if BBLITE_UI_SVG_IMAGES
-        assert(bbl::inline_svg_images("<image data-bbl-href=\"data:image/png;base64,AA==\"/>") ==
-               "<image href=\"data:image/png;base64,AA==\"/>");
+        for (const std::string head : {"data:image/png;base64", "Data:image/PNG;name=a;Base64"})
+            assert(bbl::inline_svg_images("<image data-bbl-href=\"" + head + ",AA==\"/>") ==
+                   "<image href=\"data:image/png;base64,AA==\"/>");
 #endif
     }
     SDL_DestroyWindow(window);

@@ -1,5 +1,5 @@
 {
-  "$comment": "Every upstream patch this repository applies, each library's in application order. Script-built libraries keep their patches here as <library>/NNNN-slug.patch, NNNN being a stable positive identifier increasing in manifest order (deleted patches leave gaps); vcpkg overlay ports keep theirs in the port directory, whose bytes key each vcpkg install. `variants` selects the builds that apply a patch: `all`, or one of the library's variant tokens (`vcpkg`: the overlay portfile; a port feature's name: the portfile with that feature; `trimmed`: tools/build-sdl-min.ps1; Dawn `android`, `metal` (macOS and iOS), `ios`, `tint` (tools/build-tint.ps1, whose checkout is its own); LabSound `core-only`). Portfiles and builders take their series from native/patch-identity.cmake. Builders record `<prefix>_SOURCE`, `<prefix>_PATCHES` (name=sha256 in order) and `<prefix>_VARIANTS` in the artifact's record file, and configure and doctor refuse an artifact whose record differs. `npm run patches:check` verifies files, headers, numbering and portfile coverage. Each owned patch file opens with its rationale; `upstream.state` is this repository's submission: unsubmitted, open, merged, closed (each of the last three with its `link`) or vcpkg (the port's own patch, copied verbatim); `related` links an upstream issue or pull request someone else opened about the same change.",
+  "$comment": "Every upstream patch this repository applies, each library's in application order. A patch only a builder script applies is here as <library>/NNNN-slug.patch, NNNN being a stable positive identifier increasing in manifest order (deleted patches leave gaps); a patch an overlay port applies is in the port directory, whose bytes key each vcpkg install. `variants` selects the builds that apply a patch: `all`, or one of the library's variant tokens (`vcpkg`: the overlay portfile; a port feature's name: the portfile with that feature; `trimmed`: tools/build-sdl-min.ps1; Dawn `android`, `metal` (macOS and iOS), `ios`, `tint` (tools/build-tint.ps1, whose checkout is its own); LabSound `core-only`). Portfiles and builders take their series from native/patch-identity.cmake. Builders record `<prefix>_SOURCE`, `<prefix>_PATCHES` (name=sha256 in order) and `<prefix>_VARIANTS` in the artifact's record file, and configure and doctor refuse an artifact whose record differs. `npm run patches:check` verifies files, headers, numbering and portfile coverage. Each owned patch file opens with its rationale; `upstream.state` is this repository's submission: unsubmitted, open, merged, closed (each of the last three with its `link`) or vcpkg (the port's own patch, copied verbatim); `related` links another upstream issue or pull request about the same change.",
   "libraries": {
     "rmlui": {
       "pin": { "file": "upstream/rmlui.json", "field": "commit" },
@@ -82,14 +82,18 @@
       "library": "rmlui",
       "file": "native/patches/rmlui/0006-backgrounds-borders-and-effects.patch",
       "purpose": "Backgrounds, effect invalidation, local paint and transformed clip offsets, gradient tiles under borders, column rules, borders (dashed/double/image/percentage radii), contained image alignment, sized/repeating decorators, decorator-owned background fill, box-shadow blur, clip-path, backdrop roots, group opacity, isolated multiply and difference blending and premultiplied colour rounding",
-      "upstream": { "state": "unsubmitted", "related": "https://github.com/mikke89/RmlUi/pull/962" },
+      "upstream": {
+        "state": "closed",
+        "link": "https://github.com/mikke89/RmlUi/pull/1000",
+        "related": "https://github.com/mikke89/RmlUi/pull/962"
+      },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
       "file": "native/patches/rmlui/0007-fonts-and-text.patch",
       "purpose": "Line cache invalidation, zero-size font diagnostics, fractional font sizes/advances/letter-spacing, on-demand kerning, owning bounded font-face caches, bitmap strike selection, retained glyph origins, paint-matrix rasterization, local device-scale baselines, per-line shadow offsets and fractional shadow kernels, text wrapping/clamping and core CMake wiring",
-      "upstream": { "state": "unsubmitted" },
+      "upstream": { "state": "unsubmitted", "related": "https://github.com/mikke89/RmlUi/issues/1003" },
       "variants": ["all"]
     },
     {
@@ -219,6 +223,13 @@
       "variants": ["all"]
     },
     {
+      "library": "labsound",
+      "file": "native/patches/labsound/0010-sampled-source-playback.patch",
+      "purpose": "A sampled source plays the frames a browser plays: its start, offset and duration to a fraction of a frame, its rate by linear interpolation, backwards too, its whole-bus loop",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["all"]
+    },
+    {
       "library": "sdl3",
       "file": "native/vcpkg-overlay-ports/sdl3/fix-freebsd.patch",
       "purpose": "vcpkg's FreeBSD pkg-config install path; no effect on the trimmed builds",
@@ -233,6 +244,17 @@
         "state": "merged",
         "link": "https://github.com/libsdl-org/SDL/pull/15838",
         "retire": "Drop at SDL 3.4.18: merged after 3.4.16 and cherry-picked to release-3.4.x."
+      },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/windows-hotplug-quit-order.patch",
+      "purpose": "The Windows device hotplug thread stops before SDL_VideoQuit frees the lists of keyboards and mice it adds to",
+      "upstream": {
+        "state": "merged",
+        "link": "https://github.com/libsdl-org/SDL/commit/f2a1859b6a6fb2483306eed8a9e05df49262158a",
+        "retire": "Drop at SDL 3.4.22, the first release that carries it."
       },
       "variants": ["vcpkg", "trimmed"]
     },
@@ -280,13 +302,6 @@
     },
     {
       "library": "sdl3",
-      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-batched-render-pass-barriers.patch",
-      "purpose": "Batched D3D12 ResourceBarrier calls in D3D12_BeginRenderPass and D3D12_EndRenderPass with duplicate-subresource safety",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["vcpkg", "trimmed"]
-    },
-    {
-      "library": "sdl3",
       "file": "native/vcpkg-overlay-ports/sdl3/d3d12-storage-array.patch",
       "purpose": "Opt-in whole-array D3D12 compute storage views with matching barriers",
       "upstream": { "state": "unsubmitted", "related": "https://github.com/libsdl-org/SDL/pull/15170" },
@@ -308,14 +323,14 @@
     },
     {
       "library": "sdl3",
-      "file": "native/vcpkg-overlay-ports/sdl3/0001-static-no-dynapi.patch",
+      "file": "native/patches/sdl3/0001-static-no-dynapi.patch",
       "purpose": "Dynamic API off in the trimmed static SDL",
       "upstream": { "state": "unsubmitted" },
       "variants": ["trimmed"]
     },
     {
       "library": "sdl3",
-      "file": "native/vcpkg-overlay-ports/sdl3/0002-no-joystick-device-names.patch",
+      "file": "native/patches/sdl3/0002-no-joystick-device-names.patch",
       "purpose": "Unnamed keyboards and mice named without the gamepad table when joysticks are compiled out",
       "upstream": { "state": "unsubmitted" },
       "variants": ["trimmed"]
@@ -357,8 +372,8 @@
     },
     {
       "library": "sdl3",
-      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-barrier-hygiene.patch",
-      "purpose": "D3D12 UAV barriers only on same-state UNORDERED_ACCESS syncs, skip redundant compute read-to-read transitions, and batch compute and copy pass ResourceBarrier calls",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-lazy-barriers.patch",
+      "purpose": "Per-command-buffer lazy D3D12 resource state tracking with O(dirty) submit restoration, ALL_SUBRESOURCES reconciliation, stencil plane tracking, active-target-safe lazy read transitions, and swapchain exclusion, UAV barriers only on same-state UNORDERED_ACCESS syncs, and barriers batched per render, compute and copy pass with duplicate-subresource safety",
       "upstream": { "state": "unsubmitted" },
       "variants": ["vcpkg", "trimmed"]
     },
@@ -366,13 +381,6 @@
       "library": "sdl3",
       "file": "native/vcpkg-overlay-ports/sdl3/d3d12-discard-resource.patch",
       "purpose": "D3D12 DiscardResource hints on tile-based (TBDR) renderers for LOADOP_DONT_CARE, STOREOP_DONT_CARE, and post-resolve transient MSAA STOREOP_RESOLVE targets in legal RENDER_TARGET and DEPTH_WRITE states",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["vcpkg", "trimmed"]
-    },
-    {
-      "library": "sdl3",
-      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-lazy-barriers.patch",
-      "purpose": "Per-command-buffer lazy D3D12 resource state tracking with O(dirty) submit restoration, ALL_SUBRESOURCES reconciliation, stencil plane tracking, active-target-safe lazy read transitions, and swapchain exclusion",
       "upstream": { "state": "unsubmitted" },
       "variants": ["vcpkg", "trimmed"]
     },
@@ -430,6 +438,17 @@
       "file": "native/vcpkg-overlay-ports/sdl3/d3d12-swapchain-frame-latency.patch",
       "purpose": "Create desktop D3D12 swapchains with DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT and expose the waitable handle on window properties so presenters can pace on swapchain completions outside submitLock",
       "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg", "trimmed"]
+    },
+    {
+      "library": "sdl3",
+      "file": "native/vcpkg-overlay-ports/sdl3/d3d12-debug-message-callback.patch",
+      "purpose": "The errors and warnings of the D3D12 debug layer reach SDL's log",
+      "upstream": {
+        "state": "merged",
+        "link": "https://github.com/libsdl-org/SDL/pull/16327",
+        "retire": "Drop at SDL 3.4.18, the first release that carries it."
+      },
       "variants": ["vcpkg", "trimmed"]
     },
     {
@@ -520,6 +539,13 @@
       "library": "recastnavigation",
       "file": "native/vcpkg-overlay-ports/recastnavigation/checked-allocations.patch",
       "purpose": "Allocation-failure handling that keeps partial Recast/Detour objects destructible",
+      "upstream": { "state": "unsubmitted" },
+      "variants": ["vcpkg"]
+    },
+    {
+      "library": "recastnavigation",
+      "file": "native/vcpkg-overlay-ports/recastnavigation/wasm-sort-order.patch",
+      "purpose": "Equal sort keys keep the order the pinned WASM's qsort gives them",
       "upstream": { "state": "unsubmitted" },
       "variants": ["vcpkg"]
     }

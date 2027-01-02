@@ -160,7 +160,9 @@ int main() {
             return false;
         },
         [&](const SDL_Event&) { ++camera; });
-    assert(downs == 1 && ups == 1 && ui == 1 && camera == 0);
+    // The canceled press skips the UI and still reaches the camera, whose pinned
+    // controls do not read preventDefault; the UI consumed the release.
+    assert(downs == 1 && ups == 1 && ui == 1 && camera == 1);
     assert(bbl::pal::canvas_cursor_updates == 0);
     // A scene move followed by a UI move in one drain must leave the UI
     // cursor selected. Keyboard/window/controller traffic cannot replace it.

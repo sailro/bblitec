@@ -93,6 +93,9 @@ test("registers unique generated scene targets", () => {
             "regression-effect-blend",
             "regression-runtime-options",
             "regression-engine-calls",
+            "regression-material-view",
+            "regression-scene-replacement",
+            "regression-scene-shared-target",
             "regression-no-camera-floating-origin",
             "regression-texture-region-writes",
             "regression-archive-textures",
@@ -101,6 +104,7 @@ test("registers unique generated scene targets", () => {
             "regression-vat-bone-texture",
             "regression-case-split-options",
             "regression-member-selected-material",
+            "regression-uniform-discard",
             "regression-csm-static-cache",
             "regression-csm-coverage",
             "regression-render-task-transmission",
@@ -341,6 +345,21 @@ test("registers unique generated scene targets", () => {
             "regression-overlay-post-process",
             "regression-overlay-post-process-single-sample",
             "regression-overlay-gpu-timing",
+            "regression-two-ssr",
+            "regression-cookies",
+            "regression-splat-scenes",
+            "regression-container-removal",
+            "regression-layered-environments",
+            "regression-environment-after-registration",
+            "regression-environment-after-start",
+            "regression-environment-rebuilds",
+            "regression-background-loads",
+            "regression-late-fog",
+            "regression-tone-mapping-curves",
+            "regression-layered-renderables",
+            "regression-mirrored-renderables",
+            "regression-offscreen-scene",
+            "regression-two-shadows",
             "regression-gltf-node-transform-animation",
             "regression-node-local-attributes",
             "scene144",
@@ -494,10 +513,6 @@ test("registers unique generated scene targets", () => {
     assert.equal(getScene("antigravity-racer").name, "Antigravity Racer");
     assert.equal(getScene("antigravity-racer").parity?.referenceFrame, 180);
     assert.equal(
-        getScene("antigravity-racer").parity?.nativeFrameOffset ?? 0,
-        0,
-    );
-    assert.equal(
         getScene("antigravity-racer").parity?.nativeEnvironment
             ?.BBLITE_SCREENSHOT_FRAME,
         "180",
@@ -627,9 +642,7 @@ test("fixed browser poses use engine frames independently of Window repaint cade
     for (const scene of scenes) {
         const parity = scene.parity;
         if (parity?.referenceFrame === undefined) continue;
-        const expected = String(
-            parity.referenceFrame + (parity.nativeFrameOffset ?? 0),
-        );
+        const expected = String(parity.referenceFrame);
         assert.equal(
             parity.nativeEnvironment?.BBLITE_SCREENSHOT_FRAME,
             expected,
@@ -680,8 +693,8 @@ test("registered reference queries belong to measurement environments", () => {
 });
 
 test("derives defaults for an unregistered scene source", () => {
-    const source = ".cache/adhoc-scene.ts";
-    mkdirSync(".cache", { recursive: true });
+    const source = "artifacts/adhoc-scene.ts";
+    mkdirSync("artifacts", { recursive: true });
     writeFileSync(source, "export {};\n");
     try {
         const scene = resolveScene(source);
@@ -738,9 +751,9 @@ test("an HTML page is a scene source hosting the entry it names", () => {
             documentMarkers: true,
         },
     );
-    const page = ".cache/adhoc-page.html";
-    mkdirSync(".cache", { recursive: true });
-    writeFileSync(".cache/adhoc-page.ts", "export {};\n");
+    const page = "artifacts/adhoc-page.html";
+    mkdirSync("artifacts", { recursive: true });
+    writeFileSync("artifacts/adhoc-page.ts", "export {};\n");
     writeFileSync(
         page,
         '<!doctype html><script type="module" src="./adhoc-page.ts"></script>\n',
@@ -748,11 +761,11 @@ test("an HTML page is a scene source hosting the entry it names", () => {
     try {
         const scene = resolveScene(page);
         assert.equal(scene.id, "adhoc-page");
-        assert.equal(scene.source, ".cache/adhoc-page.ts");
+        assert.equal(scene.source, "artifacts/adhoc-page.ts");
         assert.deepEqual(scene.page, { path: page });
     } finally {
         rmSync(page, { force: true });
-        rmSync(".cache/adhoc-page.ts", { force: true });
+        rmSync("artifacts/adhoc-page.ts", { force: true });
     }
 });
 
@@ -793,8 +806,8 @@ test("an ad-hoc page outside the repository keeps its site root and public direc
 });
 
 test("rejects ad-hoc sources that collide with registered scene ids", () => {
-    const source = ".cache/scene10.ts";
-    mkdirSync(".cache", { recursive: true });
+    const source = "artifacts/scene10.ts";
+    mkdirSync("artifacts", { recursive: true });
     writeFileSync(source, "export {};\n");
     try {
         assert.throws(
@@ -808,15 +821,15 @@ test("rejects ad-hoc sources that collide with registered scene ids", () => {
 
 test("requires explicit recapture for missing curated references", () => {
     const scene = getScene("scene10");
-    const missing = resolve(".cache", "missing-curated-reference.png");
+    const missing = resolve("artifacts", "missing-curated-reference.png");
     assert.throws(
         () => validateReferenceCapture(scene, missing, false),
         /Curated reference is missing/,
     );
     assert.doesNotThrow(() => validateReferenceCapture(scene, missing, true));
 
-    const source = ".cache/reference-policy-adhoc.ts";
-    mkdirSync(".cache", { recursive: true });
+    const source = "artifacts/reference-policy-adhoc.ts";
+    mkdirSync("artifacts", { recursive: true });
     writeFileSync(source, "export {};\n");
     try {
         const adHoc = resolveScene(source);
@@ -856,11 +869,9 @@ test("keeps package scene commands registry-driven", () => {
         "npm run build && node dist/src/verify-status.js",
     );
     const sceneCommand = readFileSync("src/scene-command.ts", "utf8");
-    assert.match(
-        sceneCommand,
-        /process\.env\.BBLITE_CMAKE_GENERATOR \?\? "Ninja"/,
-    );
-    assert.match(sceneCommand, /discoverWindowsBuildTools/);
+    const setup = readFileSync("src/development-setup.ts", "utf8");
+    assert.match(setup, /process\.env\.BBLITE_CMAKE_GENERATOR \?\? "Ninja"/);
+    assert.match(setup, /discoverWindowsBuildTools/);
     assert.match(sceneCommand, /runGeometryOutputDiagnostics/);
     assert.match(
         sceneCommand,
@@ -876,7 +887,7 @@ test("keeps package scene commands registry-driven", () => {
     );
     assert.match(
         sceneCommand,
-        /sceneUsesNativeFeature\(scene, "audio:engine"\)/,
+        /compiledSceneReaches\(scene\.output, "audio:engine"\)/,
     );
     assert.match(sceneCommand, /\[audioScenes, 1\]/);
     // The one measured-run spawn hides the native window and runs a

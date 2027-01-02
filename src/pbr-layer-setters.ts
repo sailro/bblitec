@@ -5,7 +5,7 @@
  * writer (`writeClearcoatUBO`, `writeIridescenceUBO`, `writeSheenUBO`,
  * the anisotropy extension's `writeUbo`). The props
  * land on the material and the fragment extension registers
- * unconditionally, so the call reaches its features and the `isEnabled`
+ * unconditionally, so the composed variants select it and the `isEnabled`
  * guard stays where the pin keeps it, in the UBO writer. A setter's
  * texture option, where it has one, binds through its own native call;
  * the other texture slots are rejected: each needs its own binding pair,
@@ -22,7 +22,7 @@ import {
     type PinnedMaterialDefaultName,
 } from "./lowering/pinned-material-defaults.js";
 import type { SceneManifestRecorder } from "./compiler/scene-manifest.js";
-import type { Feature, ScenePbrSubsurfaceManifest } from "./compiler/types.js";
+import type { ScenePbrSubsurfaceManifest } from "./compiler/types.js";
 
 export type Color3Lanes = readonly [number, number, number];
 
@@ -59,8 +59,6 @@ function settledNumbers<N extends string>(
 }
 
 export interface PbrLayerSetter {
-    /** The features a call reaches, in order. */
-    readonly features: readonly Feature[];
     /**
      * The value options, in native argument order after the flag, each
      * over its pinned default: a float, a linear-RGB tuple (`lanes` 3, a
@@ -83,12 +81,11 @@ export interface PbrLayerSetter {
         ) => string;
     };
     /**
-     * Static boolean options, each selecting what the fragment composes:
-     * a set one reaches its feature; one generation does not know refuses.
+     * Static boolean options, each selecting what the fragment composes;
+     * one generation does not know refuses.
      */
     readonly switches?: readonly {
         readonly name: string;
-        readonly feature: Feature;
         readonly refusal: string;
     }[];
     /** The layer's name in the refusal of an option it does not reach (`pbrLayerOptionRefusal`). */
@@ -120,7 +117,6 @@ export const PBR_LAYER_SETTERS: Readonly<
     // takes the pin's default: the remap is composed. Only
     // `gltf-ext-clearcoat.ts` turns it off.
     setPbrClearCoat: {
-        features: ["material:clearcoat", "material:clearcoat-f0-remap"],
         options: [
             { name: "intensity", default: "clearcoatIntensity" },
             { name: "roughness", default: "clearcoatRoughness" },
@@ -148,7 +144,6 @@ export const PBR_LAYER_SETTERS: Readonly<
     // `iridescenceFactor ?? 0` for the intensity, so an omitted intensity
     // means full strength from scene code and none from an asset.
     setPbrIridescence: {
-        features: ["material:iridescence"],
         options: [
             { name: "intensity", default: "iridescenceIntensity" },
             {
@@ -182,7 +177,6 @@ export const PBR_LAYER_SETTERS: Readonly<
     // `albedoScaling` selects which of the two pinned sheen models the
     // fragment composes. `roughnessTexture` is rejected.
     setPbrSheen: {
-        features: ["material:sheen"],
         options: [
             { name: "color", default: "sheenColor", lanes: 3 },
             { name: "roughness", default: "sheenRoughness" },
@@ -196,7 +190,6 @@ export const PBR_LAYER_SETTERS: Readonly<
         switches: [
             {
                 name: "albedoScaling",
-                feature: "material:sheen-albedo-scaling",
                 refusal:
                     "Sheen albedoScaling must be a static boolean; it selects the composed fragment.",
             },
@@ -222,7 +215,6 @@ export const PBR_LAYER_SETTERS: Readonly<
     // binding pair and its own UV transform. A disabled layer still stamps
     // the material.
     setPbrAnisotropy: {
-        features: ["material:anisotropy"],
         options: [
             { name: "intensity", default: "anisotropyIntensity" },
             {
@@ -464,7 +456,6 @@ export type PbrSubsurfaceField = (typeof PBR_SUBSURFACE.fields)[number];
  * object too). A colour alone decides the fragment arm, so it is static then.
  */
 export const PBR_METALLIC_REFLECTANCE = {
-    feature: "material:metallic-reflectance",
     options: [
         "color",
         "texture",

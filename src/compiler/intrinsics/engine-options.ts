@@ -1,4 +1,3 @@
-import type { LoweringServices } from "../lowering-services.js";
 // Frame-graph option lowering: render targets, render/copy tasks, and the
 // scene's default-render-task flag (geometry tasks are
 // geometry-task-options.ts's).
@@ -6,8 +5,8 @@ import type { LoweringServices } from "../lowering-services.js";
 // Each function turns a task factory's options argument into the
 // C++ options struct literal the PAL executes. The intrinsic lowerer in
 // engine.ts calls these through its context.
-import ts from "typescript";
-import type { Feature, Value } from "../types.js";
+import type { Feature } from "../types.js";
+import type { TaskTextureFacts } from "./geometry-task-options.js";
 import { isSampleCount } from "../option-helpers.js";
 
 /** A render target's extent the run computes, as a `double`: its dimension, snapshot when the target is created. */
@@ -15,60 +14,44 @@ export function renderTargetDimensionCpp(number: string): string {
     return `bbl::render_target_dimension(${number})`;
 }
 
-/** Which render textures a slot accepts (`compileRenderTextureValue`). */
+/** Who owns the texture filling a slot: a task publishing it, or a render target of the program's own. */
+type RenderTextureSlotSource =
+    TaskTextureFacts["renderTextureSource"] | "render-target";
+
+/** Which textures a slot accepts (`checkRenderTextureSlot`). */
 export interface RenderTextureSlot {
     readonly sampling?: "color" | "any";
-    readonly sources?: readonly NonNullable<Value["renderTextureSource"]>[];
+    readonly sources?: readonly RenderTextureSlotSource[];
 }
 
-/** All `compileRenderTextureValue` needs: somewhere to refuse. */
-interface RenderTextureSlotContext extends Pick<LoweringServices, "fail"> {}
-
 /**
- * The one place a slot says which render textures may fill it.
+ * The one place a slot says which textures may fill it.
  *
  * Two axes decide, and both are compile-time constants: the ASPECT
  * (`sampling`) is what a bound view gives the shader, and the SOURCE
- * (`sources`) is who owns the texture -- a `render_target` the scene made,
- * a geometry task's MRT attachment, its packed output, or its own depth.
+ * (`sources`) is who owns the texture -- a geometry task's MRT attachment,
+ * its packed output, its own depth, or a render target.
  * A slot naming its accepted set gets a refusal with a source location;
  * leaving it out lets a backend fail a binding at run time instead, which
  * is a PAL adjudicating what Babylon a slot accepts.
  */
-export function compileRenderTextureValue(
-    context: RenderTextureSlotContext,
-    expression: ts.Node,
-    value: Value,
+export function checkRenderTextureSlot(
+    texture: Pick<TaskTextureFacts, "isDepthTexture"> & {
+        readonly renderTextureSource: RenderTextureSlotSource;
+    },
     describe: string,
-    options: RenderTextureSlot = {},
-): string {
-    const sampling = options.sampling ?? "any";
-    if (value.kind === "render-target") {
-        return `bbl::render_target_texture(${value.cpp})`;
-    }
-    if (value.kind !== "render-texture") {
-        return context.fail(
-            expression,
-            `${describe} must be a render texture, received ${value.kind}.`,
-        );
-    }
-    if (sampling === "color" && value.isDepthTexture) {
-        context.fail(
-            expression,
+    slot: RenderTextureSlot,
+    fail: (message: string) => never,
+): void {
+    if (slot.sampling === "color" && texture.isDepthTexture)
+        fail(
             `${describe} is sampled as colour, so it cannot be a depth attachment.`,
         );
-    }
-    if (
-        options.sources &&
-        !options.sources.includes(value.renderTextureSource ?? "render-target")
-    ) {
-        context.fail(
-            expression,
-            `${describe} accepts ${options.sources.join(" or ")} textures, ` +
-                `received a ${value.renderTextureSource ?? "render-target"} one.`,
+    if (slot.sources && !slot.sources.includes(texture.renderTextureSource))
+        fail(
+            `${describe} accepts ${slot.sources.join(" or ")} textures, ` +
+                `received a ${texture.renderTextureSource} one.`,
         );
-    }
-    return value.cpp;
 }
 
 /** The engine's precision policy, as `createEngine` reads it. */

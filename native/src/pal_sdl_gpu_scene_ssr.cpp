@@ -11,7 +11,7 @@
 
 #include "pal_gpu_ssr.hpp"
 #include "pal_sdl_gpu_compute_pipeline.hpp"
-#include "pal_sdl_gpu_pinned_program.hpp"
+#include "pal_sdl_gpu_fullscreen.hpp"
 #include "pal_sdl_gpu_scene.hpp"
 
 #include <algorithm>
@@ -72,7 +72,7 @@ struct SdlSsrTaskEntry {
     OwnedSdlTexture reduced{};
     std::uint32_t reduced_width = 0;
     std::uint32_t reduced_height = 0;
-    bool disabled_cleared = false;
+    SsrDisabledClear disabled_clear{};
 };
 
 SdlSsrProgram build_ssr_program(SDL_GPUDevice* device, const std::string& vertex_stem,
@@ -212,6 +212,222 @@ GpuSsrState& ensure_ssr_state(GpuState& state) {
     return *state.ssr;
 }
 
+/** One fullscreen program of the state: where it lives and what it builds from. */
+struct SsrProgramRecipe {
+    std::optional<SdlSsrProgram> GpuSsrState::* slot;
+    const char* vertex;
+    const char* fragment;
+    SDL_GPUTextureFormat format;
+    std::size_t targets;
+    const char* label;
+};
+
+#if BBLITE_HAS_DEPTH_PYRAMID
+constexpr SsrProgramRecipe depth_pyramid_copy_program{
+    &GpuSsrState::dp_copy,
+    "depth-pyramid-copy.vert",
+    "depth-pyramid-copy.frag",
+    SDL_GPU_TEXTUREFORMAT_R32_FLOAT,
+    1u,
+    "SDL_CreateGPUGraphicsPipeline depth pyramid copy"};
+constexpr SsrProgramRecipe depth_pyramid_min_program{
+    &GpuSsrState::dp_reduce_min,
+    "depth-pyramid-reduce-min.vert",
+    "depth-pyramid-reduce-min.frag",
+    SDL_GPU_TEXTUREFORMAT_R32_FLOAT,
+    1u,
+    "SDL_CreateGPUGraphicsPipeline depth pyramid min"};
+constexpr SsrProgramRecipe depth_pyramid_max_program{
+    &GpuSsrState::dp_reduce_max,
+    "depth-pyramid-reduce-max.vert",
+    "depth-pyramid-reduce-max.frag",
+    SDL_GPU_TEXTUREFORMAT_R32_FLOAT,
+    1u,
+    "SDL_CreateGPUGraphicsPipeline depth pyramid max"};
+constexpr SsrProgramRecipe depth_pyramid_nf_depth_program{
+    &GpuSsrState::dp_reduce_nf_depth,
+    "depth-pyramid-reduce-nf-depth.vert",
+    "depth-pyramid-reduce-nf-depth.frag",
+    SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT,
+    1u,
+    "SDL_CreateGPUGraphicsPipeline depth pyramid nf depth"};
+constexpr SsrProgramRecipe depth_pyramid_nf_program{
+    &GpuSsrState::dp_reduce_nf,
+    "depth-pyramid-reduce-nf.vert",
+    "depth-pyramid-reduce-nf.frag",
+    SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT,
+    1u,
+    "SDL_CreateGPUGraphicsPipeline depth pyramid nf"};
+#endif
+#if BBLITE_HAS_SSR
+constexpr SDL_GPUTextureFormat ssr_target_format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+constexpr SsrProgramRecipe ssr_trace_program{&GpuSsrState::ssr_trace,
+                                             "ssr-trace.vert",
+                                             "ssr-trace.frag",
+                                             ssr_target_format,
+                                             1u,
+                                             "SDL_CreateGPUGraphicsPipeline SSR trace"};
+constexpr SsrProgramRecipe ssr_resolve_program{&GpuSsrState::ssr_resolve,
+                                               "ssr-trace.vert",
+                                               "ssr-resolve.frag",
+                                               ssr_target_format,
+                                               3u,
+                                               "SDL_CreateGPUGraphicsPipeline SSR resolve"};
+constexpr SsrProgramRecipe tent_pair_program{&GpuSsrState::tent_pair,
+                                             "tent-mipmap.vert",
+                                             "tent-mipmap-pair.frag",
+                                             ssr_target_format,
+                                             2u,
+                                             "SDL_CreateGPUGraphicsPipeline tent mipmap pair"};
+constexpr SsrProgramRecipe ssr_filter_program{&GpuSsrState::ssr_filter,
+                                              "ssr-filter.vert",
+                                              "ssr-filter.frag",
+                                              ssr_target_format,
+                                              1u,
+                                              "SDL_CreateGPUGraphicsPipeline SSR filter"};
+constexpr SsrProgramRecipe ssr_upsample_program{&GpuSsrState::ssr_upsample,
+                                                "ssr-upsample.vert",
+                                                "ssr-upsample.frag",
+                                                ssr_target_format,
+                                                1u,
+                                                "SDL_CreateGPUGraphicsPipeline SSR upsample"};
+constexpr SsrProgramRecipe ssr_composite_program{&GpuSsrState::ssr_composite,
+                                                 "ssr-composite.vert",
+                                                 "ssr-composite.frag",
+                                                 ssr_target_format,
+                                                 1u,
+                                                 "SDL_CreateGPUGraphicsPipeline SSR composite"};
+#endif
+
+#if BBLITE_HAS_DEPTH_PYRAMID || BBLITE_HAS_SSR
+const SdlSsrProgram& ensure_ssr_program(GpuSsrState& ssr, const SsrProgramRecipe& recipe) {
+    std::optional<SdlSsrProgram>& program = ssr.*recipe.slot;
+    if (!program) {
+        const std::vector<SDL_GPUTextureFormat> formats(recipe.targets, recipe.format);
+        program =
+            build_ssr_program(ssr.device, recipe.vertex, recipe.fragment, formats, recipe.label);
+    }
+    return *program;
+}
+
+constexpr SDL_GPUTextureUsageFlags sampled_target_usage =
+    SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+
+/** One single-level target per mip after the first: a chain renders there, then copies back. */
+std::vector<OwnedSdlTexture> make_mip_scratch(SDL_GPUDevice* device, SDL_GPUTextureFormat format,
+                                              std::uint32_t width, std::uint32_t height,
+                                              std::uint32_t mips, const char* label) {
+    std::vector<OwnedSdlTexture> scratch;
+    scratch.reserve(mips > 0u ? mips - 1u : 0u);
+    for (std::uint32_t mip = 1; mip < mips; ++mip)
+        scratch.push_back(make_2d_texture(device, format, sampled_target_usage, width >> mip,
+                                          height >> mip, 1u, label));
+    return scratch;
+}
+
+/** `entries[index]`, growing the list to hold it. */
+template <class Entry> Entry& entry_at(std::vector<Entry>& entries, std::size_t index) {
+    if (entries.size() <= index)
+        entries.resize(index + 1u);
+    return entries[index];
+}
+#endif
+
+#if BBLITE_HAS_DEPTH_PYRAMID
+SDL_GPUTextureFormat depth_pyramid_format(DepthPyramidReduce reduce) {
+    return reduce == DepthPyramidReduce::nearest_farthest ? SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT
+                                                          : SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
+}
+
+/** The pyramid of a `width` x `height` depth, with the textures its reduction needs. */
+SdlDepthPyramidEntry& ensure_depth_pyramid(GpuSsrState& ssr, DepthPyramidHandle handle,
+                                           DepthPyramidReduce reduce, std::uint32_t width,
+                                           std::uint32_t height) {
+    SdlDepthPyramidEntry& entry = entry_at(ssr.pyramids, handle.value);
+    const std::uint32_t level_w = depth_pyramid_level_size(width, reduce);
+    const std::uint32_t level_h = depth_pyramid_level_size(height, reduce);
+    if (entry.texture && entry.level_width == level_w && entry.level_height == level_h &&
+        entry.reduce == reduce)
+        return entry;
+    const std::uint32_t mips = ssr_mip_level_count(level_w, level_h);
+    const SDL_GPUTextureFormat format = depth_pyramid_format(reduce);
+    entry.texture = make_2d_texture(ssr.device, format, sampled_target_usage, level_w, level_h,
+                                    mips, "SDL_CreateGPUTexture depth pyramid");
+    entry.scratch_mips = make_mip_scratch(ssr.device, format, level_w, level_h, mips,
+                                          "SDL_CreateGPUTexture depth pyramid scratch");
+    entry.level_width = level_w;
+    entry.level_height = level_h;
+    entry.mip_count = mips;
+    entry.reduce = reduce;
+    return entry;
+}
+#endif
+
+#if BBLITE_HAS_SSR
+/**
+ * The targets an SSR task traces through: the reduced one, and the roughness
+ * resolve's, which it answers; null for a task that does not blur.
+ */
+const SdlSsrResolveBuffers* ensure_ssr_targets(GpuSsrState& ssr, SdlSsrTaskEntry& entry,
+                                               const SsrTaskOptions& opts, std::uint32_t traced_w,
+                                               std::uint32_t traced_h) {
+    if (!opts.reduced_enabled) {
+        entry.reduced.reset();
+        entry.reduced_width = entry.reduced_height = 0;
+    } else if (!entry.reduced || entry.reduced_width != traced_w ||
+               entry.reduced_height != traced_h) {
+        entry.reduced = make_2d_texture(ssr.device, ssr_target_format, sampled_target_usage,
+                                        traced_w, traced_h, 1u, "SDL_CreateGPUTexture SSR reduced");
+        entry.reduced_width = traced_w;
+        entry.reduced_height = traced_h;
+    }
+    if (!ssr_blurs(opts)) {
+        entry.resolve.reset();
+        return nullptr;
+    }
+    if (entry.resolve && entry.resolve->width == traced_w && entry.resolve->height == traced_h)
+        return &*entry.resolve;
+    const std::uint32_t mips = ssr_mip_level_count(traced_w, traced_h);
+    const auto target = [&](std::uint32_t levels, const char* label) {
+        return make_2d_texture(ssr.device, ssr_target_format, sampled_target_usage, traced_w,
+                               traced_h, levels, label);
+    };
+    SdlSsrResolveBuffers res;
+    res.width = traced_w;
+    res.height = traced_h;
+    res.mip_count = mips;
+    res.raw = target(mips, "SDL_CreateGPUTexture SSR raw");
+    res.lobe = target(1u, "SDL_CreateGPUTexture SSR lobe");
+    res.spread = target(mips, "SDL_CreateGPUTexture SSR spread");
+    res.raw_scratch = make_mip_scratch(ssr.device, ssr_target_format, traced_w, traced_h, mips,
+                                       "SDL_CreateGPUTexture SSR raw scratch");
+    res.spread_scratch = make_mip_scratch(ssr.device, ssr_target_format, traced_w, traced_h, mips,
+                                          "SDL_CreateGPUTexture SSR spread scratch");
+    return &entry.resolve.emplace(std::move(res));
+}
+
+/** Tent downsampling into one `format` target. */
+SdlSsrProgram build_tent_program(GpuSsrState& ssr, SDL_GPUTextureFormat format) {
+    return build_ssr_program(ssr.device, "tent-mipmap.vert", "tent-mipmap.frag",
+                             std::span(&format, 1), "SDL_CreateGPUGraphicsPipeline tent mipmap");
+}
+
+/** The scratch chain a mipmap generation of `target` renders through. */
+GpuSsrState::SdlGenMipEntry& ensure_mipmap_scratch(GpuSsrState& ssr, std::size_t task,
+                                                   const GpuRenderTarget& target) {
+    GpuSsrState::SdlGenMipEntry& entry = entry_at(ssr.gen_mip_entries, task);
+    if (entry.width == target.width && entry.height == target.height &&
+        entry.format == target.color_format && entry.scratch.size() == target.color_mips - 1u)
+        return entry;
+    entry.scratch = make_mip_scratch(ssr.device, target.color_format, target.width, target.height,
+                                     target.color_mips, "SDL_CreateGPUTexture gen mipmap scratch");
+    entry.width = target.width;
+    entry.height = target.height;
+    entry.format = target.color_format;
+    return entry;
+}
+#endif
+
 #if BBLITE_HAS_PREFILTER_CUBE || BBLITE_HAS_SSR
 SDL_GPUTexture* ensure_empty_cube(GpuSsrState& ssr) {
     if (ssr.empty_cube)
@@ -288,8 +504,8 @@ const SdlCubeEntry& ensure_cube_texture(GpuSsrState& ssr, const Engine& engine,
             mip_size, 1u, "SDL_CreateGPUTexture prefilter face scratch");
 
         for (std::uint32_t face = 0; face < 6u; ++face) {
-            const auto params = pack_prefilter_cube_params(mip_size, size, source.mip_count, mip,
-                                                           record.gamma_space, face);
+            const auto params =
+                pack_prefilter_cube_params(size, source.mip_count, mip, record.gamma_space, face);
             SDL_PushGPUComputeUniformData(command, 0, params.data(),
                                           static_cast<Uint32>(params.size() * sizeof(float)));
             SDL_GPUStorageTextureReadWriteBinding rw{};
@@ -383,8 +599,7 @@ void prepare_ssr_pipeline_jobs(GpuState& state, const Engine& engine,
 #endif
 #if BBLITE_HAS_SSR
         if (task.kind == FrameTaskKind::ssr && (include_disabled || task.ssr.enabled)) {
-            const bool blur = task.ssr.roughness_blur > 0.0 && task.ssr.max_roughness > 0.0;
-            if (blur)
+            if (ssr_blurs(task.ssr))
                 need_ssr_blur = true;
             else
                 need_ssr_trace = true;
@@ -399,7 +614,7 @@ void prepare_ssr_pipeline_jobs(GpuState& state, const Engine& engine,
         if (task.kind == FrameTaskKind::generate_mipmaps &&
             task.generate_mipmaps.target.value < engine.render_targets.size() &&
             task.generate_mipmaps.target.value < state.render_targets.size() &&
-            !engine.render_targets[task.generate_mipmaps.target.value].retired) {
+            render_target_allocated(engine.render_targets[task.generate_mipmaps.target.value])) {
             const GpuRenderTarget& target =
                 pal::resolve_gpu_target(engine, state.render_targets, task.generate_mipmaps.target,
                                         pal::task_target_user(task));
@@ -430,50 +645,19 @@ void prepare_ssr_pipeline_jobs(GpuState& state, const Engine& engine,
         return;
 
     GpuSsrState& ssr = ensure_ssr_state(state);
+#if BBLITE_HAS_DEPTH_PYRAMID || BBLITE_HAS_SSR
+    const auto prewarm = [&](bool needed, const SsrProgramRecipe& recipe) {
+        if (needed && !(ssr.*recipe.slot))
+            jobs.emplace_back(
+                [&ssr, &recipe] { static_cast<void>(ensure_ssr_program(ssr, recipe)); });
+    };
+#endif
 #if BBLITE_HAS_DEPTH_PYRAMID
-    if (need_dp_copy && !ssr.dp_copy) {
-        jobs.emplace_back([&ssr] {
-            const SDL_GPUTextureFormat fmt = SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
-            ssr.dp_copy = build_ssr_program(ssr.device, "depth-pyramid-copy.vert",
-                                            "depth-pyramid-copy.frag", std::span(&fmt, 1),
-                                            "SDL_CreateGPUGraphicsPipeline depth pyramid copy");
-        });
-    }
-    if (need_dp_min && !ssr.dp_reduce_min) {
-        jobs.emplace_back([&ssr] {
-            const SDL_GPUTextureFormat fmt = SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
-            ssr.dp_reduce_min = build_ssr_program(
-                ssr.device, "depth-pyramid-reduce-min.vert", "depth-pyramid-reduce-min.frag",
-                std::span(&fmt, 1), "SDL_CreateGPUGraphicsPipeline depth pyramid min");
-        });
-    }
-    if (need_dp_max && !ssr.dp_reduce_max) {
-        jobs.emplace_back([&ssr] {
-            const SDL_GPUTextureFormat fmt = SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
-            ssr.dp_reduce_max = build_ssr_program(
-                ssr.device, "depth-pyramid-reduce-max.vert", "depth-pyramid-reduce-max.frag",
-                std::span(&fmt, 1), "SDL_CreateGPUGraphicsPipeline depth pyramid max");
-        });
-    }
-    if (need_dp_nf) {
-        if (!ssr.dp_reduce_nf_depth) {
-            jobs.emplace_back([&ssr] {
-                const SDL_GPUTextureFormat fmt = SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT;
-                ssr.dp_reduce_nf_depth =
-                    build_ssr_program(ssr.device, "depth-pyramid-reduce-nf-depth.vert",
-                                      "depth-pyramid-reduce-nf-depth.frag", std::span(&fmt, 1),
-                                      "SDL_CreateGPUGraphicsPipeline depth pyramid nf depth");
-            });
-        }
-        if (!ssr.dp_reduce_nf) {
-            jobs.emplace_back([&ssr] {
-                const SDL_GPUTextureFormat fmt = SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT;
-                ssr.dp_reduce_nf = build_ssr_program(
-                    ssr.device, "depth-pyramid-reduce-nf.vert", "depth-pyramid-reduce-nf.frag",
-                    std::span(&fmt, 1), "SDL_CreateGPUGraphicsPipeline depth pyramid nf");
-            });
-        }
-    }
+    prewarm(need_dp_copy, depth_pyramid_copy_program);
+    prewarm(need_dp_min, depth_pyramid_min_program);
+    prewarm(need_dp_max, depth_pyramid_max_program);
+    prewarm(need_dp_nf, depth_pyramid_nf_depth_program);
+    prewarm(need_dp_nf, depth_pyramid_nf_program);
 #endif
 #if BBLITE_HAS_PREFILTER_CUBE
     if (need_prefilter && !ssr.prefilter_pipeline) {
@@ -484,69 +668,19 @@ void prepare_ssr_pipeline_jobs(GpuState& state, const Engine& engine,
     }
 #endif
 #if BBLITE_HAS_SSR
-    if (need_ssr_trace && !ssr.ssr_trace) {
-        jobs.emplace_back([&ssr] {
-            const SDL_GPUTextureFormat rgba16f = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
-            ssr.ssr_trace = build_ssr_program(ssr.device, "ssr-trace.vert", "ssr-trace.frag",
-                                              std::span(&rgba16f, 1),
-                                              "SDL_CreateGPUGraphicsPipeline SSR trace");
-        });
-    }
-    if (need_ssr_blur) {
-        if (!ssr.ssr_resolve) {
-            jobs.emplace_back([&ssr] {
-                const SDL_GPUTextureFormat rgba16f = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
-                const std::array<SDL_GPUTextureFormat, 3> fmts{rgba16f, rgba16f, rgba16f};
-                ssr.ssr_resolve =
-                    build_ssr_program(ssr.device, "ssr-trace.vert", "ssr-resolve.frag", fmts,
-                                      "SDL_CreateGPUGraphicsPipeline SSR resolve");
-            });
-        }
-        if (!ssr.tent_pair) {
-            jobs.emplace_back([&ssr] {
-                const SDL_GPUTextureFormat rgba16f = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
-                const std::array<SDL_GPUTextureFormat, 2> fmts{rgba16f, rgba16f};
-                ssr.tent_pair =
-                    build_ssr_program(ssr.device, "tent-mipmap.vert", "tent-mipmap-pair.frag", fmts,
-                                      "SDL_CreateGPUGraphicsPipeline tent mipmap pair");
-            });
-        }
-        if (!ssr.ssr_filter) {
-            jobs.emplace_back([&ssr] {
-                const SDL_GPUTextureFormat rgba16f = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
-                ssr.ssr_filter = build_ssr_program(ssr.device, "ssr-filter.vert", "ssr-filter.frag",
-                                                   std::span(&rgba16f, 1),
-                                                   "SDL_CreateGPUGraphicsPipeline SSR filter");
-            });
-        }
-    }
-    if (need_ssr_upsample && !ssr.ssr_upsample) {
-        jobs.emplace_back([&ssr] {
-            const SDL_GPUTextureFormat rgba16f = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
-            ssr.ssr_upsample = build_ssr_program(ssr.device, "ssr-upsample.vert",
-                                                 "ssr-upsample.frag", std::span(&rgba16f, 1),
-                                                 "SDL_CreateGPUGraphicsPipeline SSR upsample");
-        });
-    }
-    if (need_ssr_composite && !ssr.ssr_composite) {
-        jobs.emplace_back([&ssr] {
-            const SDL_GPUTextureFormat rgba16f = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
-            ssr.ssr_composite = build_ssr_program(ssr.device, "ssr-composite.vert",
-                                                  "ssr-composite.frag", std::span(&rgba16f, 1),
-                                                  "SDL_CreateGPUGraphicsPipeline SSR composite");
-        });
-    }
+    prewarm(need_ssr_trace, ssr_trace_program);
+    prewarm(need_ssr_blur, ssr_resolve_program);
+    prewarm(need_ssr_blur, tent_pair_program);
+    prewarm(need_ssr_blur, ssr_filter_program);
+    prewarm(need_ssr_upsample, ssr_upsample_program);
+    prewarm(need_ssr_composite, ssr_composite_program);
     for (const SDL_GPUTextureFormat fmt : need_tent_formats) {
         const auto [it, inserted] =
             ssr.tent_single_by_format.emplace(static_cast<int>(fmt), SdlSsrProgram{});
         if (!inserted && it->second.pipeline)
             continue;
         SdlSsrProgram* slot = &it->second;
-        jobs.emplace_back([&ssr, slot, fmt] {
-            *slot =
-                build_ssr_program(ssr.device, "tent-mipmap.vert", "tent-mipmap.frag",
-                                  std::span(&fmt, 1), "SDL_CreateGPUGraphicsPipeline tent mipmap");
-        });
+        jobs.emplace_back([&ssr, slot, fmt] { *slot = build_tent_program(ssr, fmt); });
     }
 #endif
 }
@@ -560,15 +694,15 @@ void prewarm_ssr_resources([[maybe_unused]] GpuState& state, [[maybe_unused]] co
         if (task.disposed || task.slot_retired || !frame_task_executes(task))
             continue;
 #if BBLITE_HAS_DEPTH_PYRAMID
-        if (task.kind == FrameTaskKind::depth_pyramid &&
+        if (task.kind == FrameTaskKind::depth_pyramid && task.depth_pyramid.source &&
             task.depth_pyramid.pyramid.value < engine.depth_pyramids.size()) {
             std::uint32_t src_w = fg_width;
             std::uint32_t src_h = fg_height;
-            if (task.depth_pyramid.source.source == RenderTextureSource::render_target) {
-                const RenderTargetHandle th = task.depth_pyramid.source.target;
+            if (task.depth_pyramid.source->source == RenderTextureSource::render_target) {
+                const RenderTargetHandle th = task.depth_pyramid.source->target;
                 if (th.value >= engine.render_targets.size() ||
                     th.value >= state.render_targets.size() ||
-                    engine.render_targets[th.value].retired)
+                    !render_target_allocated(engine.render_targets[th.value]))
                     continue;
                 const GpuRenderTarget& rt = pal::resolve_gpu_target(
                     engine, state.render_targets, th, pal::task_target_user(task));
@@ -579,36 +713,8 @@ void prewarm_ssr_resources([[maybe_unused]] GpuState& state, [[maybe_unused]] co
                 continue;
             const DepthPyramidRecord& record =
                 handle_at(engine.depth_pyramids, task.depth_pyramid.pyramid);
-            GpuSsrState& ssr = ensure_ssr_state(state);
-            if (ssr.pyramids.size() <= task.depth_pyramid.pyramid.value)
-                ssr.pyramids.resize(task.depth_pyramid.pyramid.value + 1u);
-            SdlDepthPyramidEntry& entry = ssr.pyramids[task.depth_pyramid.pyramid.value];
-            const std::uint32_t level_w = depth_pyramid_level_size(src_w, record.reduce);
-            const std::uint32_t level_h = depth_pyramid_level_size(src_h, record.reduce);
-            const std::uint32_t mips = ssr_mip_level_count(level_w, level_h);
-            const bool pair = record.reduce == DepthPyramidReduce::nearest_farthest;
-            const SDL_GPUTextureFormat fmt =
-                pair ? SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT : SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
-            if (!entry.texture || entry.level_width != level_w || entry.level_height != level_h ||
-                entry.reduce != record.reduce) {
-                entry.texture = make_2d_texture(
-                    ssr.device, fmt,
-                    SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, level_w,
-                    level_h, mips, "SDL_CreateGPUTexture depth pyramid");
-                entry.scratch_mips.clear();
-                entry.scratch_mips.reserve(mips > 0 ? mips - 1u : 0u);
-                for (std::uint32_t mip = 1; mip < mips; ++mip) {
-                    entry.scratch_mips.push_back(make_2d_texture(
-                        ssr.device, fmt,
-                        SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
-                        (std::max)(1u, level_w >> mip), (std::max)(1u, level_h >> mip), 1u,
-                        "SDL_CreateGPUTexture depth pyramid scratch"));
-                }
-                entry.level_width = level_w;
-                entry.level_height = level_h;
-                entry.mip_count = mips;
-                entry.reduce = record.reduce;
-            }
+            static_cast<void>(ensure_depth_pyramid(
+                ensure_ssr_state(state), task.depth_pyramid.pyramid, record.reduce, src_w, src_h));
             continue;
         }
 #endif
@@ -621,7 +727,7 @@ void prewarm_ssr_resources([[maybe_unused]] GpuState& state, [[maybe_unused]] co
                 const RenderTargetHandle th = opts.source_texture.target;
                 if (th.value >= engine.render_targets.size() ||
                     th.value >= state.render_targets.size() ||
-                    engine.render_targets[th.value].retired)
+                    !render_target_allocated(engine.render_targets[th.value]))
                     continue;
                 const GpuRenderTarget& rt = pal::resolve_gpu_target(
                     engine, state.render_targets, th, pal::task_target_user(task));
@@ -631,86 +737,26 @@ void prewarm_ssr_resources([[maybe_unused]] GpuState& state, [[maybe_unused]] co
             if (sw == 0u || sh == 0u)
                 continue;
             GpuSsrState& ssr = ensure_ssr_state(state);
-            if (ssr.tasks.size() <= task_idx)
-                ssr.tasks.resize(static_cast<std::size_t>(task_idx) + 1u);
-            SdlSsrTaskEntry& entry = ssr.tasks[task_idx];
             const auto [traced_w, traced_h] = ssr_traced_extent(opts, sw, sh);
-            const SDL_GPUTextureFormat rgba16f = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
-            const SDL_GPUTextureUsageFlags rw_usage =
-                SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
-            if (opts.reduced_enabled && (!entry.reduced || entry.reduced_width != traced_w ||
-                                         entry.reduced_height != traced_h)) {
-                entry.reduced = make_2d_texture(ssr.device, rgba16f, rw_usage, traced_w, traced_h,
-                                                1u, "SDL_CreateGPUTexture SSR reduced");
-                entry.reduced_width = traced_w;
-                entry.reduced_height = traced_h;
-            }
-            const bool blur = opts.roughness_blur > 0.0 && opts.max_roughness > 0.0;
-            if (blur && (!entry.resolve || entry.resolve->width != traced_w ||
-                         entry.resolve->height != traced_h)) {
-                const std::uint32_t mips = ssr_mip_level_count(traced_w, traced_h);
-                SdlSsrResolveBuffers res;
-                res.width = traced_w;
-                res.height = traced_h;
-                res.mip_count = mips;
-                res.raw = make_2d_texture(ssr.device, rgba16f, rw_usage, traced_w, traced_h, mips,
-                                          "SDL_CreateGPUTexture SSR raw");
-                res.lobe = make_2d_texture(ssr.device, rgba16f, rw_usage, traced_w, traced_h, 1u,
-                                           "SDL_CreateGPUTexture SSR lobe");
-                res.spread = make_2d_texture(ssr.device, rgba16f, rw_usage, traced_w, traced_h,
-                                             mips, "SDL_CreateGPUTexture SSR spread");
-                for (std::uint32_t mip = 1; mip < mips; ++mip) {
-                    const std::uint32_t mw = (std::max)(1u, traced_w >> mip);
-                    const std::uint32_t mh = (std::max)(1u, traced_h >> mip);
-                    res.raw_scratch.push_back(
-                        make_2d_texture(ssr.device, rgba16f, rw_usage, mw, mh, 1u,
-                                        "SDL_CreateGPUTexture SSR raw scratch"));
-                    res.spread_scratch.push_back(
-                        make_2d_texture(ssr.device, rgba16f, rw_usage, mw, mh, 1u,
-                                        "SDL_CreateGPUTexture SSR spread scratch"));
-                }
-                entry.resolve = std::move(res);
-            }
-            if (opts.environment_cube.value != invalid_handle &&
-                opts.environment_cube.value < engine.cube_textures.size()) {
+            ensure_ssr_targets(ssr, entry_at(ssr.tasks, task_idx), opts, traced_w, traced_h);
+            const SsrEnvironment environment = ssr_environment(task);
+            if (environment == SsrEnvironment::cube)
                 static_cast<void>(ensure_cube_texture(ssr, engine, opts.environment_cube));
-            } else if (!(opts.use_scene_environment && state.environment)) {
+            else if (environment == SsrEnvironment::none)
                 static_cast<void>(ensure_empty_cube(ssr));
-            }
             continue;
         }
         if (task.kind == FrameTaskKind::generate_mipmaps &&
             task.generate_mipmaps.target.value < engine.render_targets.size() &&
             task.generate_mipmaps.target.value < state.render_targets.size() &&
-            !engine.render_targets[task.generate_mipmaps.target.value].retired) {
+            render_target_allocated(engine.render_targets[task.generate_mipmaps.target.value])) {
             const GpuRenderTarget& target =
                 pal::resolve_gpu_target(engine, state.render_targets, task.generate_mipmaps.target,
                                         pal::task_target_user(task));
             if (!target.color || target.width == 0u || target.height == 0u ||
                 target.color_mips <= 1u)
                 continue;
-            GpuSsrState& ssr = ensure_ssr_state(state);
-            if (ssr.gen_mip_entries.size() <= task_idx)
-                ssr.gen_mip_entries.resize(static_cast<std::size_t>(task_idx) + 1u);
-            auto& gm = ssr.gen_mip_entries[task_idx];
-            const SDL_GPUTextureFormat fmt = target.color_format;
-            const std::uint32_t mips = target.color_mips;
-            if (gm.width != target.width || gm.height != target.height || gm.format != fmt ||
-                gm.scratch.size() != mips - 1u) {
-                gm.scratch.clear();
-                gm.scratch.reserve(mips - 1u);
-                for (std::uint32_t mip = 1; mip < mips; ++mip) {
-                    const std::uint32_t mw = (std::max)(1u, target.width >> mip);
-                    const std::uint32_t mh = (std::max)(1u, target.height >> mip);
-                    gm.scratch.push_back(make_2d_texture(
-                        ssr.device, fmt,
-                        SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, mw, mh,
-                        1u, "SDL_CreateGPUTexture gen mipmap scratch"));
-                }
-                gm.width = target.width;
-                gm.height = target.height;
-                gm.format = fmt;
-            }
+            static_cast<void>(ensure_mipmap_scratch(ensure_ssr_state(state), task_idx, target));
             continue;
         }
 #endif
@@ -731,79 +777,28 @@ void record_depth_pyramid_task(GpuState& state, Engine& engine, TaskHandle handl
     const auto timed = sdl_timed_pass(command, timing_sequence.pass());
     DepthPyramidRecord& record = handle_at(engine.depth_pyramids, task.depth_pyramid.pyramid);
     GpuSsrState& ssr = ensure_ssr_state(state);
-    if (ssr.pyramids.size() <= task.depth_pyramid.pyramid.value)
-        ssr.pyramids.resize(task.depth_pyramid.pyramid.value + 1u);
-    SdlDepthPyramidEntry& entry = ssr.pyramids[task.depth_pyramid.pyramid.value];
-
     const std::uint32_t src_w = (std::max)(1u, width);
     const std::uint32_t src_h = (std::max)(1u, height);
-    const std::uint32_t level_w = depth_pyramid_level_size(src_w, record.reduce);
-    const std::uint32_t level_h = depth_pyramid_level_size(src_h, record.reduce);
-    const std::uint32_t mips = ssr_mip_level_count(level_w, level_h);
-    const bool pair = record.reduce == DepthPyramidReduce::nearest_farthest;
-    const SDL_GPUTextureFormat fmt =
-        pair ? SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT : SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
-
-    if (!entry.texture || entry.level_width != level_w || entry.level_height != level_h ||
-        entry.reduce != record.reduce) {
-        entry.texture = make_2d_texture(
-            ssr.device, fmt, SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
-            level_w, level_h, mips, "SDL_CreateGPUTexture depth pyramid");
-        entry.scratch_mips.clear();
-        entry.scratch_mips.reserve(mips > 0 ? mips - 1u : 0u);
-        for (std::uint32_t mip = 1; mip < mips; ++mip) {
-            entry.scratch_mips.push_back(make_2d_texture(
-                ssr.device, fmt, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
-                (std::max)(1u, level_w >> mip), (std::max)(1u, level_h >> mip), 1u,
-                "SDL_CreateGPUTexture depth pyramid scratch"));
-        }
-        entry.level_width = level_w;
-        entry.level_height = level_h;
-        entry.mip_count = mips;
-        entry.reduce = record.reduce;
-    }
+    SdlDepthPyramidEntry& entry =
+        ensure_depth_pyramid(ssr, task.depth_pyramid.pyramid, record.reduce, src_w, src_h);
+    const std::uint32_t level_w = entry.level_width;
+    const std::uint32_t level_h = entry.level_height;
+    const std::uint32_t mips = entry.mip_count;
+    const SDL_GPUTextureFormat fmt = depth_pyramid_format(record.reduce);
     entry.width = src_w;
     entry.height = src_h;
     entry.source_depth = depth_texture;
     record.width = src_w;
     record.height = src_h;
+    record.built = true;
 
-    const auto& first_program = [&]() -> const SdlSsrProgram& {
-        if (pair) {
-            if (!ssr.dp_reduce_nf_depth)
-                ssr.dp_reduce_nf_depth =
-                    build_ssr_program(ssr.device, "depth-pyramid-reduce-nf-depth.vert",
-                                      "depth-pyramid-reduce-nf-depth.frag", std::span(&fmt, 1),
-                                      "SDL_CreateGPUGraphicsPipeline depth pyramid nf depth");
-            return *ssr.dp_reduce_nf_depth;
-        }
-        if (!ssr.dp_copy)
-            ssr.dp_copy = build_ssr_program(ssr.device, "depth-pyramid-copy.vert",
-                                            "depth-pyramid-copy.frag", std::span(&fmt, 1),
-                                            "SDL_CreateGPUGraphicsPipeline depth pyramid copy");
-        return *ssr.dp_copy;
-    }();
-    const auto& reduce_program = [&]() -> const SdlSsrProgram& {
-        if (pair) {
-            if (!ssr.dp_reduce_nf)
-                ssr.dp_reduce_nf = build_ssr_program(
-                    ssr.device, "depth-pyramid-reduce-nf.vert", "depth-pyramid-reduce-nf.frag",
-                    std::span(&fmt, 1), "SDL_CreateGPUGraphicsPipeline depth pyramid nf");
-            return *ssr.dp_reduce_nf;
-        }
-        if (record.reduce == DepthPyramidReduce::min) {
-            if (!ssr.dp_reduce_min)
-                ssr.dp_reduce_min = build_ssr_program(
-                    ssr.device, "depth-pyramid-reduce-min.vert", "depth-pyramid-reduce-min.frag",
-                    std::span(&fmt, 1), "SDL_CreateGPUGraphicsPipeline depth pyramid min");
-            return *ssr.dp_reduce_min;
-        }
-        if (!ssr.dp_reduce_max)
-            ssr.dp_reduce_max = build_ssr_program(
-                ssr.device, "depth-pyramid-reduce-max.vert", "depth-pyramid-reduce-max.frag",
-                std::span(&fmt, 1), "SDL_CreateGPUGraphicsPipeline depth pyramid max");
-        return *ssr.dp_reduce_max;
-    }();
+    const bool pair = record.reduce == DepthPyramidReduce::nearest_farthest;
+    const SdlSsrProgram& first_program =
+        ensure_ssr_program(ssr, pair ? depth_pyramid_nf_depth_program : depth_pyramid_copy_program);
+    const SdlSsrProgram& reduce_program = ensure_ssr_program(
+        ssr, pair                                       ? depth_pyramid_nf_program
+             : record.reduce == DepthPyramidReduce::min ? depth_pyramid_min_program
+                                                        : depth_pyramid_max_program);
 
     // Pass 0: reduce/copy from source depth texture into mip 0.
     {
@@ -903,14 +898,12 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
     const FrameTaskRecord& task = handle_at(engine.frame_tasks, handle);
     const SsrTaskOptions& opts = task.ssr;
     GpuSsrState& ssr = ensure_ssr_state(state);
-    if (ssr.tasks.size() <= handle.value)
-        ssr.tasks.resize(handle.value + 1u);
-    SdlSsrTaskEntry& entry = ssr.tasks[handle.value];
+    SdlSsrTaskEntry& entry = entry_at(ssr.tasks, handle.value);
 
     const GpuRenderTarget& output = pal::resolve_gpu_target(
         engine, state.render_targets, opts.output_target, pal::task_target_user(task));
     if (!opts.enabled) {
-        if (!entry.disabled_cleared) {
+        if (entry.disabled_clear.takes(output.allocation)) {
             const auto timed = sdl_timed_pass(command, timing_sequence.pass());
             SDL_GPUColorTargetInfo clear_color{};
             clear_color.texture = output.color;
@@ -919,13 +912,12 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
             clear_color.store_op = SDL_GPU_STOREOP_STORE;
             SdlRenderPass pass{SDL_BeginGPURenderPass(command, &clear_color, 1, nullptr)};
             pass.end();
-            entry.disabled_cleared = true;
         } else {
             timing_sequence.passless();
         }
         return;
     }
-    entry.disabled_cleared = false;
+    entry.disabled_clear.cleared.reset();
     const auto timed = sdl_timed_pass(command, timing_sequence.pass());
 
     if (opts.depth_pyramid.value >= ssr.pyramids.size() ||
@@ -937,48 +929,25 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
 
     const std::uint32_t width = (std::max)(1u, source_width);
     const std::uint32_t height = (std::max)(1u, source_height);
-    const auto [traced_w, traced_h] = ssr_traced_extent(opts, width, height);
-
-    const SDL_GPUTextureFormat rgba16f = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
-    if (opts.reduced_enabled) {
-        if (!entry.reduced || entry.reduced_width != traced_w || entry.reduced_height != traced_h) {
-            entry.reduced =
-                make_2d_texture(ssr.device, rgba16f,
-                                SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
-                                traced_w, traced_h, 1u, "SDL_CreateGPUTexture SSR reduced");
-            entry.reduced_width = traced_w;
-            entry.reduced_height = traced_h;
-        }
-    } else {
-        entry.reduced.reset();
-        entry.reduced_width = entry.reduced_height = 0;
-    }
+    const SsrEnvironment environment = ssr_environment(task);
+    const upstream::SsrFrame frame =
+        ssr_frame(engine, task, width, height, source_mips, environment);
+    const std::uint32_t traced_w = frame.traced_width;
+    const std::uint32_t traced_h = frame.traced_height;
+    const SdlSsrResolveBuffers* const blurred =
+        ensure_ssr_targets(ssr, entry, opts, traced_w, traced_h);
 
     SDL_GPUTexture* env_tex = nullptr;
-    float env_scale = 0.0f;
-    float env_offset = 0.0f;
-    bool has_env = false;
-    if (opts.environment_cube.value != invalid_handle) {
-        const SdlCubeEntry& cube = ensure_cube_texture(ssr, engine, opts.environment_cube);
-        env_tex = cube.texture.get();
-        env_scale = kPrefilterLodGenerationScale;
-        env_offset = 0.0f;
-        has_env = true;
-    } else if (opts.use_scene_environment && state.environment) {
-        env_tex = state.environment;
-        env_scale = static_cast<float>(
-            task.source_scene ? task.source_scene->environment.lod_generation_scale : 0.8f);
-        env_offset = 0.0f;
-        has_env = true;
-    } else {
+    if (environment == SsrEnvironment::cube)
+        env_tex = ensure_cube_texture(ssr, engine, opts.environment_cube).texture.get();
+    else if (environment == SsrEnvironment::scene)
+        env_tex = state.environments.of(*task.source_scene).cube;
+    else
         env_tex = ensure_empty_cube(ssr);
-    }
 
+    const SDL_GPUTextureFormat rgba16f = ssr_target_format;
     const bool mipmapped = source_mips > 1u;
-    const auto uniforms = pack_ssr_uniforms(engine, opts, width, height, traced_w, traced_h,
-                                            mipmapped, source_mips, env_scale, env_offset, has_env);
-
-    const bool blur = opts.roughness_blur > 0.0 && opts.max_roughness > 0.0;
+    const auto uniforms = pack_ssr_uniforms(opts, frame);
     SDL_GPUTexture* trace_target = opts.reduced_enabled ? entry.reduced.get() : output.color;
 
     auto resolve_trace_binding = [&](std::string_view name) -> SDL_GPUTextureSamplerBinding {
@@ -998,13 +967,8 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
         throw std::runtime_error("Unexpected SSR trace texture slot: " + std::string(name));
     };
 
-    if (!blur) {
-        entry.resolve.reset();
-        if (!ssr.ssr_trace) {
-            ssr.ssr_trace = build_ssr_program(ssr.device, "ssr-trace.vert", "ssr-trace.frag",
-                                              std::span(&rgba16f, 1),
-                                              "SDL_CreateGPUGraphicsPipeline SSR trace");
-        }
+    if (!blurred) {
+        const SdlSsrProgram& trace = ensure_ssr_program(ssr, ssr_trace_program);
         SDL_PushGPUFragmentUniformData(command, 0, uniforms.data(),
                                        static_cast<Uint32>(uniforms.size() * sizeof(float)));
         SDL_GPUColorTargetInfo color{};
@@ -1015,71 +979,31 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
         SdlRenderPass pass{SDL_BeginGPURenderPass(command, &color, 1, nullptr)};
         if (!pass)
             gpu_error("SDL_BeginGPURenderPass SSR trace");
-        SDL_BindGPUGraphicsPipeline(pass, ssr.ssr_trace->pipeline.get());
-        bind_named_fragment_samplers(pass, ssr.ssr_trace->fragment_slots, resolve_trace_binding);
+        SDL_BindGPUGraphicsPipeline(pass, trace.pipeline.get());
+        bind_named_fragment_samplers(pass, trace.fragment_slots, resolve_trace_binding);
         count_gpu_draw(SDL_DrawGPUPrimitives, pass, 3, 1, 0, 0);
         pass.end();
     } else {
-        const std::uint32_t mips = ssr_mip_level_count(traced_w, traced_h);
-        if (!entry.resolve || entry.resolve->width != traced_w ||
-            entry.resolve->height != traced_h) {
-            SdlSsrResolveBuffers res;
-            res.width = traced_w;
-            res.height = traced_h;
-            res.mip_count = mips;
-            const SDL_GPUTextureUsageFlags rw_usage =
-                SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
-            res.raw = make_2d_texture(ssr.device, rgba16f, rw_usage, traced_w, traced_h, mips,
-                                      "SDL_CreateGPUTexture SSR raw");
-            res.lobe = make_2d_texture(ssr.device, rgba16f, rw_usage, traced_w, traced_h, 1u,
-                                       "SDL_CreateGPUTexture SSR lobe");
-            res.spread = make_2d_texture(ssr.device, rgba16f, rw_usage, traced_w, traced_h, mips,
-                                         "SDL_CreateGPUTexture SSR spread");
-            for (std::uint32_t mip = 1; mip < mips; ++mip) {
-                const std::uint32_t mw = (std::max)(1u, traced_w >> mip);
-                const std::uint32_t mh = (std::max)(1u, traced_h >> mip);
-                res.raw_scratch.push_back(make_2d_texture(ssr.device, rgba16f, rw_usage, mw, mh, 1u,
-                                                          "SDL_CreateGPUTexture SSR raw scratch"));
-                res.spread_scratch.push_back(
-                    make_2d_texture(ssr.device, rgba16f, rw_usage, mw, mh, 1u,
-                                    "SDL_CreateGPUTexture SSR spread scratch"));
-            }
-            entry.resolve = std::move(res);
-        }
-        if (!ssr.ssr_resolve) {
-            const std::array<SDL_GPUTextureFormat, 3> fmts{rgba16f, rgba16f, rgba16f};
-            ssr.ssr_resolve = build_ssr_program(ssr.device, "ssr-trace.vert", "ssr-resolve.frag",
-                                                fmts, "SDL_CreateGPUGraphicsPipeline SSR resolve");
-        }
-        if (!ssr.tent_pair) {
-            const std::array<SDL_GPUTextureFormat, 2> fmts{rgba16f, rgba16f};
-            ssr.tent_pair =
-                build_ssr_program(ssr.device, "tent-mipmap.vert", "tent-mipmap-pair.frag", fmts,
-                                  "SDL_CreateGPUGraphicsPipeline tent mipmap pair");
-        }
-        const SdlSsrProgram& tent_pair_program = *ssr.tent_pair;
-        if (!ssr.ssr_filter) {
-            ssr.ssr_filter = build_ssr_program(ssr.device, "ssr-filter.vert", "ssr-filter.frag",
-                                               std::span(&rgba16f, 1),
-                                               "SDL_CreateGPUGraphicsPipeline SSR filter");
-        }
+        const SdlSsrProgram& resolve = ensure_ssr_program(ssr, ssr_resolve_program);
+        const SdlSsrProgram& tent_pair = ensure_ssr_program(ssr, tent_pair_program);
+        const SdlSsrProgram& filter = ensure_ssr_program(ssr, ssr_filter_program);
 
         // Pass 1: 3-MRT resolve (raw, lobe cleared to (-1,0,0,0), spread).
         {
             SDL_PushGPUFragmentUniformData(command, 0, uniforms.data(),
                                            static_cast<Uint32>(uniforms.size() * sizeof(float)));
             std::array<SDL_GPUColorTargetInfo, 3> colors{};
-            colors[0].texture = entry.resolve->raw.get();
+            colors[0].texture = blurred->raw.get();
             colors[0].mip_level = 0;
             colors[0].load_op = SDL_GPU_LOADOP_DONT_CARE;
             colors[0].clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
             colors[0].store_op = SDL_GPU_STOREOP_STORE;
-            colors[1].texture = entry.resolve->lobe.get();
+            colors[1].texture = blurred->lobe.get();
             colors[1].mip_level = 0;
             colors[1].load_op = SDL_GPU_LOADOP_DONT_CARE;
             colors[1].clear_color = SDL_FColor{-1.0f, 0.0f, 0.0f, 0.0f};
             colors[1].store_op = SDL_GPU_STOREOP_STORE;
-            colors[2].texture = entry.resolve->spread.get();
+            colors[2].texture = blurred->spread.get();
             colors[2].mip_level = 0;
             colors[2].load_op = SDL_GPU_LOADOP_DONT_CARE;
             colors[2].clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
@@ -1087,9 +1011,8 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
             SdlRenderPass pass{SDL_BeginGPURenderPass(command, colors.data(), 3, nullptr)};
             if (!pass)
                 gpu_error("SDL_BeginGPURenderPass SSR resolve");
-            SDL_BindGPUGraphicsPipeline(pass, ssr.ssr_resolve->pipeline.get());
-            bind_named_fragment_samplers(pass, ssr.ssr_resolve->fragment_slots,
-                                         resolve_trace_binding);
+            SDL_BindGPUGraphicsPipeline(pass, resolve.pipeline.get());
+            bind_named_fragment_samplers(pass, resolve.fragment_slots, resolve_trace_binding);
             count_gpu_draw(SDL_DrawGPUPrimitives, pass, 3, 1, 0, 0);
             pass.end();
         }
@@ -1098,18 +1021,17 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
         // reading directly from target mip 0 (clamped to max_lod = 0) and mip
         // k >= 2 reading from scratch[k - 2] into scratch[k - 1], then upload
         // all generated mips in one batched copy pass.
-        for (std::uint32_t mip = 1; mip < entry.resolve->mip_count; ++mip) {
+        for (std::uint32_t mip = 1; mip < blurred->mip_count; ++mip) {
             const bool via_2x2 = avoid_1x1_mip(traced_w, traced_h, mip);
             SDL_GPUTexture* scratch_raw = via_2x2 ? ssr.ensure_2x2_scratch(rgba16f, 0) : nullptr;
             SDL_GPUTexture* scratch_spread = via_2x2 ? ssr.ensure_2x2_scratch(rgba16f, 1) : nullptr;
             std::array<SDL_GPUColorTargetInfo, 2> colors{};
-            colors[0].texture = via_2x2 ? scratch_raw : entry.resolve->raw_scratch[mip - 1u].get();
+            colors[0].texture = via_2x2 ? scratch_raw : blurred->raw_scratch[mip - 1u].get();
             colors[0].mip_level = 0;
             colors[0].load_op = via_2x2 ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_DONT_CARE;
             colors[0].clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
             colors[0].store_op = SDL_GPU_STOREOP_STORE;
-            colors[1].texture =
-                via_2x2 ? scratch_spread : entry.resolve->spread_scratch[mip - 1u].get();
+            colors[1].texture = via_2x2 ? scratch_spread : blurred->spread_scratch[mip - 1u].get();
             colors[1].mip_level = 0;
             colors[1].load_op = via_2x2 ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_DONT_CARE;
             colors[1].clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
@@ -1121,16 +1043,15 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
                 const SDL_GPUViewport viewport{0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
                 SDL_SetGPUViewport(pass, &viewport);
             }
-            SDL_BindGPUGraphicsPipeline(pass, tent_pair_program.pipeline.get());
+            SDL_BindGPUGraphicsPipeline(pass, tent_pair.pipeline.get());
             SDL_GPUTexture* const src_raw =
-                mip == 1u ? entry.resolve->raw.get() : entry.resolve->raw_scratch[mip - 2u].get();
-            SDL_GPUTexture* const src_spread = mip == 1u
-                                                   ? entry.resolve->spread.get()
-                                                   : entry.resolve->spread_scratch[mip - 2u].get();
+                mip == 1u ? blurred->raw.get() : blurred->raw_scratch[mip - 2u].get();
+            SDL_GPUTexture* const src_spread =
+                mip == 1u ? blurred->spread.get() : blurred->spread_scratch[mip - 2u].get();
             SDL_GPUSampler* const src_sampler =
                 mip == 1u ? ssr.bilinear_mip0_sampler.get() : ssr.bilinear_sampler.get();
             bind_named_fragment_samplers(
-                pass, tent_pair_program.fragment_slots,
+                pass, tent_pair.fragment_slots,
                 [&](std::string_view name) -> SDL_GPUTextureSamplerBinding {
                     if (name == "t")
                         return {src_raw, src_sampler};
@@ -1141,26 +1062,24 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
             count_gpu_draw(SDL_DrawGPUPrimitives, pass, 3, 1, 0, 0);
             pass.end();
         }
-        if (entry.resolve->mip_count > 1u) {
+        if (blurred->mip_count > 1u) {
             SdlCopyPass copy{SDL_BeginGPUCopyPass(command)};
             if (!copy)
                 gpu_error("SDL_BeginGPUCopyPass SSR tent pair upload");
-            for (std::uint32_t mip = 1; mip < entry.resolve->mip_count; ++mip) {
+            for (std::uint32_t mip = 1; mip < blurred->mip_count; ++mip) {
                 const std::uint32_t mw = (std::max)(1u, traced_w >> mip);
                 const std::uint32_t mh = (std::max)(1u, traced_h >> mip);
                 const bool via_2x2 = avoid_1x1_mip(traced_w, traced_h, mip);
-                SDL_GPUTexture* const src_raw = via_2x2
-                                                    ? ssr.ensure_2x2_scratch(rgba16f, 0)
-                                                    : entry.resolve->raw_scratch[mip - 1u].get();
-                SDL_GPUTexture* const src_spread =
-                    via_2x2 ? ssr.ensure_2x2_scratch(rgba16f, 1)
-                            : entry.resolve->spread_scratch[mip - 1u].get();
+                SDL_GPUTexture* const src_raw = via_2x2 ? ssr.ensure_2x2_scratch(rgba16f, 0)
+                                                        : blurred->raw_scratch[mip - 1u].get();
+                SDL_GPUTexture* const src_spread = via_2x2
+                                                       ? ssr.ensure_2x2_scratch(rgba16f, 1)
+                                                       : blurred->spread_scratch[mip - 1u].get();
                 const SDL_GPUTextureLocation raw_src{src_raw, 0, 0, 0, 0, 0};
-                const SDL_GPUTextureLocation raw_dst{entry.resolve->raw.get(), mip, 0, 0, 0, 0};
+                const SDL_GPUTextureLocation raw_dst{blurred->raw.get(), mip, 0, 0, 0, 0};
                 SDL_CopyGPUTextureToTexture(copy, &raw_src, &raw_dst, mw, mh, 1, false);
                 const SDL_GPUTextureLocation spread_src{src_spread, 0, 0, 0, 0, 0};
-                const SDL_GPUTextureLocation spread_dst{
-                    entry.resolve->spread.get(), mip, 0, 0, 0, 0};
+                const SDL_GPUTextureLocation spread_dst{blurred->spread.get(), mip, 0, 0, 0, 0};
                 SDL_CopyGPUTextureToTexture(copy, &spread_src, &spread_dst, mw, mh, 1, false);
             }
             copy.end();
@@ -1178,24 +1097,24 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
             SdlRenderPass pass{SDL_BeginGPURenderPass(command, &color, 1, nullptr)};
             if (!pass)
                 gpu_error("SDL_BeginGPURenderPass SSR filter");
-            SDL_BindGPUGraphicsPipeline(pass, ssr.ssr_filter->pipeline.get());
+            SDL_BindGPUGraphicsPipeline(pass, filter.pipeline.get());
             bind_named_fragment_samplers(
-                pass, ssr.ssr_filter->fragment_slots,
+                pass, filter.fragment_slots,
                 [&](std::string_view name) -> SDL_GPUTextureSamplerBinding {
                     if (name == "ssrDepth")
                         return {pyramid.source_depth, ssr.nearest_sampler.get()};
                     if (name == "ssrNormals")
                         return {normal_tex, ssr.nearest_sampler.get()};
                     if (name == "ssrRaw")
-                        return {entry.resolve->raw.get(), ssr.trilinear_sampler.get()};
+                        return {blurred->raw.get(), ssr.trilinear_sampler.get()};
                     if (name == "ssrLobe")
-                        return {entry.resolve->lobe.get(), ssr.nearest_sampler.get()};
+                        return {blurred->lobe.get(), ssr.nearest_sampler.get()};
                     if (name == "ssrReflectivity")
                         return {reflectivity_tex, ssr.nearest_sampler.get()};
                     if (name == "ssrEnvironment")
                         return {env_tex, ssr.trilinear_sampler.get()};
                     if (name == "ssrSpread")
-                        return {entry.resolve->spread.get(), ssr.trilinear_sampler.get()};
+                        return {blurred->spread.get(), ssr.trilinear_sampler.get()};
                     throw std::runtime_error("Unexpected SSR filter slot: " + std::string(name));
                 });
             count_gpu_draw(SDL_DrawGPUPrimitives, pass, 3, 1, 0, 0);
@@ -1204,11 +1123,7 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
     }
 
     if (opts.reduced_enabled) {
-        if (!ssr.ssr_upsample) {
-            ssr.ssr_upsample = build_ssr_program(ssr.device, "ssr-upsample.vert",
-                                                 "ssr-upsample.frag", std::span(&rgba16f, 1),
-                                                 "SDL_CreateGPUGraphicsPipeline SSR upsample");
-        }
+        const SdlSsrProgram& upsample = ensure_ssr_program(ssr, ssr_upsample_program);
         SDL_PushGPUFragmentUniformData(command, 0, uniforms.data(),
                                        static_cast<Uint32>(uniforms.size() * sizeof(float)));
         SDL_GPUColorTargetInfo color{};
@@ -1219,9 +1134,9 @@ void record_ssr_task(GpuState& state, Engine& engine, TaskHandle handle,
         SdlRenderPass pass{SDL_BeginGPURenderPass(command, &color, 1, nullptr)};
         if (!pass)
             gpu_error("SDL_BeginGPURenderPass SSR upsample");
-        SDL_BindGPUGraphicsPipeline(pass, ssr.ssr_upsample->pipeline.get());
+        SDL_BindGPUGraphicsPipeline(pass, upsample.pipeline.get());
         bind_named_fragment_samplers(
-            pass, ssr.ssr_upsample->fragment_slots,
+            pass, upsample.fragment_slots,
             [&](std::string_view name) -> SDL_GPUTextureSamplerBinding {
                 if (name == "ssrDepth")
                     return {pyramid.source_depth, ssr.nearest_sampler.get()};
@@ -1251,16 +1166,10 @@ void record_ssr_composite_task(GpuState& state, Engine& engine, TaskHandle handl
     const SsrCompositeTaskOptions& opts = task.ssr_composite;
     const FrameTaskRecord& ssr_task = handle_at(engine.frame_tasks, opts.reflections_task);
     GpuSsrState& ssr = ensure_ssr_state(state);
-    const SDL_GPUTextureFormat rgba16f = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
-    if (!ssr.ssr_composite) {
-        ssr.ssr_composite = build_ssr_program(ssr.device, "ssr-composite.vert",
-                                              "ssr-composite.frag", std::span(&rgba16f, 1),
-                                              "SDL_CreateGPUGraphicsPipeline SSR composite");
-    }
-    const bool has_env = ssr_task.ssr.environment_cube.value != invalid_handle ||
-                         (ssr_task.ssr.use_scene_environment && state.environment != nullptr);
-    const auto uniforms =
-        pack_ssr_composite_uniforms(engine, opts, ssr_task.ssr, width, height, has_env);
+    const SdlSsrProgram& composite = ensure_ssr_program(ssr, ssr_composite_program);
+    const auto uniforms = pack_ssr_composite_uniforms(
+        opts, ssr_task.ssr,
+        ssr_frame(engine, ssr_task, width, height, 1u, ssr_environment(ssr_task)));
     SDL_PushGPUFragmentUniformData(command, 0, uniforms.data(),
                                    static_cast<Uint32>(uniforms.size() * sizeof(float)));
     const GpuRenderTarget& output = pal::resolve_gpu_target(
@@ -1273,22 +1182,21 @@ void record_ssr_composite_task(GpuState& state, Engine& engine, TaskHandle handl
     SdlRenderPass pass{SDL_BeginGPURenderPass(command, &color, 1, nullptr)};
     if (!pass)
         gpu_error("SDL_BeginGPURenderPass SSR composite");
-    SDL_BindGPUGraphicsPipeline(pass, ssr.ssr_composite->pipeline.get());
-    bind_named_fragment_samplers(pass, ssr.ssr_composite->fragment_slots,
-                                 [&](std::string_view name) -> SDL_GPUTextureSamplerBinding {
-                                     if (name == "compositeColor")
-                                         return {color_tex, ssr.nearest_sampler.get()};
-                                     if (name == "compositeSpecular")
-                                         return {specular_tex, ssr.nearest_sampler.get()};
-                                     if (name == "compositeNormals")
-                                         return {normal_tex, ssr.nearest_sampler.get()};
-                                     if (name == "compositeReflectivity")
-                                         return {reflectivity_tex, ssr.nearest_sampler.get()};
-                                     if (name == "compositeReflections")
-                                         return {reflection_tex, ssr.nearest_sampler.get()};
-                                     throw std::runtime_error("Unexpected SSR composite slot: " +
-                                                              std::string(name));
-                                 });
+    SDL_BindGPUGraphicsPipeline(pass, composite.pipeline.get());
+    bind_named_fragment_samplers(
+        pass, composite.fragment_slots, [&](std::string_view name) -> SDL_GPUTextureSamplerBinding {
+            if (name == "compositeColor")
+                return {color_tex, ssr.nearest_sampler.get()};
+            if (name == "compositeSpecular")
+                return {specular_tex, ssr.nearest_sampler.get()};
+            if (name == "compositeNormals")
+                return {normal_tex, ssr.nearest_sampler.get()};
+            if (name == "compositeReflectivity")
+                return {reflectivity_tex, ssr.nearest_sampler.get()};
+            if (name == "compositeReflections")
+                return {reflection_tex, ssr.nearest_sampler.get()};
+            throw std::runtime_error("Unexpected SSR composite slot: " + std::string(name));
+        });
     count_gpu_draw(SDL_DrawGPUPrimitives, pass, 3, 1, 0, 0);
     pass.end();
 }
@@ -1313,32 +1221,12 @@ void record_generate_mipmaps_task(GpuState& state, Engine& engine, TaskHandle ha
     const SDL_GPUTextureFormat fmt = target.color_format;
     auto tent_it = ssr.tent_single_by_format.find(static_cast<int>(fmt));
     if (tent_it == ssr.tent_single_by_format.end()) {
-        tent_it = ssr.tent_single_by_format
-                      .emplace(static_cast<int>(fmt),
-                               build_ssr_program(ssr.device, "tent-mipmap.vert", "tent-mipmap.frag",
-                                                 std::span(&fmt, 1),
-                                                 "SDL_CreateGPUGraphicsPipeline tent mipmap"))
-                      .first;
+        tent_it =
+            ssr.tent_single_by_format.emplace(static_cast<int>(fmt), build_tent_program(ssr, fmt))
+                .first;
     }
     SDL_GPUGraphicsPipeline* const tent_single_pipeline = tent_it->second.pipeline.get();
-    if (ssr.gen_mip_entries.size() <= handle.value)
-        ssr.gen_mip_entries.resize(handle.value + 1u);
-    auto& gm = ssr.gen_mip_entries[handle.value];
-    if (gm.width != target.width || gm.height != target.height || gm.format != fmt ||
-        gm.scratch.size() != mips - 1u) {
-        gm.scratch.clear();
-        gm.scratch.reserve(mips - 1u);
-        for (std::uint32_t mip = 1; mip < mips; ++mip) {
-            const std::uint32_t mw = (std::max)(1u, target.width >> mip);
-            const std::uint32_t mh = (std::max)(1u, target.height >> mip);
-            gm.scratch.push_back(make_2d_texture(
-                ssr.device, fmt, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
-                mw, mh, 1u, "SDL_CreateGPUTexture gen mipmap scratch"));
-        }
-        gm.width = target.width;
-        gm.height = target.height;
-        gm.format = fmt;
-    }
+    const GpuSsrState::SdlGenMipEntry& gm = ensure_mipmap_scratch(ssr, handle.value, target);
     for (std::uint32_t mip = 1; mip < mips; ++mip) {
         const bool via_2x2 = avoid_1x1_mip(target.width, target.height, mip);
         SDL_GPUTexture* scratch_out = via_2x2 ? ssr.ensure_2x2_scratch(fmt, 0) : nullptr;

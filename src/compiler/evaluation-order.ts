@@ -1,5 +1,4 @@
 import ts from "typescript";
-import { LIBRARY_CALL_FACTS } from "./library-call-facts.js";
 import { forEachAnalysisNode } from "./analysis-walk.js";
 import { mathMemberAccess, mathMemberIsImpure } from "./math-intrinsics.js";
 import {
@@ -30,9 +29,9 @@ import { constInitializer, documentLookupCallId } from "./browser-erasure.js";
 import {
     CompilerSymbols,
     declaredInDefaultLibrary,
-    declaredInDomLibrary,
     declarationOrigin,
     declaredSymbol,
+    libraryCallName,
     libraryGlobal,
     libraryName,
     libraryStaticMember,
@@ -44,21 +43,24 @@ import {
     namedMember,
     accessedPropertySymbol,
 } from "./symbols.js";
-import { collectionViews } from "./program-observations.js";
-import { foldNumericBinary } from "../lowering/pinned-operators.js";
-import { numberFormatOf } from "./number-intrinsics.js";
+import { collectionViews } from "./collection-views.js";
+import {
+    TO_JSON_METHODS,
+    TO_PRIMITIVE_METHODS,
+    conversionMethods,
+    convertedOperands,
+    mayHoldProgramObject,
+} from "./conversions.js";
+import { LIBRARY_CALL_FACTS } from "./library-call-facts.js";
 import { isRebound } from "./binding-rebinds.js";
 import {
     evaluationContainer,
     unwrapExpression,
-    rootExpression,
     writeSites,
-    isSuspensionPoint,
     isMemberAccess,
     isValueReference,
     objectLiteralMembers,
     outermostWrapper,
-    wrappedParent,
     encloses,
 } from "./syntax.js";
 import {
@@ -66,7 +68,6 @@ import {
     isTypeReference,
     PRIMITIVE_KINDS,
     typeCanCarryReference,
-    valueKinds,
     valueKindOf,
     callSignatures,
     unionMembers,
@@ -97,7 +98,8 @@ import {
  * A library is seen through what it is handed and returns: it reads its
  * receiver and the objects it is handed, writes its receiver through a
  * mutating method and the argument it fills (`Object.assign`), runs the
- * callbacks it is handed, and a page method changes the page unless it
+ * callbacks it is handed and the program's methods that make a primitive or
+ * JSON of its objects (`conversions.ts`), and a page method changes the page unless it
  * only reads or creates nodes. Two things only the operand question sees:
  * the engine's own code, read from the pin's bodies behind its typing
  * (`engine-bodies.ts`), the engine's module state counting as object state,
@@ -360,14 +362,27 @@ interface DirectAccess extends Access {
     /** It awaits: any other job may run before it resumes. */
     suspends: boolean;
     /**
-     * What library code does that only its result shows: the engine's own
-     * code from its pinned bodies, an asynchronous operation's work.
+     * What library code does that only its result shows, which only the
+     * operand question reads: an asynchronous operation's work, and the
+     * engine's own code from its pinned bodies once `engineCalls` is read.
      */
     readonly library: Access;
+    /** The engine's calls whose pinned bodies are still to be read into `library`. */
+    readonly engineCalls: EngineCall[];
+    /** What records the arguments engine calls write, which their pinned bodies tell, until it is run. */
+    readonly engineWrites: (() => void)[];
 }
 
-/** The question an access answers: evaluating operands, or the order JavaScript defers code in. */
-type View = "operands" | "order";
+/** A call that may run the engine's own code. */
+type EngineCall =
+    ts.CallExpression | ts.NewExpression | ts.TaggedTemplateExpression;
+
+/**
+ * The question an access answers: evaluating operands, the order JavaScript
+ * defers code in, or which variables of the program it touches, which no
+ * code of the engine's does itself.
+ */
+type View = "operands" | "order" | "variables";
 
 /** Record program code the analysis cannot follow. */
 function cannotFollow(access: DirectAccess): void {
@@ -377,37 +392,6 @@ function cannotFollow(access: DirectAccess): void {
 
 /** Code a call runs: a function body, or a class field's initializer. */
 type Unit = ts.FunctionLikeDeclaration | ts.PropertyDeclaration;
-
-/**
- * What `hasModuleEffects` counts: abrupt completion too (`abrupt`), or only
- * work an evaluation that completes may do (`completing`).
- */
-export type ModuleEffectMode = "abrupt" | "completing";
-
-/** The library's error constructors: one a `throw` constructs is only its value. */
-const LIBRARY_ERRORS: ReadonlySet<string> = new Set([
-    "Error",
-    "AggregateError",
-    "EvalError",
-    "RangeError",
-    "ReferenceError",
-    "SyntaxError",
-    "TypeError",
-    "URIError",
-]);
-
-/** Whether a construction is the value a `throw` throws, of a library error. */
-function thrownLibraryError(
-    checker: ts.TypeChecker,
-    construction: ts.CallExpression | ts.NewExpression,
-): boolean {
-    const name = libraryGlobal(checker, construction.expression);
-    return (
-        name !== undefined &&
-        LIBRARY_ERRORS.has(name) &&
-        ts.isThrowStatement(wrappedParent(construction))
-    );
-}
 
 function isUnit(node: ts.Node): node is ts.FunctionLikeDeclaration {
     return (
@@ -489,14 +473,6 @@ function merge(into: Storage, from: Storage): void {
 function mergeAccess(into: Access, from: Access): void {
     merge(into.reads, from.reads);
     merge(into.writes, from.writes);
-}
-
-/** What one body's own work touches, as `view` sees it. */
-function mergeDirect(into: Access, direct: DirectAccess, view: View): void {
-    mergeAccess(into, direct);
-    if (view === "order") return;
-    mergeAccess(into, direct.library);
-    if (direct.suspends) touchEverything(into);
 }
 
 /** Whether the later operand's evaluation must not overtake the earlier one's. */
@@ -982,24 +958,19 @@ const programOrders = new WeakMap<ts.TypeChecker, EvaluationOrder>();
 export class EvaluationOrder {
     /** A cache of one unit's own accesses, from its source alone. */
     private readonly direct = new Map<Unit, DirectAccess>();
-    /** A cache of one unit's reachable accesses, from source alone. */
-    private readonly summaries = new Map<Unit, Access>();
-    /** `summaries` as the order question sees them, from source alone. */
-    private readonly orderSummaries = new Map<Unit, Access>();
-    /** A cache of one region's footprint, from source alone. */
-    private readonly regions = new WeakMap<ts.Node, Access>();
+    /** A cache of one unit's reachable accesses by the question, from source alone. */
+    private readonly summaries = {
+        operands: new Map<Unit, Access>(),
+        order: new Map<Unit, Access>(),
+        variables: new Map<Unit, Access>(),
+    } satisfies Record<View, Map<Unit, Access>>;
+    /** A cache of one region's footprint by the question, from source alone. */
+    private readonly regions = {
+        order: new WeakMap<ts.Node, Access>(),
+        variables: new WeakMap<ts.Node, Access>(),
+    };
     /** A cache of one node's reachable accesses, from source alone. */
     private readonly accesses = new WeakMap<ts.Node, Access>();
-    /** Module effects depend only on checked source bodies, one map per `ModuleEffectMode`. */
-    private readonly moduleEffects = {
-        abrupt: new WeakMap<ts.Node, boolean>(),
-        completing: new WeakMap<ts.Node, boolean>(),
-    };
-    /** Different initializers share the effects of their checked callees, one map per `ModuleEffectMode`. */
-    private readonly moduleUnitEffects = {
-        abrupt: new WeakMap<Unit, boolean>(),
-        completing: new WeakMap<Unit, boolean>(),
-    };
     /** The library's `any[]` (`mayHoldArray`), null without one. */
     private anyArray: ts.Type | null | undefined;
 
@@ -1048,381 +1019,13 @@ export class EvaluationOrder {
         return pins;
     }
 
-    /**
-     * Whether evaluating `node` again later could give another value or
-     * repeat an effect: it reads storage some code writes, or writes
-     * storage itself.
-     */
-    public touchesStorage(node: ts.Node): boolean {
-        const access = this.access(node);
-        return touchesAnything(access.reads) || touchesAnything(access.writes);
-    }
-
-    /**
-     * Work which cannot stay in a generation-only module: host observations,
-     * unknown calls and abrupt completion. Writes to source-owned storage are
-     * deliberately separate; the module planner tracks their observed owners.
-     * With `completing`, a `throw` and the library error it constructs
-     * (`throw new Error(...)`) are not such work: an evaluation generation
-     * runs in place of the run time's either completes as the run time's
-     * would, or refuses.
-     */
-    public hasModuleEffects(
-        node: ts.Node,
-        mode: ModuleEffectMode = "abrupt",
-    ): boolean {
-        const nodeCache = this.moduleEffects[mode];
-        const unitCache = this.moduleUnitEffects[mode];
-        const known = nodeCache.get(node);
-        if (known !== undefined) return known;
-        const active = new Set<Unit>();
-        const visitUnit = (unit: Unit): boolean => {
-            const known = unitCache.get(unit);
-            if (known !== undefined) return known;
-            // A reachable cycle remains conservative even without host effects.
-            if (active.has(unit)) return true;
-            active.add(unit);
-            try {
-                const result = visit(unitRoots(unit), unit);
-                unitCache.set(unit, result);
-                return result;
-            } finally {
-                active.delete(unit);
-            }
-        };
-        const visit = (roots: readonly ts.Node[], unit?: Unit): boolean => {
-            let effects = false;
-            for (const root of roots) {
-                forEachAnalysisNode(
-                    root,
-                    (current) => {
-                        if (effects) return "skip";
-                        if (
-                            (ts.isThrowStatement(current) &&
-                                mode === "abrupt") ||
-                            isSuspensionPoint(current, { yield: true }) ||
-                            ts.isTaggedTemplateExpression(current) ||
-                            ts.isWhileStatement(current) ||
-                            ts.isDoStatement(current) ||
-                            ts.isForStatement(current)
-                        ) {
-                            effects = true;
-                            return "skip";
-                        }
-                        if (
-                            ts.isCallExpression(current) ||
-                            ts.isNewExpression(current)
-                        ) {
-                            const callees = this.callUnits(current);
-                            if (
-                                !callees ||
-                                (callees === "library" &&
-                                    !this.moduleLocalLibraryCall(
-                                        current,
-                                        mode,
-                                    ) &&
-                                    !(
-                                        mode === "completing" &&
-                                        thrownLibraryError(
-                                            this.checker,
-                                            current,
-                                        )
-                                    ))
-                            )
-                                effects = true;
-                        } else if (
-                            ts.isPropertyAccessExpression(current) ||
-                            ts.isElementAccessExpression(current)
-                        ) {
-                            const symbol = resolvedSymbol(
-                                this.checker,
-                                current,
-                            );
-                            const root = libraryGlobal(
-                                this.checker,
-                                rootExpression(current),
-                            );
-                            effects =
-                                declaredInDomLibrary(symbol) ||
-                                declaredInDomLibrary(
-                                    this.checker
-                                        .getTypeAtLocation(current.expression)
-                                        .getSymbol(),
-                                ) ||
-                                memberAccessors(this.checker, current, "get")
-                                    .length > 0 ||
-                                root === "globalThis" ||
-                                root === "window" ||
-                                root === "self";
-                        }
-                    },
-                    { functions: "skip", types: "skip", names: "references" },
-                );
-                if (effects) return true;
-            }
-            // Fresh-local heap facts differ, but module admission reads only
-            // unknown accesses and callees, which are independent of that frame.
-            const direct = unit
-                ? this.directAccess(unit)
-                : this.walk(roots, undefined);
-            const access = emptyAccess();
-            mergeDirect(access, direct, "operands");
-            if (access.reads.any || access.writes.any) return true;
-            for (const callee of direct.callees)
-                if (visitUnit(callee)) return true;
-            return false;
-        };
-        const result = visit([node]);
-        nodeCache.set(node, result);
-        return result;
-    }
-
-    /** Library container work stays local; its callbacks are visited by `walk`. */
-    private moduleLocalLibraryCall(
-        call: ts.CallExpression | ts.NewExpression,
-        mode: ModuleEffectMode,
-    ): boolean {
-        const declaration = calledDeclaration(this.checker, call);
-        if (!declaration || declarationOrigin(declaration) !== "default-lib")
-            return false;
-        if (this.libraryAnswersFromArguments(call)) {
-            const callee = namedMember(
-                this.checker,
-                unwrapExpression(call.expression),
-            );
-            // These conversions can throw for a source-provided precision or
-            // radix even though their answer otherwise depends only on it.
-            // Generation folds a number format only for digits in its range
-            // (`NUMBER_FORMAT_DIGITS`), so an evaluation in place of the run
-            // time's (`completing`) throws none.
-            return !(
-                (call.arguments?.length ?? 0) > 0 &&
-                callee !== undefined &&
-                [
-                    "toFixed",
-                    "toExponential",
-                    "toPrecision",
-                    "toString",
-                ].includes(callee.name) &&
-                !(mode === "completing" && numberFormatOf(callee.name))
-            );
-        }
-        const owner = declaration.parent;
-        if (!ts.isInterfaceDeclaration(owner)) return false;
-        const args = call.arguments ?? [];
-        if (
-            owner.name.text.endsWith("Constructor") &&
-            TYPED_ARRAY_KINDS.has(
-                owner.name.text.slice(0, -"Constructor".length),
-            )
-        ) {
-            if (args.length === 0) return true;
-            if (args.length !== 1) return false;
-            const elements = unwrapExpression(args[0]!);
-            return (
-                ts.isArrayLiteralExpression(elements) &&
-                elements.elements.every(
-                    (element) =>
-                        !ts.isSpreadElement(element) &&
-                        valueKindOf(this.checker.getTypeAtLocation(element)) ===
-                            "number",
-                )
-            );
-        }
-        // `new Array(n)` throws only for a length no array can have.
-        if (owner.name.text === "ArrayConstructor" && args.length <= 1) {
-            if (args.length === 0) return true;
-            const length = literalNumber(args[0]!);
-            return (
-                length !== undefined &&
-                Number.isInteger(length) &&
-                length >= 0 &&
-                length <= 2 ** 32 - 1
-            );
-        }
-        if (
-            owner.name.text === "ObjectConstructor" &&
-            "name" in declaration &&
-            declaration.name &&
-            ts.isIdentifier(declaration.name) &&
-            declaration.name.text === "assign"
-        ) {
-            // Assign reads source getters as well as writing the target. Keep
-            // accessor-bearing or unrepresented sources on the runtime path.
-            return (
-                args.length > 0 &&
-                args.every((argument, index) => {
-                    const type = this.checker.getTypeAtLocation(argument);
-                    return (
-                        !type.isUnion() &&
-                        (type.flags & ts.TypeFlags.Object) !== 0 &&
-                        type.getProperties().length > 0 &&
-                        type
-                            .getProperties()
-                            .every(
-                                (property) =>
-                                    !property.declarations?.some(
-                                        index === 0
-                                            ? ts.isAccessor
-                                            : ts.isGetAccessorDeclaration,
-                                    ),
-                            )
-                    );
-                })
-            );
-        }
-        if (
-            ![
-                "Array",
-                "ReadonlyArray",
-                "ArrayConstructor",
-                "Map",
-                "ReadonlyMap",
-                "MapConstructor",
-                "Set",
-                "ReadonlySet",
-                "SetConstructor",
-                "WeakMap",
-                "WeakMapConstructor",
-                "WeakSet",
-                "WeakSetConstructor",
-            ].includes(owner.name.text)
-        )
-            return false;
-        if (owner.name.text.endsWith("Constructor")) {
-            if (args.length === 0) return true;
-            if (
-                !["MapConstructor", "SetConstructor"].includes(
-                    owner.name.text,
-                ) ||
-                args.length !== 1
-            )
-                return false;
-            const entries = unwrapExpression(args[0]!);
-            return (
-                ts.isArrayLiteralExpression(entries) &&
-                entries.elements.every(
-                    (entry) =>
-                        !ts.isSpreadElement(entry) &&
-                        !ts.isOmittedExpression(entry) &&
-                        (owner.name.text === "SetConstructor" ||
-                            ts.isArrayLiteralExpression(
-                                unwrapExpression(entry),
-                            )),
-                )
-            );
-        }
-        if (owner.name.text.startsWith("Weak")) return false;
-        const callee = namedMember(
-            this.checker,
-            unwrapExpression(call.expression),
-        );
-        if (!callee) return false;
-        const receiver = this.checker.getTypeAtLocation(
-            unwrapExpression(callee.expression),
-        );
-        const receiverKinds = valueKinds(receiver);
-        if (
-            receiverKinds.has("null") ||
-            receiverKinds.has("undefined") ||
-            receiverKinds.has("unknown")
-        )
-            return false;
-        if (
-            ![
-                "push",
-                "pop",
-                "shift",
-                "unshift",
-                "splice",
-                "slice",
-                "concat",
-                "map",
-                "filter",
-                "find",
-                "findIndex",
-                "findLast",
-                "findLastIndex",
-                "some",
-                "every",
-                "forEach",
-                "includes",
-                "indexOf",
-                "lastIndexOf",
-                "join",
-                "reverse",
-                "sort",
-                "toReversed",
-                "toSorted",
-                "fill",
-                "copyWithin",
-                "at",
-                "reduce",
-                "reduceRight",
-                "get",
-                "set",
-                "add",
-                "has",
-                "delete",
-                "clear",
-                "keys",
-                "values",
-                "entries",
-            ].includes(callee.name)
-        )
-            return false;
-        // Reducing an empty sequence without an initial value throws.
-        if (
-            "name" in declaration &&
-            declaration.name &&
-            ts.isIdentifier(declaration.name) &&
-            ["reduce", "reduceRight"].includes(declaration.name.text) &&
-            (call.arguments?.length ?? 0) < 2
-        )
-            return false;
-        return true;
-    }
-
-    /** Whether a library call is one `answersFromArguments` trusts. */
-    private libraryAnswersFromArguments(
-        call: ts.CallExpression | ts.NewExpression,
-    ): boolean {
-        if (ts.isNewExpression(call)) return false;
-        if (
-            call.arguments.some(
-                (argument) =>
-                    callSignatures(
-                        this.checker,
-                        this.checker.getTypeAtLocation(argument),
-                        "exact",
-                    ).length > 0,
-            )
-        )
-            return false;
-        const callee = unwrapExpression(call.expression);
-        if (ts.isIdentifier(callee))
-            return (
-                libraryGlobal(this.checker, callee) !== undefined &&
-                LIBRARY_CALL_FACTS.get(callee.text)?.converts === true
-            );
-        const member = namedMember(this.checker, callee);
-        if (!member) return false;
-        if (libraryGlobal(this.checker, member.expression) === "Math")
-            return !mathMemberIsImpure(member.name);
-        return (
-            this.isPrimitive(member.expression) &&
-            !member.name.startsWith("toLocale") &&
-            member.name !== "localeCompare"
-        );
-    }
-
     /** Everything evaluating `node` touches, the functions it calls included. */
     private access(node: ts.Node): Access {
         const known = this.accesses.get(node);
         if (known) return known;
         const direct = this.walk([node], undefined);
         const access = emptyAccess();
-        mergeDirect(access, direct, "operands");
+        this.mergeDirect(access, direct, "operands");
         direct.callees.forEach((callee) =>
             mergeAccess(access, this.summary(callee)),
         );
@@ -1438,22 +1041,32 @@ export class EvaluationOrder {
      */
     public footprint(parts: readonly CodePart[]): Access {
         const total = emptyAccess();
-        for (const part of parts) mergeAccess(total, this.partFootprint(part));
+        for (const part of parts)
+            mergeAccess(total, this.partFootprint(part, "order"));
         return total;
     }
 
-    private partFootprint(part: CodePart): Access {
+    /** Whether `part` or the functions it runs may write a variable of the program. */
+    public writesVariable(part: CodePart, variable: ts.Symbol): boolean {
+        const { writes } = this.partFootprint(part, "variables");
+        return writes.any || writes.variables.has(variable);
+    }
+
+    private partFootprint(
+        part: CodePart,
+        view: Exclude<View, "operands">,
+    ): Access {
         const region = !part.owner && !part.without;
-        if (region && isUnit(part.node))
-            return this.summary(part.node, "order");
-        const known = region ? this.regions.get(part.node) : undefined;
+        if (region && isUnit(part.node)) return this.summary(part.node, view);
+        const regions = this.regions[view];
+        const known = region ? regions.get(part.node) : undefined;
         if (known) return known;
         const owner = part.owner && isUnit(part.owner) ? part.owner : undefined;
         const direct = this.walk([part.node], owner, part.without);
         const footprint = emptyAccess();
-        mergeDirect(footprint, direct, "order");
+        this.mergeDirect(footprint, direct, view);
         for (const callee of direct.callees)
-            mergeAccess(footprint, this.summary(callee, "order"));
+            mergeAccess(footprint, this.summary(callee, view));
         // The variables of the run `part` belongs to are that run's own.
         if (owner)
             for (const storage of [footprint.reads, footprint.writes])
@@ -1464,7 +1077,7 @@ export class EvaluationOrder {
                     )
                         storage.variables.delete(variable);
                 });
-        if (region) this.regions.set(part.node, footprint);
+        if (region) regions.set(part.node, footprint);
         return footprint;
     }
 
@@ -1523,8 +1136,7 @@ export class EvaluationOrder {
      * closes over.
      */
     private summary(unit: Unit, view: View = "operands"): Access {
-        const cache =
-            view === "operands" ? this.summaries : this.orderSummaries;
+        const cache = this.summaries[view];
         const known = cache.get(unit);
         if (known) return known;
         const summary = emptyAccess();
@@ -1532,7 +1144,7 @@ export class EvaluationOrder {
         const pending: Unit[] = [unit];
         for (let next = pending.pop(); next; next = pending.pop()) {
             const direct = this.directAccess(next);
-            mergeDirect(summary, direct, view);
+            this.mergeDirect(summary, direct, view);
             if (summary.reads.any && summary.writes.any) break;
             direct.callees.forEach((callee) => {
                 if (reached.has(callee)) return;
@@ -1554,6 +1166,18 @@ export class EvaluationOrder {
         }
         cache.set(unit, summary);
         return summary;
+    }
+
+    /** What one body's own work touches, as `view` sees it. */
+    private mergeDirect(into: Access, direct: DirectAccess, view: View): void {
+        if (view !== "variables")
+            for (const record of direct.engineWrites.splice(0)) record();
+        mergeAccess(into, direct);
+        if (view !== "operands") return;
+        for (const call of direct.engineCalls.splice(0))
+            mergeAccess(direct.library, this.engineCode(call));
+        mergeAccess(into, direct.library);
+        if (direct.suspends) touchEverything(into);
     }
 
     private directAccess(unit: Unit): DirectAccess {
@@ -1580,11 +1204,15 @@ export class EvaluationOrder {
             opaque: false,
             suspends: false,
             library: emptyAccess(),
+            engineCalls: [],
+            engineWrites: [],
         };
         const visit = (current: ts.Node): "skip" | void => {
             if (current === without) return "skip";
             for (const site of writeSites(current))
                 this.write(access, site.target, unit);
+            for (const operand of convertedOperands(current))
+                this.converts(access, operand, TO_PRIMITIVE_METHODS);
             if (ts.isAwaitExpression(current)) {
                 access.suspends = true;
             } else if (ts.isTaggedTemplateExpression(current)) {
@@ -1788,6 +1416,55 @@ export class EvaluationOrder {
             : undefined;
     }
 
+    /** Making a primitive, or JSON, of an object of the program runs its methods of those `names`. */
+    private converts(
+        access: DirectAccess,
+        converted: ts.Expression,
+        names: ReadonlySet<string>,
+    ): void {
+        const methods = conversionMethods(this.hierarchy.program).filter(
+            ({ name }) => names.has(name),
+        );
+        if (
+            methods.length === 0 ||
+            !mayHoldProgramObject(
+                this.checker,
+                this.checker.getTypeAtLocation(converted),
+            )
+        )
+            return;
+        for (const { body } of methods)
+            if (body) access.callees.add(body);
+            else cannotFollow(access);
+    }
+
+    /** What a library call makes primitives or JSON of: the arguments of a conversion, or its receiver's elements. */
+    private libraryConverts(
+        access: DirectAccess,
+        call: ts.CallExpression | ts.NewExpression,
+        receiver: ts.Expression | undefined,
+    ): void {
+        const name = libraryCallName(this.checker, call) ?? "";
+        const given = call.arguments ?? [];
+        if (name === "JSON.stringify" || LIBRARY_CALL_FACTS.get(name)?.converts)
+            for (const argument of given)
+                this.converts(
+                    access,
+                    argument,
+                    name === "JSON.stringify"
+                        ? TO_JSON_METHODS
+                        : TO_PRIMITIVE_METHODS,
+                );
+        else if (
+            receiver &&
+            (name === "join" ||
+                TO_PRIMITIVE_METHODS.has(name) ||
+                ((name === "sort" || name === "toSorted") &&
+                    given.length === 0))
+        )
+            this.converts(access, receiver, TO_PRIMITIVE_METHODS);
+    }
+
     /** Record that `access` runs `accessors`, or anything when they cannot be followed. */
     private runs(
         access: DirectAccess,
@@ -1828,7 +1505,7 @@ export class EvaluationOrder {
     ): void {
         const declaration = calledDeclaration(this.checker, node);
         if (declaration && isEngineDeclaration(declaration)) {
-            mergeAccess(access.library, this.engineCode(node));
+            access.engineCalls.push(node);
             return;
         }
         const tag = unwrapExpression(node.tag);
@@ -1848,10 +1525,7 @@ export class EvaluationOrder {
      * bodies cannot follow, otherwise the objects and engine state they
      * read and write. Nothing for a construction, or without the pin.
      */
-    private engineCode(
-        call:
-            ts.CallExpression | ts.NewExpression | ts.TaggedTemplateExpression,
-    ): Access {
+    private engineCode(call: EngineCall): Access {
         const access = emptyAccess();
         if (!this.engine || ts.isNewExpression(call)) return access;
         const declaration = calledDeclaration(this.checker, call);
@@ -1900,8 +1574,7 @@ export class EvaluationOrder {
         const checker = this.checker;
         const declaration = calledDeclaration(checker, call);
         const origin = declaration && declarationOrigin(declaration);
-        if (origin === "babylon")
-            mergeAccess(access.library, this.engineCode(call));
+        if (origin === "babylon") access.engineCalls.push(call);
         const callee = ts.isCallExpression(call)
             ? namedMember(checker, unwrapExpression(call.expression))
             : undefined;
@@ -1924,6 +1597,7 @@ export class EvaluationOrder {
             : undefined;
         if (effect === "runs-code") touchEverything(access);
         const receiver = callee?.expression;
+        this.libraryConverts(access, call, receiver);
         // A library global (`Math`, `document`) is no object a program
         // reads; a lookup of the page reads the element it finds by id, or
         // the whole page.
@@ -1963,13 +1637,15 @@ export class EvaluationOrder {
         }
         if (!ts.isCallExpression(call)) return;
         if (origin === "babylon") {
-            const target = callTarget(checker, call);
-            call.arguments.forEach((argument, index) => {
-                if (
-                    target.kind !== "bodies" ||
-                    engineCallMutatesArgument(checker, call, index, target)
-                )
-                    change(argument);
+            access.engineWrites.push(() => {
+                const target = callTarget(checker, call);
+                call.arguments.forEach((argument, index) => {
+                    if (
+                        target.kind !== "bodies" ||
+                        engineCallMutatesArgument(checker, call, index, target)
+                    )
+                        change(argument);
+                });
             });
             return;
         }
@@ -2222,16 +1898,4 @@ export class EvaluationOrder {
         const file = symbol.valueDeclaration?.getSourceFile();
         return file !== undefined && isRebound(this.checker, [file], symbol);
     }
-}
-
-/** A number literal, or arithmetic over number literals, folded. */
-function literalNumber(expression: ts.Expression): number | undefined {
-    const node = unwrapExpression(expression);
-    if (ts.isNumericLiteral(node)) return Number(node.text);
-    if (!ts.isBinaryExpression(node)) return undefined;
-    const left = literalNumber(node.left);
-    const right = literalNumber(node.right);
-    return left === undefined || right === undefined
-        ? undefined
-        : foldNumericBinary(node.operatorToken.kind, left, right);
 }

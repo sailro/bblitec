@@ -69,23 +69,21 @@ struct SdlGpuWriteDevice {
 };
 ${cppSection(shared, "template <typename Resolve>\ninline void resolve_stage_textures(", "/**\n * The storage sibling")}
 ${cppRecord(source, "struct ShaderStageTextureSlots")}
-${cppRecord(source, "struct StagedShaderVertex")}
 ${state}
 // A render target's current colour texture, and the sampler a written texture.sampler names.
 SDL_GPUTexture* sdl_shader_render_texture(const GpuState&, const Engine&, const RenderTextureRef&) { return texture(77); }
 unsigned sdl_render_texture_sampler(GpuState&, const TextureSamplerState&) { return 55; }
 void ensure_shader_variant_slots(GpuState&, std::uint32_t) {}
-// The scene header declares their default arguments.
-${cppDeclaration(source, "SDL_GPUTextureSamplerBinding shader_material_texture_binding(")}
+// The scene header declares its default arguments.
 ${cppDeclaration(source, "void bind_shader_material_textures(")}
 template <typename SharedTextures>
 ${cppFunction(vertex, "inline SharedTextures*\nfind_shared_shader_material_textures(")}
 template <typename SharedTextures>
 ${cppFunction(vertex, "inline const SharedTextures&\nshader_draw_textures(")}
+${cppFunction(materials, "template <class Stored>\n[[nodiscard]] auto bound_storage_buffer(")}
 ${cppFunction(materials, "inline std::string shader_sampler_unmapped(")}
-${cppFunction(materials, "inline bool shader_slot_binds_per_draw(")}
 ${cppFunction(gpuShared, "std::string shader_sampler_shortfall(")}
-${["SDL_GPUTextureSamplerBinding shader_material_texture_binding(", ...lifted].map((signature) => cppFunction(source, signature)).join("\n")}
+${lifted.map((signature) => cppFunction(source, signature)).join("\n")}
 }
 `;
 }
@@ -280,9 +278,16 @@ int main() {
     source.shader_storage_buffers = {StorageBufferHandle{1}};
     view.shader_storage_buffers = {StorageBufferHandle{0}};
     state.storage_buffers = {{pal::buffer(0)}, {pal::buffer(1)}};
+    engine.storage_buffers.resize(2);
     const auto& info = upstream::shader_variant_info(1);
     assert(pal::shader_storage_buffer(state, engine, view, info, "points") == pal::buffer(1));
     assert(pal::shader_storage_buffer(state, engine, view, info, "extra") == pal::buffer(0));
+    // The slot of a disposed buffer now holds a later one, which the material never named.
+    engine.storage_buffers[1].generation = 1;
+    bool refused = false;
+    try { (void)pal::shader_storage_buffer(state, engine, view, info, "points"); }
+    catch (const std::runtime_error&) { refused = true; }
+    assert(refused);
 }
 `,
         );
@@ -295,10 +300,6 @@ test(
     () => {
         const dawn = sceneBackendSource("dawn");
         const vertex = readFileSync("native/src/pal_gpu_vertex.hpp", "utf8");
-        const materials = readFileSync(
-            "native/src/pal_gpu_materials.hpp",
-            "utf8",
-        );
         runFixture(
             "material-texture-bindings/dawn-views",
             `#include <bblite/runtime.hpp>
@@ -327,7 +328,6 @@ void upload_material_slot_texture(DawnState&, DawnSampledTexture& sampled, const
 }
 template <typename SharedTextures>
 ${cppFunction(vertex, "inline SharedTextures*\nfind_shared_shader_material_textures(")}
-${cppFunction(materials, "inline bool shader_slot_binds_per_draw(")}
 ${cppFunction(dawn, "void upload_shader_material_textures(")}
 ${cppFunction(dawn, "DawnSharedShaderMaterialTextures&\nensure_shader_material_textures(")}
 ${cppFunction(dawn, "void refresh_shader_material_textures(")}

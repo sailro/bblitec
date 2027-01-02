@@ -2,28 +2,19 @@ import { recordMeshMaterial } from "../engine-operations.js";
 import { isPbrMaterialValue } from "./values/model.js";
 import type { SceneManifestRecorder } from "./scene-manifest.js";
 import { writable } from "./writable.js";
-import type { LoweringServices } from "./lowering-services.js";
+import type { ReachServices } from "./reach-services.js";
 type AssignmentValueKind = "color3" | "number";
 
 export interface DirectPropertyAssignment {
     collection: "lights";
     nativeProperty: string;
     valueKind: AssignmentValueKind;
-    supportsCompound: boolean;
-    /** The precision a number takes in its native field: a float unless declared. */
-    scalarPrecision?: "float" | "double";
 }
 
 /**
  * Property writes that store one value into one field of an engine
  * record. They differ only in which record, which field, and how the
- * right-hand side compiles, so they are declared rather than repeated:
- * the ceremony around them (resolving the engine, rejecting a compound
- * assignment where JavaScript semantics need a fresh value) was identical
- * in every copy.
- *
- * `simpleOnly` marks the fields where `+=` has no meaning because the
- * value is a colour or a flag rather than an accumulating number.
+ * right-hand side compiles, so they are declared rather than repeated.
  */
 type RecordFieldAssignment = (
     | {
@@ -57,7 +48,6 @@ type RecordFieldAssignment = (
         | "optional-boolean"
         | "number2";
     scalarPrecision?: "float" | "double";
-    simpleOnly?: boolean;
     /** Stored as the logical inverse of what the source assigns. */
     invert?: boolean;
     feature?: Feature;
@@ -292,7 +282,6 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
         collection: "meshes",
         field: "has_vertex_alpha",
         value: "boolean",
-        simpleOnly: true,
         feature: "mesh:vertex-alpha",
     },
     {
@@ -303,7 +292,6 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
         field: ["standard_uv_offset_x", "standard_uv_offset_y"],
         value: "number2",
         scalarPrecision: "double",
-        simpleOnly: true,
     },
     {
         // Mesh visibility is a live scene-node field in the pin. The native
@@ -314,7 +302,6 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
         collection: "meshes",
         field: "visible",
         value: "optional-boolean",
-        simpleOnly: true,
         feature: "mesh:visible",
     },
     {
@@ -323,8 +310,6 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
         collection: "meshes",
         field: "pickable",
         value: "boolean",
-        simpleOnly: true,
-        feature: "mesh:pickable",
     },
     {
         kind: "material",
@@ -333,7 +318,6 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
         collection: "materials",
         field: "name",
         value: "string",
-        simpleOnly: true,
     },
     {
         kind: "material",
@@ -342,7 +326,6 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
         collection: "materials",
         field: "diffuse_color",
         value: "color3",
-        simpleOnly: true,
     },
     {
         // The pin's `baseColorFactor: number[]`, a uniform the composed
@@ -353,7 +336,6 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
         collection: "materials",
         field: "base_color_factor",
         value: "color4",
-        simpleOnly: true,
     },
     {
         kind: "material",
@@ -362,7 +344,6 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
         collection: "materials",
         field: "specular_color",
         value: "color3",
-        simpleOnly: true,
     },
     {
         kind: "material",
@@ -371,7 +352,6 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
         collection: "materials",
         field: "emissive_factor",
         value: "color3",
-        simpleOnly: true,
     },
     {
         kind: "material",
@@ -380,7 +360,6 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
         collection: "materials",
         field: "ambient_color",
         value: "color3",
-        simpleOnly: true,
     },
     {
         kind: "material",
@@ -418,6 +397,7 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
         collection: "materials",
         field: "metallic_factor",
         value: "number",
+        scalarPrecision: "double",
     },
     {
         kind: "material",
@@ -426,6 +406,7 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
         collection: "materials",
         field: "roughness_factor",
         value: "number",
+        scalarPrecision: "double",
     },
     {
         // The pin's `uvScale: [number, number]`, which
@@ -439,7 +420,6 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
         collection: "materials",
         field: ["diffuse_u_scale", "diffuse_v_scale"],
         value: "number2",
-        simpleOnly: true,
     },
     {
         kind: "material",
@@ -494,7 +474,6 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
         collection: "materials",
         field: "disable_lighting",
         value: "boolean",
-        simpleOnly: true,
     },
     {
         // src/material/standard/create-standard-material.ts defaults
@@ -507,7 +486,6 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
         collection: "materials",
         field: "double_sided",
         value: "boolean",
-        simpleOnly: true,
         invert: true,
     },
     {
@@ -523,7 +501,6 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
         collection: "materials",
         field: "use_physical_light_falloff",
         value: "boolean",
-        simpleOnly: true,
     },
     {
         // bent-normal-fragment.ts: its writer reads `bentNormalStrength ?? 1`
@@ -555,7 +532,6 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
         collection: "shadow_generators",
         field: "force_refresh_every_frame",
         value: "condition",
-        simpleOnly: true,
     },
 ];
 
@@ -620,8 +596,6 @@ const commonLightProperties: Readonly<
         collection: "lights",
         nativeProperty: "intensity",
         valueKind: "number",
-        supportsCompound: true,
-        scalarPrecision: "double",
     },
 };
 
@@ -631,13 +605,11 @@ const lightColorPair: Readonly<Record<string, DirectPropertyAssignment>> = {
         collection: "lights",
         nativeProperty: "diffuse_color",
         valueKind: "color3",
-        supportsCompound: false,
     },
     specular: {
         collection: "lights",
         nativeProperty: "specular_color",
         valueKind: "color3",
-        supportsCompound: false,
     },
 };
 
@@ -653,7 +625,6 @@ const lightRangeProperty: DirectPropertyAssignment = {
     collection: "lights",
     nativeProperty: "range",
     valueKind: "number",
-    supportsCompound: true,
 };
 
 /**
@@ -666,7 +637,6 @@ const lightExponentProperty: DirectPropertyAssignment = {
     collection: "lights",
     nativeProperty: "exponent",
     valueKind: "number",
-    supportsCompound: true,
 };
 
 /** Each light kind's direct stores, which IR engine emission spells too. */
@@ -680,19 +650,16 @@ export const lightProperties: Readonly<
             collection: "lights",
             nativeProperty: "diffuse_color",
             valueKind: "color3",
-            supportsCompound: false,
         },
         specularColor: {
             collection: "lights",
             nativeProperty: "specular_color",
             valueKind: "color3",
-            supportsCompound: false,
         },
         groundColor: {
             collection: "lights",
             nativeProperty: "ground_color",
             valueKind: "color3",
-            supportsCompound: false,
         },
     },
     // The three positional kinds carry the same colour pair; the two whose
@@ -729,13 +696,11 @@ export const lightProperties: Readonly<
  * intensity run the pin's `validateSize` before they store.
  */
 export function lightSetter(
-    owner: Value,
+    owner: Pick<ObjectFacts, "lightKind">,
     property: string,
     family: "vector" | "scalar",
 ): string | undefined {
-    if (owner.kind !== "light" || !owner.lightKind) {
-        return undefined;
-    }
+    if (!owner.lightKind) return undefined;
     const facts = lightKindFacts[owner.lightKind];
     const properties =
         family === "vector"
@@ -756,13 +721,6 @@ export function lightSetterCpp(
     return `bbl::${setter}(${engine}, ${light}, ${value});`;
 }
 
-/** The precision a direct light store's number takes (`lightProperties`). */
-export function directPropertyPrecision(
-    direct: DirectPropertyAssignment,
-): "float" | "double" {
-    return direct.scalarPrecision ?? "float";
-}
-
 /** Why a scene light list length store other than `= 0` refuses. */
 export const SCENE_LIGHT_LIST_CLEAR_ONLY =
     "Reached scene light list assignment supports clearing to zero.";
@@ -777,6 +735,67 @@ function trsAxisIndex(name: string): number | undefined {
     return { x: 0, y: 1, z: 2, w: 3 }[name as "x" | "y" | "z" | "w"];
 }
 
+/** A clustered light's fields, named as its native record's: its numbers, and the arrays it keeps. */
+export const CLUSTERED_LIGHT_FIELDS: Readonly<
+    Record<string, { readonly kind: "number" | "vector"; readonly spot?: true }>
+> = {
+    range: { kind: "number" },
+    intensity: { kind: "number" },
+    angle: { kind: "number", spot: true },
+    position: { kind: "vector" },
+    diffuse: { kind: "vector" },
+    direction: { kind: "vector", spot: true },
+};
+
+/** An object of the program's that an engine record keeps for its numbers (`bbl::SharedLanes`). */
+interface SharedLanes {
+    /** Where the record keeps it. */
+    readonly cpp: string;
+    /** The object's member holding each lane, in order. */
+    readonly lanes: readonly string[];
+    /** What makes the field of the program's object, and gives that object back. */
+    readonly hold: string;
+    readonly value: string;
+}
+
+/** The field `name` of an engine object of `kind`, where the program's object is what it keeps. */
+export function sharedLanes(
+    kind: string | undefined,
+    name: string,
+    object: string,
+    engine: () => string,
+): SharedLanes | undefined {
+    if (kind === "scene" && name === "clearColor")
+        return {
+            cpp: `${object}.clear_color`,
+            lanes: ["r", "g", "b", "a"],
+            hold: "bbl::ir::clear_color",
+            value: "bbl::ir::clear_color_value",
+        };
+    return kind === "clustered-light" &&
+        CLUSTERED_LIGHT_FIELDS[name]?.kind === "vector"
+        ? {
+              cpp: `bbl::clustered_light_at(${engine()}, ${object}).${name}`,
+              lanes: ["0", "1", "2"],
+              hold: "bbl::ir::clustered_vector",
+              value: "bbl::ir::clustered_vector_value",
+          }
+        : undefined;
+}
+
+/** A clustered container's numbers, each with its native record's field. */
+export const CLUSTERED_CONTAINER_FIELDS: Readonly<Record<string, string>> = {
+    horizontalTiles: "horizontal_tiles",
+    verticalTiles: "vertical_tiles",
+    zSlices: "z_slices",
+};
+
+/** A clustered container's light list, whether it is the spots'. */
+export const CLUSTERED_LIGHT_LISTS: Readonly<Record<string, boolean>> = {
+    pointLights: false,
+    spotLights: true,
+};
+
 /** The feature a light vector component store reaches (`lightVectorComponentCpp`). */
 export const LIGHT_VECTOR_COMPONENT_FEATURE: Feature = "light:parameters";
 
@@ -789,7 +808,7 @@ export function lightVectorAxis(component: string): number | undefined {
 /**
  * A light's `<vector>.<component> = value` (a vector `lightSetter` names,
  * an axis `lightVectorAxis` gives), through the pin's ObservableVec3
- * component setter, over the value as a float.
+ * component setter.
  */
 export function lightVectorComponentCpp(
     engine: string,
@@ -804,7 +823,12 @@ export function lightVectorComponentCpp(
 import ts from "typescript";
 
 import { lightKindFacts } from "./types.js";
-import type { AssetMeshWalk, Feature, LightKind, Value } from "./types.js";
+import type {
+    AssetMeshWalk,
+    Feature,
+    LightKind,
+    ObjectFacts,
+} from "./types.js";
 import { type PbrTextureSlot } from "./pbr-texture-slots.js";
 import { recordAt } from "./record-access.js";
 import { isPinnedType } from "./data-types.js";
@@ -830,12 +854,12 @@ export function meshRenderOrderStoreCpp(
 }
 
 /**
- * `node.name = name` on a mesh or a splat cloud (`collection`), held as
+ * `node.name = name` on a mesh, a splat cloud or a light (`collection`), held as
  * `owner` in the engine `engine`: its record's name, as a statement.
  */
 export function recordNameStoreCpp(
     engine: string,
-    collection: "meshes" | "splat_meshes",
+    collection: "meshes" | "splat_meshes" | "lights",
     owner: string,
     name: string,
 ): string {
@@ -899,14 +923,14 @@ export function lightShadowGeneratorStoreCpp(
  * does not know; and the material's draws (`recordMaterialDraw`).
  */
 export function recordMeshMaterialStore(
-    context: Pick<LoweringServices, "sceneManifest">,
-    target: Pick<Value, "sceneMeshIndex" | "possibleSceneMeshProfiles">,
-    material: Value,
+    context: Pick<ReachServices, "sceneManifest">,
+    target: Pick<ObjectFacts, "sceneMeshIndex" | "possibleSceneMeshProfiles">,
+    material: ObjectFacts,
 ): void {
     // The pair the caster list resolves against. Upstream reads
     // `mesh.material` when the shadow pass builds, so a scene may
     // name its casters before assigning their materials -- which is
-    // why the mesh's own Value does not carry the graph: this map is
+    // why the mesh's own facts do not carry the graph: this map is
     // the one producer of the pair.
     const meshProfile = target.sceneMeshIndex;
     if (meshProfile !== undefined)
@@ -918,6 +942,8 @@ export function recordMeshMaterialStore(
         context.sceneManifest.recordUnknownSceneMeshMaterial(
             material.scenePbrMaterialIndex,
         );
+    if (meshProfile === undefined && material.assetPbrMaterial)
+        context.sceneManifest.recordLoadedMaterialReassigned();
     if (meshProfile === undefined && material.standardMaterial)
         context.sceneManifest.recordUnknownStandardMeshMaterial();
     recordMaterialDraw(
@@ -937,8 +963,8 @@ export function recordMeshMaterialStore(
  * assignment on `profile`.
  */
 export function recordMaterialDraw(
-    context: Pick<LoweringServices, "sceneManifest">,
-    material: Value,
+    context: Pick<ReachServices, "sceneManifest">,
+    material: ObjectFacts,
     drawn: readonly (number | undefined)[],
     profile: number | undefined,
 ): void {
@@ -986,7 +1012,7 @@ export function meshBoundOverrideCpp(
 
 /** The family a material's record proves (`standardMaterial`, `isPbrMaterialValue`); undefined for none. */
 export function materialValueFamily(
-    target: Value,
+    target: ObjectFacts,
 ): "pbr" | "standard" | undefined {
     if (target.standardMaterial) return "standard";
     if (isPbrMaterialValue(target)) return "pbr";
@@ -1005,7 +1031,7 @@ export function materialValueFamily(
  */
 export function recordMaterialFieldStore(
     sceneManifest: Pick<SceneManifestRecorder, "recordPbrStateWrite">,
-    target: Value,
+    target: ObjectFacts,
     property: string,
     family: "pbr" | "standard" | undefined,
     known: GenerationKnown,
@@ -1038,7 +1064,7 @@ export function recordMaterialFieldStore(
  * plugin signature composes the material's actual feature word rather than
  * the bare Standard defaults.
  */
-export function recordDiffuseTextureStore(target: Value): void {
+export function recordDiffuseTextureStore(target: ObjectFacts): void {
     if (target.standardMaterialInput)
         writable(target.standardMaterialInput).diffuseTexture = {};
 }
@@ -1118,7 +1144,7 @@ export function pbrTextureSlotProp(property: string):
 export function recordMaterialColorArrayStore(
     sceneManifest: Pick<SceneManifestRecorder, "recordPbrStateWrite">,
     target: Pick<
-        Value,
+        ObjectFacts,
         "scenePbrMaterialIndex" | "assetPbrMaterial" | "assetWholeMeshList"
     >,
     property: string,
@@ -1136,7 +1162,7 @@ export function recordMaterialColorArrayStore(
 export function recordPbrTextureSlotWrite(
     sceneManifest: Pick<SceneManifestRecorder, "recordPbrStateWrite">,
     target: Pick<
-        Value,
+        ObjectFacts,
         "scenePbrMaterialIndex" | "assetPbrMaterial" | "assetWholeMeshList"
     >,
     slot: PbrTextureSlot,
@@ -1161,7 +1187,7 @@ export function pbrTextureSlotTargetRefusal(
     family: string | undefined,
     target: Partial<
         Pick<
-            Value,
+            ObjectFacts,
             "scenePbrMaterialIndex" | "assetPbrMaterial" | "assetWholeMeshList"
         >
     >,

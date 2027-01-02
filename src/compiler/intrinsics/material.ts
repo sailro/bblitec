@@ -1,5 +1,5 @@
 import { float32Literal } from "../../cpp-literals.js";
-import { type Value } from "../types.js";
+import { type ObjectFacts } from "../types.js";
 import type { CompileAsset } from "../types.js";
 import type { ReachedGridMaterial } from "../grid-material.js";
 
@@ -27,7 +27,7 @@ export function gridUniformWritesCpp(
  * reaches every one of them.
  */
 export function walkedPbrContainer(
-    material: Pick<Value, "assetPbrMaterial" | "assetWholeMeshList">,
+    material: Pick<ObjectFacts, "assetPbrMaterial" | "assetWholeMeshList">,
 ): CompileAsset | undefined {
     return material.assetPbrMaterial
         ? material.assetWholeMeshList?.asset

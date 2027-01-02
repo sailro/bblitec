@@ -5,7 +5,9 @@
 #include <variant>
 
 #include "allocation-tracker.hpp"
-#include "load-promise.hpp"
+#include <bblite/units/gltf_document.hpp>
+
+using bbl::gltf_detail::GltfLoadPromise;
 
 struct Rejection : std::runtime_error {
     explicit Rejection(std::shared_ptr<int> token)

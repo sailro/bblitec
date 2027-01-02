@@ -21,6 +21,7 @@ import ts from "typescript";
 import {
     absentBinding,
     PinnedNumericLowerer,
+    recordLiteralCpp,
     type PinnedBinding,
     type PinnedNumericScope,
     type PinnedRecordShape,
@@ -37,7 +38,7 @@ function lower(
             | "recordCalls"
             | "methods"
             | "receiverReturningMethods"
-            | "vec3Literal"
+            | "recordLiteral"
             | "returnValue"
             | "recordTypes"
             | "expression"
@@ -59,7 +60,7 @@ function lower(
         ...(extra.receiverReturningMethods
             ? { receiverReturningMethods: extra.receiverReturningMethods }
             : {}),
-        ...(extra.vec3Literal ? { vec3Literal: extra.vec3Literal } : {}),
+        ...(extra.recordLiteral ? { recordLiteral: extra.recordLiteral } : {}),
         ...(extra.returnValue ? { returnValue: extra.returnValue } : {}),
         ...(extra.recordTypes ? { recordTypes: extra.recordTypes } : {}),
         ...(extra.expression ? { expression: extra.expression } : {}),
@@ -271,7 +272,7 @@ test("member bindings use declaration paths across equivalent source spellings",
             ["record.value", { cpp: "native_value", type: "scalar" }],
             ["values[0]", { cpp: "native_first", type: "scalar" }],
         ],
-        { vec3Literal: (x, y, z) => `Vec3d{${x}, ${y}, ${z}}` },
+        { recordLiteral: recordLiteralCpp },
     );
     assert.equal(cpp.match(/total \+= native_value;/g)?.length, 2);
     assert.match(cpp, /total \+= native_first;/);
@@ -535,7 +536,7 @@ test("compound bitwise stores, array literals and written const records run as J
         calls: new Map([
             ["Number", (args) => `static_cast<double>(${args[0]})`],
         ]),
-        vec3Literal: (x, y, z) => `Vec3d{${x}, ${y}, ${z}}`,
+        recordLiteral: recordLiteralCpp,
     });
     assert.match(body, /v = bbl::js::shift_right\(v, r\);/);
     assert.match(
@@ -740,7 +741,7 @@ test("initialized Vec3 locals retain vector members through assignment", () => {
         `let delta: Vec3 = { x: 1, y: 2, z: 3 }; const projection = delta.x; delta = { x: projection, y: 0, z: 0 };`,
         [],
         {
-            vec3Literal: (x, y, z) => `Vec3d{${x}, ${y}, ${z}}`,
+            recordLiteral: recordLiteralCpp,
         },
     );
     assert.match(cpp, /Vec3d delta = Vec3d\{1.0, 2.0, 3.0\}/);
@@ -766,11 +767,17 @@ test("nullable vector aliases retain presence in conditional expressions", () =>
 });
 
 test("lowers a JavaScript numeric or-else to lazy value selection", () => {
-    const emitted = lower("const length = value || 1;", [
-        ["value", { cpp: "value", type: "scalar" }],
-    ]);
+    const emitted = lower(
+        "const length = value || 1; const other = value || length / 2;",
+        [["value", { cpp: "value", type: "scalar" }]],
+    );
     // Not `(value || 1.0)`: that is a bool in C++, so every non-zero input
     // would collapse to 1.
+    assert.match(
+        emitted,
+        /length = bbl::js::number_or\(static_cast<double>\(value\), 1\.0\);/,
+    );
+    // What a constant is not is evaluated only where it is taken.
     assert.match(
         emitted,
         /number_truthy\(static_cast<double>\(pinned_0_\d+\)\) \? static_cast<double>/,
@@ -1145,7 +1152,7 @@ test("spells a positional record literal the way the caller names it", () => {
         [["a", { cpp: "a", type: "scalar" }]],
         {
             calls: new Map([["place", (args) => `place(${args.join(", ")})`]]),
-            vec3Literal: (x, y, z) => `Vec3d{${x}, ${y}, ${z}}`,
+            recordLiteral: recordLiteralCpp,
         },
     );
     assert.match(emitted, /place\(Vec3d\{a, 0\.0, a\}\)/);
@@ -1161,10 +1168,10 @@ test("refuses a record literal whose lanes are not the pin's own order", () => {
                     calls: new Map([
                         ["place", (args) => `place(${args.join(", ")})`],
                     ]),
-                    vec3Literal: (x, y, z) => `Vec3d{${x}, ${y}, ${z}}`,
+                    recordLiteral: recordLiteralCpp,
                 },
             ),
-        /record lane 'y'/,
+        /record literal shape: { x: a, z: a, y: a }/,
     );
 });
 
@@ -1715,5 +1722,52 @@ test("an unannotated object literal takes the record its contextual type names",
     assert.match(
         cpp,
         /use\(PbrLightPaths\{std::vector<std::string>\(scan\.single\), scan\.multi\}\);/,
+    );
+});
+
+test("an Int32Array store converts as JavaScript does", (t) => {
+    const tools = optionalNativeFixtureTools(false);
+    if (!tools) {
+        t.skip("Native fixture compiler unavailable.");
+        return;
+    }
+    const stored = [2 ** 31, NaN, -1.75, 2 ** 32 + 5, -Infinity];
+    const cells = Int32Array.from(stored);
+    runGeneratedProgram(
+        tools,
+        "pinned-numeric-int32-store",
+        `#include <bblite/js_data.hpp>
+        #include <cassert>
+        void store(std::vector<std::int32_t>& cells, double index, double value) {
+            ${lower("cells[index] = value;", [
+                ["cells", { cpp: "cells", type: "i32" }],
+                ["index", { cpp: "index", type: "scalar" }],
+                ["value", { cpp: "value", type: "scalar" }],
+            ])}
+        }
+        int main() {
+            std::vector<std::int32_t> cells(${cells.length});
+            const double infinity = std::numeric_limits<double>::infinity();
+            const double nan = std::numeric_limits<double>::quiet_NaN();
+            const std::vector<double> stored{${stored
+                .map((value) =>
+                    Number.isNaN(value)
+                        ? "nan"
+                        : value === -Infinity
+                          ? "-infinity"
+                          : value.toFixed(2),
+                )
+                .join(", ")}};
+            for (std::size_t index = 0; index < stored.size(); ++index)
+                store(cells, static_cast<double>(index), stored[index]);
+            assert((cells == std::vector<std::int32_t>{${[...cells]
+                .map((cell) =>
+                    cell === -(2 ** 31)
+                        ? "std::numeric_limits<std::int32_t>::min()"
+                        : String(cell),
+                )
+                .join(", ")}}));
+        }`,
+        { flags: ["/O2"], expectedOutput: "" },
     );
 });

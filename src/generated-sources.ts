@@ -22,7 +22,7 @@ interface GeneratedSourceRule {
     features: readonly Feature[];
 }
 
-export const generatedSourceRules: readonly GeneratedSourceRule[] = [
+const generatedSourceRules: readonly GeneratedSourceRule[] = [
     {
         source: "upstream/src/compute_one_shot.cpp",
         features: ["compute:one-shot"],
@@ -213,6 +213,10 @@ export const generatedSourceRules: readonly GeneratedSourceRule[] = [
         features: ["camera:geospatial"],
     },
     {
+        source: "upstream/src/geospatial_controls.cpp",
+        features: ["camera:geospatial-controls", "camera:geospatial-fly"],
+    },
+    {
         source: "upstream/src/env_parse.cpp",
         features: ["environment:env"],
     },
@@ -239,6 +243,7 @@ export const generatedSourceRules: readonly GeneratedSourceRule[] = [
             "light:spot",
             "light:point",
             "light:rect-area",
+            "renderer:volumetric-fog",
         ],
     },
     {
@@ -279,6 +284,10 @@ export const generatedSourceRules: readonly GeneratedSourceRule[] = [
     {
         source: "upstream/src/clustered_light.cpp",
         features: ["light:clustered"],
+    },
+    {
+        source: "upstream/src/light_cookie.cpp",
+        features: ["light:cookie"],
     },
     {
         source: "upstream/src/image_skybox.cpp",

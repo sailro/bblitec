@@ -1,5 +1,6 @@
 import type { PinnedCallSpelling } from "./pinned-numeric-lowerer.js";
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import {
@@ -69,11 +70,11 @@ export function computeTextureAccessCpp(context: LoweringContext): string {
                     "requested",
                     "Compute access list",
                 );
+                const declared = soleDeclaration(node.initializer);
                 if (
-                    !ts.isVariableDeclarationList(node.initializer) ||
-                    node.initializer.declarations.length !== 1 ||
-                    !ts.isIdentifier(node.initializer.declarations[0]!.name) ||
-                    node.initializer.declarations[0]!.name.text !== "access"
+                    !declared ||
+                    !ts.isIdentifier(declared.name) ||
+                    declared.name.text !== "access"
                 )
                     return context.contractError(
                         node,
@@ -229,7 +230,7 @@ inline double compute_texture_mip_count(const std::array<double, 3>& extent, std
 }
 
 /** Sampling and mip-render capabilities are source predicates, not backend guesses. */
-export function computeTextureSamplingCpp(context: LoweringContext): string {
+export function computeTextureSamplingHeader(context: LoweringContext): string {
     const rules = [
         {
             path: "src/compute/compute-texture-resource.ts",
@@ -256,7 +257,7 @@ export function computeTextureSamplingCpp(context: LoweringContext): string {
                 "std::string_view resolve_compute_texture_sample_type(std::string_view format, const pal::ComputeTextureDescriptor::Sampler& sampler, const pal::ComputeTextureCapabilities& caps)",
         },
     ];
-    return rules
+    const functions = rules
         .map(({ path, name, signature }) => {
             const { file, declaration } = context.functionDeclaration(
                 path,
@@ -375,4 +376,10 @@ export function computeTextureSamplingCpp(context: LoweringContext): string {
             return `// ${context.provenance(path, name)}\ninline ${signature} {\n${body}\n}\n`;
         })
         .join("\n");
+    return `#pragma once
+#include <bblite/pal_compute_storage_texture.hpp>
+namespace bbl::upstream {
+${functions}
+}
+`;
 }

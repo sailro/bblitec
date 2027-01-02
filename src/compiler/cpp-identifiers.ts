@@ -156,6 +156,16 @@ function* identifierTokens(
             };
 }
 
+/** What holds a quote in emitted C++: a comment, a raw string, a string, a character, a number's separators. */
+const QUOTING =
+    /\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|\b(?:u8|[uUL])?R"([^(]{0,16})\([\s\S]*?\)\1"|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\b\d[\w.]*'[\w.']*/g;
+
+/** Emitted C++ with its quoted payloads empty: no text of the program's reads as code. */
+export const cppWithoutPayloads = (source: string): string =>
+    source.replace(QUOTING, (held) =>
+        held.endsWith('"') && !held.startsWith("/") ? '""' : held,
+    );
+
 export function cppIdentifiers(
     source: string,
     options?: { unqualified?: true },

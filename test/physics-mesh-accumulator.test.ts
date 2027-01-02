@@ -16,9 +16,11 @@ import {
     rightHandedProbes,
 } from "./right-handed-process.js";
 import {
+    cppFunction,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
+import { nativeUnitSource } from "./unit-native-sources.js";
 
 const store = new UpstreamSourceStore();
 const module = "src/physics/havok.ts";
@@ -277,6 +279,8 @@ PhysicsWorld::~PhysicsWorld() = default;
 PhysicsWorld& physics_world_record(PhysicsWorldHandle) { return fixture_world; }
 std::array<float,16> mesh_world_matrix(const Engine&,const MeshRecord& mesh) {return worlds.at(mesh.geometry+1);}
 std::array<float,16> transform_node_world(const Engine&,TransformNodeHandle) {return worlds[0];}
+${cppFunction(nativeUnitSource("units/physics.hpp"), "std::array<float, 16> physics_matrix_product(")}
+${cppFunction(nativeUnitSource("detail/physics_impl.inl"), "std::array<float, 16> physics_node_world(")}
 ${lowered.helpers}
 ${lowered.source}
 }

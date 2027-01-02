@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import type { PinnedBinding } from "./pinned-numeric-lowerer.js";
@@ -15,12 +16,11 @@ export function lowerAnimationManagerDispatch(
     const statements = declaration.body!.statements;
     const prefix = statements[0],
         guard = statements[1];
+    const declared = soleDeclaration(prefix);
     if (
-        !prefix ||
-        !ts.isVariableStatement(prefix) ||
-        prefix.declarationList.declarations.length !== 1 ||
-        !ts.isIdentifier(prefix.declarationList.declarations[0]!.name) ||
-        prefix.declarationList.declarations[0]!.name.text !== "step" ||
+        !declared ||
+        !ts.isIdentifier(declared.name) ||
+        declared.name.text !== "step" ||
         !guard ||
         !ts.isIfStatement(guard)
     )
@@ -100,13 +100,12 @@ export function lowerAnimationManagerDispatch(
             return undefined;
         },
         statement(statement, lowerer, indent) {
+            const variable = soleDeclaration(statement);
             if (
-                !ts.isVariableStatement(statement) ||
-                statement.declarationList.declarations.length !== 1
+                !variable ||
+                !ts.isIdentifier(variable.name) ||
+                !variable.initializer
             )
-                return undefined;
-            const variable = statement.declarationList.declarations[0]!;
-            if (!ts.isIdentifier(variable.name) || !variable.initializer)
                 return undefined;
             const names = new Map([
                 ["handledCategory", "const bool handled"],

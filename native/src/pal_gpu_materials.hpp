@@ -7,8 +7,9 @@
 #include <bblite/features/geometry_velocity.hpp>
 #include <bblite/features/has_pbr_renderer.hpp>
 #include <bblite/features/has_standard_uv_transform.hpp>
+#include <bblite/features/late_fog.hpp>
 #include <bblite/features/mesh_opacity.hpp>
-#include <bblite/features/shadows_csm.hpp>
+#include <bblite/features/tone_mapping_curves.hpp>
 
 #include <bblite/runtime.hpp>
 #include <bblite/upstream/render_capabilities.hpp>
@@ -16,11 +17,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
+#include <stdexcept>
 #include "pal_gpu_variants.hpp"
 #if BBLITE_NODE_VARIANTS > 0
 #include <bblite/node_material.hpp>
@@ -34,6 +37,14 @@
 #endif
 
 namespace bbl::pal {
+
+/** A drawn material's plugins are ones its variant composes. */
+inline void require_composed_plugins(const MaterialRecord& material) {
+    if (material.uncomposed_plugins)
+        throw std::runtime_error("Material '" + material.name +
+                                 "' is drawn with a plugin list stored through a value, whose WGSL "
+                                 "was not composed at generation.");
+}
 
 #if BBLITE_MESH_OPACITY
 /** The composed blocks' name for mesh opacity's binding. */
@@ -104,22 +115,6 @@ inline FeatureBinding feature_binding([[maybe_unused]] std::string_view name) {
         return FeatureBinding::previous_bones;
 #endif
     return FeatureBinding::none;
-}
-
-/**
- * Whether the owner of a shader sampler slot (`shader_slot_owner`) fills it
- * from a render target or a CSM receiver, which each draw binds, rather
- * than from an uploaded image.
- */
-inline bool shader_slot_binds_per_draw(const MaterialRecord& owner, std::size_t slot) {
-    if (slot < owner.shader_render_textures.size() && owner.shader_render_textures[slot])
-        return true;
-#if BBLITE_SHADOWS_CSM
-    return slot < owner.shader_csm_textures.size() &&
-           owner.shader_csm_textures[slot].value != invalid_handle;
-#else
-    return false;
-#endif
 }
 
 #if BBLITE_NODE_VARIANTS > 0
@@ -198,6 +193,85 @@ bool material_slot_srgb(const TextureData* texture, upstream::MaterialTextureFal
 std::array<std::uint8_t, 4> material_slot_fallback(upstream::MaterialTextureFallback rule,
                                                    const MaterialRecord* material,
                                                    bool standard_material);
+
+/** What one generated texture slot of a composed PBR or Standard material uploads. */
+struct ComposedMaterialTexture {
+    const upstream::MaterialTextureSlot& row;
+    /** The material's texture, or null for a slot it leaves to the fallback texel. */
+    const TextureData* texture = nullptr;
+    bool srgb = false;
+    std::array<std::uint8_t, 4> fallback{};
+
+    /** The texture's image, empty for the fallback texel. */
+    [[nodiscard]] const TextureData& image() const {
+        static const TextureData empty{};
+        return texture ? *texture : empty;
+    }
+};
+
+/** Visits each generated texture slot of `material`, which may be null, in table order. */
+template <class Visit>
+void for_each_material_texture(const MaterialRecord* material, bool standard_material,
+                               Visit&& visit) {
+    for (const upstream::MaterialTextureSlot& row : upstream::material_texture_slots) {
+        if (row.slot == upstream::material_texture_no_slot)
+            continue;
+        const TextureData* const texture =
+            material ? material_slot_texture(*material, row.source, standard_material) : nullptr;
+        visit(ComposedMaterialTexture{
+            row, texture, material_slot_srgb(texture, row.fallback, material, standard_material),
+            material_slot_fallback(row.fallback, material, standard_material)});
+    }
+}
+
+/**
+ * The composed texture set of `item`'s material as it was built, with one more
+ * user: `make()` creates it and `fill(set, texture)` uploads each slot on its
+ * first use. Meshes that share a material share its set.
+ */
+template <class Shared, class Make, class Fill>
+Shared* retain_composed_material_textures(std::vector<std::unique_ptr<Shared>>& cache,
+                                          const upstream::RenderItem& item,
+                                          const MaterialRecord* material, bool standard_material,
+                                          Make&& make, Fill&& fill) {
+    return retain_shared_user(
+        cache,
+        [&](const Shared& shared) {
+            return shared.material == item.material &&
+                   shared.material_build == item.material_build &&
+                   shared.standard_material == standard_material;
+        },
+        [&] {
+            std::unique_ptr<Shared> created = make();
+            created->material = item.material;
+            created->material_build = item.material_build;
+            created->standard_material = standard_material;
+            for_each_material_texture(
+                material, standard_material,
+                [&](const ComposedMaterialTexture& texture) { fill(*created, texture); });
+            return created;
+        });
+}
+
+/**
+ * `handle`'s buffer in a backend's `stored` records, or null when it has none
+ * yet. A handle whose allocation a device loss dropped, or whose slot holds a
+ * later buffer, reports the pin's `_getStorageBufferHandle` error.
+ */
+template <class Stored>
+[[nodiscard]] auto bound_storage_buffer(const Engine& engine, const std::vector<Stored>& stored,
+                                        const StorageBufferHandle& handle)
+    -> decltype(Stored::buffer) {
+    if (handle.value >= stored.size())
+        return nullptr;
+    const Stored& entry = stored[handle.value];
+    const bool live = handle_find(engine.storage_buffers, handle) != nullptr;
+    if ((entry.lost || !live) && engine.assert_storage_buffer_handle)
+        engine.assert_storage_buffer_handle(engine, handle);
+    if (!live)
+        throw std::runtime_error("Cannot bind a disposed storage buffer.");
+    return entry.buffer;
+}
 
 /**
  * The table row serving one of the pin's own binding names, or nullptr.
@@ -417,6 +491,21 @@ inline const upstream::NodeVariantEntry& node_slot_view(std::size_t slot) {
     return upstream::node_variants[node_slot_variant(slot)];
 }
 
+/** What the view of a node draw writes, in either backend's composed stages. */
+template <class Stages>
+void set_node_variant_outputs(Stages& composed, bool shadow_pass, NodeCasterKind caster_kind,
+                              std::size_t geometry_variant) {
+    const bool geometry_view = geometry_variant != no_node_geometry_variant;
+    composed.no_color_output = caster_kind == NodeCasterKind::pcf;
+    // Shadow views force the pin's alpha mode 0, and `ensureGeometryCompile` passes it.
+    composed.opaque_view = shadow_pass || caster_kind != NodeCasterKind::none || geometry_view;
+#if BBLITE_NODE_GEOMETRY_VARIANTS > 0
+    if (geometry_view)
+        composed.color_target_count =
+            upstream::node_geometry_variants[geometry_variant].color_target_count;
+#endif
+}
+
 /**
  * The two stems one slot's modules deploy under.
  *
@@ -474,12 +563,20 @@ struct PinnedVariantKey {
     std::uint32_t light_mode = 0;
     std::string_view single_light_type;
     bool tone_mapping = false;
+#if BBLITE_TONE_MAPPING_CURVES
+    /** `pbr_tone_curve` of the curve the scene's PBR group was built with, 0 without tone mapping. */
+    std::uint32_t tone_curve = 0;
+#endif
     bool has_environment = false;
     /** Active receiver shadow-filter signature across `scene.lights` (0 when non-receiving). */
     std::uint32_t shadow_filter = 0;
 #if BBLITE_RECT_AREA_LIGHTS
     /** `scene_rect_area_lighting`: the area arm the scene draws under. */
     std::uint32_t area_lighting = 0;
+#endif
+#if BBLITE_LATE_FOG
+    /** The fog the scene's PBR group was built with. */
+    bool fog = false;
 #endif
     /** Why the key is unusable, when it is; empty once `resolved`. */
     std::string refusal;
@@ -515,6 +612,10 @@ struct PinnedSceneVariantContext {
     bool scene_has_shadows = false;
     std::uint32_t shadow_filter = 0;
     bool tone_mapping = false;
+#if BBLITE_TONE_MAPPING_CURVES
+    /** `pbr_tone_curve` of the curve the scene's PBR group was built with, 0 without tone mapping. */
+    std::uint32_t tone_curve = 0;
+#endif
     bool has_environment = false;
 #if BBLITE_RECT_AREA_LIGHTS
     std::uint32_t area_lighting = 0;
@@ -583,9 +684,9 @@ template <class Mesh, class Bake, class Settings, class Instances, class UploadI
 void sync_pinned_vat(Mesh& mesh, const MeshRecord& record, const Engine& engine, Bake&& upload_bake,
                      Settings&& upload_settings, [[maybe_unused]] Instances&& recreate_instances,
                      [[maybe_unused]] UploadInstances&& upload_instances) {
-    if (!record.has_vat || record.vat.bake >= engine.vat_bakes.size())
+    if (!record.vat || record.vat->bake >= engine.vat_bakes.size())
         return;
-    const auto& bake = engine.vat_bakes[record.vat.bake];
+    const auto& bake = engine.vat_bakes[record.vat->bake];
     if (bake.bone_count == 0 || bake.frame_count == 0)
         return;
     if (mesh.pinned_vat_bones != bake.bone_count || mesh.pinned_vat_frames != bake.frame_count) {
@@ -593,9 +694,9 @@ void sync_pinned_vat(Mesh& mesh, const MeshRecord& record, const Engine& engine,
         mesh.pinned_vat_bones = bake.bone_count;
         mesh.pinned_vat_frames = bake.frame_count;
     }
-    upload_settings(record.vat);
+    upload_settings(*record.vat);
 #if BBLITE_VAT_INSTANCES
-    const auto& vat = record.vat;
+    const auto& vat = *record.vat;
     if (vat.instance_texels == 0)
         return;
     if (mesh.pinned_vat_instance_texels != vat.instance_texels) {
@@ -688,6 +789,10 @@ struct StandardVariantKey {
     std::uint32_t plugin_index = 0;
     std::size_t mesh_features = 0;
     bool soft_transparent_shadow = false;
+#if BBLITE_LATE_FOG
+    /** The fog the scene's Standard group was built with. */
+    bool fog = false;
+#endif
     bool resolved = false;
 };
 

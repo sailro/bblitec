@@ -7,6 +7,7 @@ import {
 } from "./pinned-function-lowerer.js";
 import {
     PinnedNumericLowerer,
+    type PinnedCallSpelling,
     type PinnedNumericScope,
 } from "./pinned-numeric-lowerer.js";
 
@@ -15,13 +16,15 @@ import {
     isSuspensionPoint,
     variableKind,
     sameSource,
+    soleDeclaration,
 } from "../compiler/syntax.js";
 
 const modulePath = "src/shadow/csm-shadow-task-hooks.ts";
+const cacheModule = "src/shadow/csm-shadow-cache.ts";
 
 type Shape =
     | { kind: "number" | "boolean" }
-    | { kind: "buffer"; width: "f32" | "f64-buffer" }
+    | { kind: "buffer"; width: "f32" | "f64-buffer" | "f64-list" }
     | { kind: "array"; element: Shape }
     | { kind: "record"; members: ReadonlyMap<string, Member> }
     | { kind: "optional"; value: Shape };
@@ -42,6 +45,7 @@ const number: Shape = { kind: "number" };
 const boolean: Shape = { kind: "boolean" };
 const f32: Shape = { kind: "buffer", width: "f32" };
 const f64: Shape = { kind: "buffer", width: "f64-buffer" };
+const grown: Shape = { kind: "buffer", width: "f64-list" };
 const optionalNumber: Shape = { kind: "optional", value: number };
 
 function record(members: Readonly<Record<string, Shape | Member>>): Shape {
@@ -370,11 +374,7 @@ class CsmNumericAdapter extends PinnedNumericLowerer {
         if (ts.isForOfStatement(statement)) {
             const collection = this.value(statement.expression);
             const list = statement.initializer;
-            const declaration =
-                ts.isVariableDeclarationList(list) &&
-                list.declarations.length === 1
-                    ? list.declarations[0]
-                    : undefined;
+            const declaration = soleDeclaration(list);
             if (
                 !collection ||
                 collection.shape.kind !== "array" ||
@@ -566,7 +566,9 @@ function lowerCsmMatrixHelpers(context: LoweringContext): string {
                 returns: "void",
             },
         ),
-        lowerInvertMat4ToRefOrIdentityCpp(context, numericScope().calls),
+        lowerInvertMat4ToRefOrIdentityCpp(context, {
+            calls: numericScope().calls,
+        }),
         lowerPinnedFunction(
             context,
             modulePath,
@@ -842,13 +844,129 @@ ${declaration.body!.statements.flatMap((statement) => lowerer.statement(statemen
 }`;
 }
 
+/** The pinned calls that unproject a camera slice's corners, by native name. */
+const SLICE_CORNER_CALLS = [
+    ["invertMat4ToRefOrIdentity", "mat4_invert_to_ref_or_identity"],
+    ["_csmSliceCornersInto", "csm_slice_corners_into"],
+] as const;
+
+/** Pinned calls taking the pin's own arguments, each under its native name. */
+const spelledCalls = (
+    names: readonly (readonly [pinned: string, cpp: string])[],
+): Map<string, PinnedCallSpelling> =>
+    new Map(
+        names.map(([pinned, cpp]) => [
+            pinned,
+            (args) => `${cpp}(${args.join(", ")})`,
+        ]),
+    );
+
+/** The camera's view-projection, which each cascade function takes as `project`. */
+const CAMERA_PROJECTION: ConstructorParameters<typeof CsmNumericAdapter>[3] =
+    new Map([
+        [
+            "getViewProjectionMatrix",
+            { shape: f64, cpp: (args) => `project(${args.join(", ")})` },
+        ],
+    ]);
+
+/**
+ * `cascadesLeavingCoverage`: the cascades whose published map no longer
+ * covers the camera's current slice, or nothing when every one still does.
+ * `ubo_data` is the receiver block the generator published
+ * (`state._uboData`) and `published_views` the owned copies of its light
+ * views; `project` is the camera's view-projection, as the cascade fit takes
+ * it. The reused scratch of the pin's coverage state is the call's own.
+ */
+export function lowerCascadesLeavingCoverage(context: LoweringContext): string {
+    const { file, declaration } = context.functionDeclaration(
+        cacheModule,
+        "cascadesLeavingCoverage",
+    );
+    const scope = numericScope();
+    scope.calls = spelledCalls(SLICE_CORNER_CALLS);
+    const lowerer = new CsmNumericAdapter(
+        context,
+        file,
+        scope,
+        CAMERA_PROJECTION,
+    );
+    bindParameters(context, lowerer, declaration, [
+        {
+            name: "state",
+            annotation: "CsmCachedTaskState",
+            cpp: "state",
+            shape: record({
+                _uboData: { shape: f32, cpp: () => "ubo_data" },
+                _cameras: { shape: f64, cpp: () => "published_views" },
+                _publishedViews: {
+                    shape: { kind: "array", element: f32 },
+                    cpp: () => "published_views",
+                },
+            }),
+        },
+        {
+            name: "camera",
+            annotation: "Camera",
+            cpp: "camera",
+            shape: cameraShape,
+        },
+        {
+            name: "aspect",
+            annotation: "number",
+            cpp: "effective_aspect",
+            shape: number,
+        },
+        {
+            name: "coverage",
+            annotation: "CsmCoverageState",
+            cpp: "coverage",
+            shape: record({
+                _invViewProj: { shape: f32, cpp: () => "inverse_projection" },
+                _corners: { shape: cornersShape, cpp: () => "slice_corners" },
+                _missed: { shape: grown, cpp: () => "missed" },
+            }),
+        },
+    ]);
+    scope.returnValue = (expression) => {
+        const returned = expression && context.unwrapExpression(expression);
+        if (
+            !returned ||
+            !ts.isConditionalExpression(returned) ||
+            context.unwrapExpression(returned.whenFalse).kind !==
+                ts.SyntaxKind.NullKeyword
+        )
+            return context.contractError(
+                expression ?? declaration,
+                "Expected the missed cascades, or null for none.",
+            );
+        return `${lowerer.truthTest(returned.condition)} ? js::Nullable<js::Array<double>>(${lowerer.expression(returned.whenTrue)}) : js::Nullable<js::Array<double>>()`;
+    };
+    return `// ${context.provenance(cacheModule, "cascadesLeavingCoverage")}
+template <typename Views, typename Camera, typename Project>
+inline js::Nullable<js::Array<double>> csm_cascades_leaving_coverage(
+    const std::array<float, 80>& ubo_data, const Views& published_views,
+    const Camera& camera, double effective_aspect, const Project project) {
+    std::array<float, 16> inverse_projection{};
+    std::array<std::array<double, 3>, 8> slice_corners{};
+    js::Array<double> missed;
+${declaration.body!.statements.flatMap((statement) => lowerer.statement(statement, "    ")).join("\n")}
+}`;
+}
+
 function lowerCascades(context: LoweringContext): string {
     const { file, declaration } = context.functionDeclaration(
         modulePath,
         "_computeCsmCascades",
     );
     const scope = numericScope();
-    const calls = new Map(scope.calls);
+    const calls = spelledCalls([
+        ...SLICE_CORNER_CALLS,
+        ["_castersWorldAabbInto", "csm_casters_world_aabb_into"],
+        ["transformCoordInto", "csm_transform_coord_into"],
+        ["buildLightViewMatrixInto", "build_light_view_matrix_into"],
+        ["orthoViewInto", "ortho_view_into"],
+    ]);
     calls.set("csmCameraAspect", (args) => {
         if (args.length !== 2)
             context.contractError(
@@ -857,31 +975,12 @@ function lowerCascades(context: LoweringContext): string {
             );
         return args[0]!;
     });
-    for (const [pinned, cpp] of [
-        ["_castersWorldAabbInto", "csm_casters_world_aabb_into"],
-        ["transformCoordInto", "csm_transform_coord_into"],
-        ["_csmSliceCornersInto", "csm_slice_corners_into"],
-        ["buildLightViewMatrixInto", "build_light_view_matrix_into"],
-        ["invertMat4ToRefOrIdentity", "mat4_invert_to_ref_or_identity"],
-        ["orthoViewInto", "ortho_view_into"],
-    ] as const) {
-        calls.set(pinned, (args) => `${cpp}(${args.join(", ")})`);
-    }
     scope.calls = calls;
     const lowerer = new CsmNumericAdapter(
         context,
         file,
         scope,
-        new Map([
-            [
-                "getViewProjectionMatrix",
-                {
-                    shape: f64,
-                    cpp: (args: readonly string[]) =>
-                        `project(${args.join(", ")})`,
-                },
-            ],
-        ]),
+        CAMERA_PROJECTION,
     );
     bindParameters(context, lowerer, declaration, [
         {
@@ -936,13 +1035,16 @@ function lowerCascades(context: LoweringContext): string {
                   declaration,
                   "Expected the CSM cascade result.",
               );
-    return `// ${context.provenance(modulePath, "_computeCsmCascades")}
+    return `/** \`_computeCsmCascades\`' own \`radiusScale\` default. */
+inline constexpr double csm_default_radius_scale = ${context.doubleLiteral(radiusDefault)};
+
+// ${context.provenance(modulePath, "_computeCsmCascades")}
 template <typename Camera, typename Light, typename Project>
 inline CsmCascades& csm_compute_cascades(
     double effective_aspect, const Camera& camera,
     const Light& light, const CsmConfig& cfg,
     const std::vector<ShadowCaster>& casters, CsmCascadeScratch& scratch,
-    const Project project, double radius_scale = ${context.doubleLiteral(radiusDefault)}) {
+    const Project project, double radius_scale = csm_default_radius_scale) {
 ${declaration.body!.statements.flatMap((statement) => lowerer.statement(statement, "    ")).join("\n")}
 }`;
 }
@@ -1048,47 +1150,7 @@ ${declaration.body!.statements.flatMap((statement) => lowerer.statement(statemen
 export function pinnedCsmFunctions(context: LoweringContext): string {
     assertStorageContracts(context);
     const ndc = constant(context, "FRUSTUM_NDC");
-    return `struct CsmConfig {
-    double _numCascades = 0.0;
-    double _lambda = 0.0;
-    double _cascadeBlendPercentage = 0.0;
-    bool _stabilizeCascades = false;
-    std::optional<double> _shadowMaxZ;
-    double _bias = 0.0;
-    std::optional<double> _worldSpaceBias;
-    double _darkness = 0.0;
-    double _frustumEdgeFalloff = 0.0;
-    double _mapSize = 0.0;
-    bool _forceRefreshEveryFrame = false;
-};
-
-struct CsmCascades {
-    std::span<std::array<float, 16>> _transforms;
-    std::span<std::array<float, 16>> _views;
-    std::span<double> _near;
-    std::span<double> _far;
-    std::span<double> _viewFrustumZ;
-    std::span<double> _frustumLengths;
-};
-
-struct CsmCascadeScratch {
-    std::array<std::array<float, 16>, csm_max_cascades> transforms{}, views{};
-    std::array<double, csm_max_cascades> near_planes{}, far_planes{}, split_z{}, lengths{};
-    CsmCascades _cascades{};
-    std::array<float, 16> _view{}, _invViewProj{};
-    std::array<std::array<double, 3>, 8> _corners{};
-    std::array<double, 6> _aabb{};
-    explicit CsmCascadeScratch(std::size_t count) {
-        if (count > csm_max_cascades) throw std::runtime_error("CSM cascade storage exceeded.");
-        _cascades = {{transforms.data(), count}, {views.data(), count},
-            {near_planes.data(), count}, {far_planes.data(), count},
-            {split_z.data(), count}, {lengths.data(), count}};
-    }
-    CsmCascadeScratch(const CsmCascadeScratch&) = delete;
-    CsmCascadeScratch& operator=(const CsmCascadeScratch&) = delete;
-};
-
-// ${context.provenance(modulePath, "FRUSTUM_NDC")}
+    return `// ${context.provenance(modulePath, "FRUSTUM_NDC")}
 inline constexpr std::array<std::array<double, 3>, 8> csm_frustum_ndc{{
 ${ndc.values.map((row) => `    {{${row.map((lane) => context.doubleLiteral(lane)).join(", ")}}},`).join("\n")}
 }};

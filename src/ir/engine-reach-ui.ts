@@ -5,7 +5,7 @@
 import { resolve as resolvePath } from "node:path";
 import ts from "typescript";
 import { resolveBundledAsset } from "../compiler/assets.js";
-import type { CompileAsset } from "../compiler/types.js";
+import type { CompileAsset, Feature } from "../compiler/types.js";
 import { packagedFiles } from "../compiler/asset-url-domain.js";
 import { engineCanvasIds } from "../compiler/browser-erasure.js";
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
@@ -38,6 +38,7 @@ import {
     createsFormControls,
     parseAuthoredMarkup,
     svgCreationFeatures,
+    svgCreationRefusal,
     SVG_NAMESPACE,
     type UiAuthoredMarkupNode,
 } from "../compiler/ui-authored-markup.js";
@@ -50,7 +51,6 @@ import {
     uiMarkupChunks,
     uiMarkupElements,
     uiMarkupHole,
-    uiMarkupMatches,
     uiMarkupQuery,
     type UiStaticMarkupContext,
     type UiStaticMarkupNode,
@@ -74,7 +74,12 @@ import {
 } from "../host-page-parser.js";
 import { loweredLibraryUrlSources } from "../lowered-library-operations.js";
 import { uiSelectorId } from "../ui-selector.js";
-import { childCollectionKeys, domViewOf, elementTypeTag } from "./emit-dom.js";
+import {
+    childCollectionKeys,
+    domViewOf,
+    elementTypeTag,
+    storedArmsCpp,
+} from "./emit-dom.js";
 import {
     functionCppName,
     STORE_SPELLING_KIND,
@@ -111,6 +116,7 @@ import {
     withoutPathValues,
 } from "./engine.js";
 import { IR_DOCUMENT_ROOTS } from "./intrinsics.js";
+import { markupFree } from "./markup-text.js";
 import type { IrExpression, IrFunction, IrLocal, IrProgram } from "./model.js";
 import { refusalUnit, refuse } from "./refusal.js";
 import { closedCallValue, closedGenerationValue } from "./shader-builders.js";
@@ -119,7 +125,7 @@ import {
     STRING_ALTERNATIVE_LIMIT,
     stringAlternatives,
 } from "./string-alternatives.js";
-import { walker, walkFunction } from "./walk.js";
+import { walkFunction } from "./walk.js";
 
 /**
  * The tag, in lower case, of the element a local never reassigned holds
@@ -139,16 +145,11 @@ function creationTag(expression: IrExpression): string | undefined {
 }
 
 /**
- * The tag of the element a field holds where every store of a field of
- * that name, anywhere in the program, is a plain store of a creation of it
- * (`this._style = document.createElement("style")`) or of no element
- * (`null`, `undefined`), whose text store throws as the browser's does;
- * undefined otherwise.
- */
-/**
- * Pre-index, in a single pass over `program`, every property name whose stores
- * all create one element tag (ignoring `null`/`undefined`), replacing per-site
- * whole-program scans (`O(N^2)` → `O(N)`).
+ * The tag of the element each field holds, by the field's name, where every
+ * store of a field of that name, anywhere in the program, is a plain store
+ * of a creation of it (`this._style = document.createElement("style")`) or
+ * of no element (`null`, `undefined`), whose text store throws as the
+ * browser's does.
  */
 function buildFieldElementTags(
     program: IrProgram,
@@ -470,8 +471,8 @@ function pageElementId(expression: IrExpression): string | undefined {
  * `lowerUiStaticMarkup`, its elements numbered per
  * owner: the local holding an element from its creation, never
  * reassigned. A query of such an owner whose one store is all the content
- * the program gives it finds the markup's elements at generation
- * (`bbl::ui_query_markup`): they are not
+ * the program gives it looks for the markup's elements where the run has
+ * stored them (`uiQueryMarkupCpp`): they are not
  * in the retained tree a run-time query walks, which answers only a query
  * of a created element no such markup may be inside (`retainedSubtrees`);
  * another element query refuses in a program storing markup. A link's
@@ -617,6 +618,30 @@ function reachInnerMarkup(
         ...[...adjacentMarkups.values()].flatMap((each) => each ?? []),
         ...[...flats].map(([store, flat]) => fragment(store, flat.source)),
     ]);
+    // The operands of each flat markup that stand in its text and may hold
+    // markup of their own (`markupFree`): a run whose operands do parses the
+    // whole markup.
+    const parsedOperands = new Map(
+        [...flats].flatMap(([store, flat]) => {
+            const operands: number[] = [];
+            const visit = (nodes: readonly HtmlFragmentNode[]): void => {
+                for (const node of nodes)
+                    if (node.tag !== undefined) visit(node.children ?? []);
+                    else if (node.text !== undefined)
+                        for (const chunk of uiMarkupChunks(node.text))
+                            if (
+                                typeof chunk === "number" &&
+                                !markupFree(
+                                    flat.substitutions[chunk]!,
+                                    alternativesOf,
+                                )
+                            )
+                                operands.push(chunk);
+            };
+            visit(parseHtmlFragment(fragment(store, flat.source)));
+            return operands.length > 0 ? [[store, operands] as const] : [];
+        }),
+    );
     const ownerOf = (object: IrExpression): IrLocal | undefined => {
         const read = unview(object);
         return read.kind === "local" &&
@@ -636,8 +661,6 @@ function reachInnerMarkup(
             stores: number;
             nextId: number;
             roots: readonly UiStaticMarkupNode[];
-            /** Whether a run chooses its markup among several. */
-            chosen: boolean;
         }
     >();
     // Determine whether this realm program performs general element queries
@@ -683,9 +706,47 @@ function reachInnerMarkup(
             });
         }
     }
+    // The owners a query walks, whose markup is one of the two forms on every run.
+    const queriedOwners = new Set<IrLocal>();
+    if (parsedOperands.size > 0)
+        for (const fn of program.functions)
+            walkFunction(fn, (expression) => {
+                const owner =
+                    expression.kind === "call" &&
+                    expression.callee.kind === "intrinsic" &&
+                    ELEMENT_QUERIES.has(expression.callee.name) &&
+                    expression.callee.receiver
+                        ? ownerOf(expression.callee.receiver)
+                        : undefined;
+                if (owner) queriedOwners.add(owner);
+            });
+    // The features of the SVG tags the program's texts open, in their order.
+    let openedFeatures: ReadonlySet<Feature> | undefined;
+    const textSvgFeatures = (): ReadonlySet<Feature> => {
+        if (openedFeatures) return openedFeatures;
+        const features = new Set<Feature>();
+        const openedTags = (text: string): void => {
+            for (const [, opened] of text.matchAll(/<([a-z]+)/gi)) {
+                const tag = opened!.toLowerCase();
+                if (!svgCreationRefusal(SVG_NAMESPACE, tag))
+                    for (const feature of svgCreationFeatures(tag))
+                        features.add(feature);
+            }
+        };
+        for (const fn of program.functions)
+            walkFunction(fn, (expression) => {
+                if (
+                    expression.kind === "constant" &&
+                    typeof expression.value === "string"
+                )
+                    openedTags(expression.value);
+                else if (expression.kind === "template")
+                    expression.strings.forEach(openedTags);
+            });
+        return (openedFeatures = features);
+    };
     const reachRuntimeInnerHtmlFeatures = (
         store: IrExpression & { kind: "assign" },
-        svg: boolean,
     ): void => {
         const ctx = lowering(store, 0);
         const visit = (nodes: readonly HtmlFragmentNode[]): void => {
@@ -718,26 +779,10 @@ function reachInnerMarkup(
         }
         const flat = flats.get(store);
         if (flat) visit(parseHtmlFragment(fragment(store, flat.source)));
-        let hasSvg = svg;
-        let hasSvgImage = false;
-        const scanText = (text: string): void => {
-            if (
-                /<(?:svg|path|rect|circle|line|ellipse|polyline|polygon|text|image)[\s/>]/i.test(
-                    text,
-                )
-            )
-                hasSvg = true;
-            if (/<image[\s/>]/i.test(text)) hasSvgImage = true;
-        };
-        walker((expr) => {
-            if (expr.kind === "constant" && typeof expr.value === "string")
-                scanText(expr.value);
-            else if (expr.kind === "template") {
-                for (const s of expr.strings) scanText(s);
-            }
-        }).expression(store.value);
-        if (hasSvg) ctx.reachFeature("ui:inline-svg");
-        if (hasSvgImage) ctx.reachFeature("ui:svg-image");
+        // The operands may hold any markup the program writes: each SVG tag
+        // its texts open.
+        if (flat && !parsedOperands.has(store)) return;
+        for (const feature of textSvgFeatures()) ctx.reachFeature(feature);
     };
     for (const store of stores)
         refusalUnit(
@@ -760,7 +805,7 @@ function reachInnerMarkup(
                 }
                 const svg = svgStores.has(store);
                 const spellRuntime = () => {
-                    reachRuntimeInnerHtmlFeatures(store, svg);
+                    reachRuntimeInnerHtmlFeatures(store);
                     storeSpellings.set(store, {
                         kind: STORE_SPELLING_KIND.runtimeInnerHtml,
                     });
@@ -769,6 +814,9 @@ function reachInnerMarkup(
                 if (
                     needsRetainedTree ||
                     svg ||
+                    (owner &&
+                        parsedOperands.has(store) &&
+                        queriedOwners.has(owner)) ||
                     (owner && collectionOwners.has(owner)) ||
                     (location.realm && !flat && knownMarkup === undefined)
                 ) {
@@ -786,13 +834,22 @@ function reachInnerMarkup(
                             stores: (known?.stores ?? 0) + 1,
                             nextId: lowered.nextId,
                             roots: [...lowered.roots],
-                            chosen: false,
                         });
                     loweredHolders.push(store.target.object);
+                    const operands = parsedOperands.get(store);
+                    if (operands) reachRuntimeInnerHtmlFeatures(store);
                     storeSpellings.set(store, {
                         kind: STORE_SPELLING_KIND.loweredFlat,
                         chunks: uiMarkupChunks(lowered.rml),
                         substitutions: flat.substitutions,
+                        ...(operands
+                            ? {
+                                  parsed: {
+                                      operands,
+                                      chunks: uiMarkupChunks(flat.source),
+                                  },
+                              }
+                            : {}),
                     });
                     return;
                 }
@@ -840,7 +897,6 @@ function reachInnerMarkup(
                         stores: (known?.stores ?? 0) + 1,
                         nextId,
                         roots,
-                        chosen: alternatives.length > 1,
                     });
                 loweredHolders.push(store.target.object);
                 storeSpellings.set(store, {
@@ -1036,7 +1092,6 @@ function reachInnerMarkup(
             )
                 return;
             const call = expression;
-            const name = expression.callee.name;
             refusalUnit(
                 call.node,
                 () => {
@@ -1091,28 +1146,11 @@ function reachInnerMarkup(
                             call.node,
                             `Retained UI querySelector selector '${selector}' is not lowered.`,
                         );
-                    const nodes = uiMarkupElements(markup.roots).filter(
-                        (node) => uiMarkupMatches(node, query),
-                    );
-                    const all = name.endsWith("All");
-                    if (!all && nodes.length === 0)
-                        refuse(
-                            call.node,
-                            `Retained UI querySelector('${selector}') requires a matching node in a complete static innerHTML subtree.`,
-                        );
-                    storeSpellings.set(
-                        call,
-                        markup.chosen
-                            ? {
-                                  kind: STORE_SPELLING_KIND.markupQuery,
-                                  nodes: uiMarkupElements(markup.roots),
-                                  query,
-                              }
-                            : {
-                                  kind: STORE_SPELLING_KIND.markupQuery,
-                                  nodes: all ? nodes : nodes.slice(0, 1),
-                              },
-                    );
+                    storeSpellings.set(call, {
+                        kind: STORE_SPELLING_KIND.markupQuery,
+                        nodes: uiMarkupElements(markup.roots),
+                        query,
+                    });
                 },
                 () => undefined,
             );
@@ -1183,8 +1221,7 @@ function flatString(
 
 /**
  * The stores the engine's state joins, by their owner's kind: a mesh's id
- * and a light's include set, which join when the set is stored
- * (`includedMeshesDefinition`).
+ * and a light's include set (`light_affects_mesh`).
  */
 export function joinedStoreKind(
     owner: string | undefined,
@@ -1591,11 +1628,6 @@ export function fetchedBytesFiles(
     return call && state.fetchedFiles.get(call);
 }
 
-/**
- * Post-walk DOM and UI lowering passes: created `<style>` elements, known
- * style attributes, `innerHTML` markup lowering, gamepad member checks,
- * `instanceof` DOM checks, and host-page markup binding.
- */
 /** The document's URL with the query generation starts it at. */
 function generationHref(options: ReachState["options"]): string {
     return deploymentLocation(
@@ -1627,6 +1659,11 @@ export function navigatesToAnotherQuery(state: ReachState): boolean {
     });
 }
 
+/**
+ * Post-walk DOM and UI lowering passes: created `<style>` elements, known
+ * style attributes, `innerHTML` markup lowering, gamepad member checks,
+ * `instanceof` DOM checks, and host-page markup binding.
+ */
 export function reachUiPostPasses(state: ReachState): {
     readonly lines: string[];
     readonly surface: boolean;
@@ -1959,15 +1996,11 @@ export function reachUiPostPasses(state: ReachState): {
                                           found.add(direct);
                                           continue;
                                       }
-                                      for (const alt of urlStringsOf(
-                                          state,
-                                          arg,
-                                      ) ?? [])
-                                          found.add(alt);
+                                      const known = urlStringsOf(state, arg);
+                                      if (!known) return undefined;
+                                      for (const alt of known) found.add(alt);
                                   }
-                                  return found.size > 0
-                                      ? [...found]
-                                      : undefined;
+                                  return [...found];
                               })())
                             : undefined;
                     if (!sheets || sheets.length === 0)
@@ -1990,11 +2023,21 @@ export function reachUiPostPasses(state: ReachState): {
                     state.storeSpellings.set(expression, {
                         kind: STORE_SPELLING_KIND.styleSheet,
                         dynamic: true,
-                        statements: (engine, element) =>
-                            loweredSheets.map(
-                                ({ source, lowered }, index) =>
-                                    `${index === 0 ? "if" : "else if"} (bbl_css == ${stringLiteral(source)}) { ${state.uiStyles.uiStyleSheetCpp(engine, element, lowered).join(" ")} }`,
+                        statements: (engine, element) => [
+                            storedArmsCpp(
+                                "bbl_css",
+                                loweredSheets.map(({ source, lowered }) => ({
+                                    source,
+                                    body: state.uiStyles
+                                        .uiStyleSheetCpp(
+                                            engine,
+                                            element,
+                                            lowered,
+                                        )
+                                        .join(" "),
+                                })),
                             ),
+                        ],
                     });
                 },
                 () => undefined,

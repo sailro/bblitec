@@ -40,7 +40,7 @@ const liveTextScenes: ReadonlySet<string> = new Set(
         .filter((scene) => scene.parity?.neutralityPartition)
         .map((scene) => scene.id),
 );
-import { isMainModule, parseFlags } from "./tooling/flags.js";
+import { type ParsedFlags, runCli } from "./tooling/flags.js";
 import {
     artifactDirectory,
     parityCanvasReportPath,
@@ -424,6 +424,8 @@ interface VerifyStatusOptions {
      * with the default report roots; unchecked otherwise.
      */
     generatedRoot?: string;
+    /** Check this scene's rows alone, without the table's own order and format. */
+    sceneId?: string;
 }
 
 interface StatusVerdict {
@@ -463,14 +465,19 @@ export function verifyStatus(options: VerifyStatusOptions = {}): StatusVerdict {
         const stale = stamps[index]?.slice(0, 12) ?? "unstamped";
         return `measured another build of ${tree} (report ${stale}, tree ${current.slice(0, 12)}); run 'npm run scene -- parity ${sceneId}' before verifying.`;
     };
-    const rows = parsePublishedRows(readFileSync(statusPath, "utf8"));
-    if (rows.length === 0) {
-        problems.push(
-            `${statusPath}: no measured rows found; the table format changed.`,
-        );
-        return { problems, exempt };
+    const { sceneId: selected } = options;
+    const table = parsePublishedRows(readFileSync(statusPath, "utf8"));
+    const rows =
+        selected === undefined
+            ? table
+            : table.filter((row) => row.sceneId === selected);
+    if (selected === undefined) {
+        if (rows.length === 0)
+            problems.push(
+                `${statusPath}: no measured rows found; the table format changed.`,
+            );
+        problems.push(...outOfOrderRows(rows, statusPath));
     }
-    problems.push(...outOfOrderRows(rows, statusPath));
     problems.push(...coverageProblems(rows, statusPath));
     problems.push(...spellingProblems(rows, statusPath));
     problems.push(
@@ -528,12 +535,7 @@ export function verifyStatus(options: VerifyStatusOptions = {}): StatusVerdict {
     return { problems, exempt };
 }
 
-function main(): void {
-    const parsed = parseFlags(
-        process.argv.slice(2),
-        { value: ["--status", "--artifacts", "--canvas"] },
-        "verify-status",
-    );
+function main(parsed: ParsedFlags): void {
     const artifacts = parsed.values.get("--artifacts");
     const status = parsed.values.get("--status");
     const canvas = parsed.values.get("--canvas");
@@ -569,6 +571,13 @@ function main(): void {
     );
 }
 
-if (isMainModule(import.meta.url)) {
-    main();
-}
+runCli(
+    import.meta.url,
+    {
+        name: "status:verify",
+        flags: { value: ["--status", "--artifacts", "--canvas"] },
+        summary:
+            "check docs/status.md (--status) against the parity reports under artifacts/ (--artifacts, --canvas)",
+    },
+    main,
+);

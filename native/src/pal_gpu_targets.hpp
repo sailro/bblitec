@@ -11,6 +11,7 @@
 #include <bblite/features/effect_task_scissor.hpp>
 #include <bblite/features/render_task_transmission.hpp>
 #include <bblite/features/depth_resolve_task.hpp>
+#include <bblite/features/csm_static_cache.hpp>
 
 #include <bblite/runtime.hpp>
 #include <bblite/upstream/render_capabilities.hpp>
@@ -18,11 +19,15 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
 #include <bblite/upstream/pinned_texture.hpp>
+#if BBLITE_CSM_STATIC_CACHE
+#include <bblite/upstream/csm_static_cache.hpp>
+#endif
 #if BBLITE_RENDER_TASK_TRANSMISSION
 #include <bblite/upstream/pinned_task_transmission.hpp>
 #endif
@@ -48,8 +53,9 @@ namespace bbl::pal {
 bool geometry_depth_is_borrowed(const Engine& engine, std::size_t task);
 /**
  * Whether a task samples a geometry task's depth (`visit_task_textures`),
- * as SSAO does through a depth-only view: the attachment is then the pin's
- * `depth32float` and is stored.
+ * as SSAO does through a depth-only view, or may: a depth pyramid's
+ * `source()` names any single-sampled one in any frame. The attachment is
+ * then the pin's `depth32float` and is stored.
  */
 bool geometry_depth_is_sampled(const Engine& engine, std::size_t task);
 
@@ -309,7 +315,7 @@ inline bool depth_needed_after(const Engine& engine, std::span<const TaskHandle>
                 return true;
             break;
         case FrameTaskKind::depth_pyramid:
-            if (ref_reads_target(next.depth_pyramid.source))
+            if (next.depth_pyramid.source && ref_reads_target(*next.depth_pyramid.source))
                 return true;
             break;
         case FrameTaskKind::ssr:
@@ -321,7 +327,8 @@ inline bool depth_needed_after(const Engine& engine, std::span<const TaskHandle>
                 const FrameTaskRecord& candidate = handle_at(engine.frame_tasks, pyramid_handle);
                 if (candidate.kind == FrameTaskKind::depth_pyramid &&
                     candidate.depth_pyramid.pyramid == next.ssr.depth_pyramid &&
-                    ref_reads_target(candidate.depth_pyramid.source))
+                    candidate.depth_pyramid.source &&
+                    ref_reads_target(*candidate.depth_pyramid.source))
                     return true;
             }
             break;
@@ -437,14 +444,8 @@ using upstream::transmission_grab_size;
 using upstream::transmission_sampler_max_anisotropy;
 
 inline std::uint32_t render_target_mip_level_count(std::uint32_t width, std::uint32_t height) {
-    const std::uint32_t side = (std::max)(1u, (std::max)(width, height));
-    std::uint32_t levels = 1u;
-    std::uint32_t v = side;
-    while (v > 1u) {
-        v >>= 1u;
-        ++levels;
-    }
-    return levels;
+    return static_cast<std::uint32_t>(
+        upstream::mip_level_count((std::max)(1u, width), (std::max)(1u, height)));
 }
 
 inline std::uint32_t transmission_grab_mip_count() {
@@ -478,9 +479,7 @@ struct TaskColorPassShape {
     bool swapchain = false;
     /** The temporal source arm, whose pass is encoded outside the task. */
     bool temporal = false;
-    /** Compiler-owned scene stages, whose billboards interleave the transparent list. */
-    bool billboard_stages = false;
-    /** External renderables, which interleave the transparent list too. */
+    /** External renderables, which interleave the transparent list. */
     bool external_renderables = false;
 };
 
@@ -504,9 +503,6 @@ public:
         if (shape.temporal)
             throw std::runtime_error(
                 "Render-task transmission with temporal anti-aliasing is not lowered.");
-        if (shape.billboard_stages)
-            throw std::runtime_error(
-                "Render-task transmission with billboard scene stages is not lowered.");
         if (shape.external_renderables)
             throw std::runtime_error(
                 "Render-task transmission with external renderables is not lowered.");
@@ -609,6 +605,113 @@ struct EffectTaskDraw {
     (void)target_height;
 #endif
     return {};
+}
+
+/** The task a scene's after-opaque stages follow, and the targets it drew that they draw over. */
+struct SceneStageTargets {
+    TaskHandle owner;
+    RenderTargetHandle color;
+    RenderTargetHandle depth;
+};
+
+/** Where the linear after-opaque and transparent stages draw; none without linear scene tasks. */
+[[nodiscard]] inline std::optional<SceneStageTargets> linear_stage_targets(const Engine& engine,
+                                                                           const Scene& scene) {
+    const auto& stages = scene.state->linear_scene_tasks;
+    if (!stages || stages->opaque_task.value >= engine.frame_tasks.size())
+        return std::nullopt;
+    const FrameTaskRecord& owner = handle_at(engine.frame_tasks, stages->opaque_task);
+    return SceneStageTargets{stages->opaque_task, stages->scene_texture,
+                             render_task_depth_target(owner.render)};
+}
+
+/** Where the fog's dust draws: over the linear stages, else over the default render task. */
+[[nodiscard]] inline std::optional<SceneStageTargets> dust_stage_targets(const Engine& engine,
+                                                                         const Scene& scene) {
+    if (scene.state->linear_scene_tasks)
+        return linear_stage_targets(engine, scene);
+    const TaskHandle handle = scene.state->default_render_task_handle;
+    if (handle.value >= engine.frame_tasks.size())
+        return std::nullopt;
+    const RenderTaskOptions& render = handle_at(engine.frame_tasks, handle).render;
+    return SceneStageTargets{handle, render.target, render_task_depth_target(render)};
+}
+
+/** What the scene's linear colour makes of one of its default copy tasks. */
+struct LinearCopy {
+    /** The copy does not run: the image processing resolves and presents. */
+    bool replaced = false;
+    /** The target image processing presents in its place, if any. */
+    RenderTargetHandle present{};
+};
+
+[[nodiscard]] inline LinearCopy linear_copy(const Engine& engine, const Scene& scene,
+                                            const CopyTaskOptions& copy) {
+    if (!scene.linear_scene_color_enabled())
+        return {};
+    if (copy.name == "default-resolve")
+        return {true, {}};
+    const TaskHandle handle = scene.state->default_render_task_handle;
+    if (copy.name != "default-present" || handle.value == invalid_handle)
+        return {};
+    return {true, handle_at(engine.frame_tasks, handle).render.target};
+}
+
+/**
+ * Whether a backend's frame-graph textures still are the ones the records plan for a
+ * `width` x `height` surface; their lifecycles then catch up with their records.
+ */
+template <class State>
+[[nodiscard]] bool frame_graph_textures_current(const State& state, const Engine& engine,
+                                                std::uint32_t width, std::uint32_t height) {
+    if (state.render_targets_version != engine.render_targets_version ||
+        state.render_targets.size() != engine.render_targets.size() ||
+        state.frame_graph_width != width || state.frame_graph_height != height ||
+        surface_targets_changed(engine, state.render_targets, width, height))
+        return false;
+    synchronize_render_target_lifecycles(engine);
+    return true;
+}
+
+/**
+ * Every shadow map is released with the frame-graph textures, so what a generator or its
+ * static cascade cache rendered no longer exists: the next frame renders each again.
+ */
+template <class State>
+void invalidate_released_shadow_maps([[maybe_unused]] State& state,
+                                     [[maybe_unused]] const Engine& engine) {
+#if BBLITE_SHADOW_RECEIVERS
+    state.shadow_refresh.invalidate_rendered_maps();
+#endif
+#if BBLITE_CSM_STATIC_CACHE
+    for (const ShadowGeneratorRecord& generator : engine.shadow_generators) {
+        if (generator.csm_cache)
+            upstream::csm_static_cache_invalidate_layers(*generator.csm_cache);
+    }
+#endif
+}
+
+/**
+ * One slot per frame task a backend keeps resources for. A post-process task keeps one entry
+ * per pass it records, sized here rather than grown from the record path: a composite's chain
+ * is known before a frame starts and its entries own vectors worth not moving.
+ */
+template <class State> void size_frame_graph_tasks(State& state, const Engine& engine) {
+    if (state.geometry_tasks.size() < engine.frame_tasks.size())
+        state.geometry_tasks.resize(engine.frame_tasks.size());
+#if BBLITE_HAS_POST_PROCESS
+    if (state.post_process_tasks.size() < engine.frame_tasks.size())
+        state.post_process_tasks.resize(engine.frame_tasks.size());
+    for (std::size_t index = 0; index < engine.frame_tasks.size(); ++index) {
+        const FrameTaskRecord& task = engine.frame_tasks[index];
+        // A screen-space task's history copy and composite are ordinary
+        // passes in the same list, recorded by the same pass path.
+        if (task.kind != FrameTaskKind::post_process && task.kind != FrameTaskKind::screen_space)
+            continue;
+        if (state.post_process_tasks[index].size() < task.post_process.passes.size())
+            state.post_process_tasks[index].resize(task.post_process.passes.size());
+    }
+#endif
 }
 
 /**

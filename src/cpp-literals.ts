@@ -142,18 +142,11 @@ const VALUES_PER_LINE = 64;
  * An empty stream has no array to bound -- a zero-length C array is not
  * C++ -- so it answers with the empty vector or span and declares nothing.
  */
-type CppArrayTableRegistrar = (
-    symbol: string,
-    elementType: string,
-    elements: string[],
-) => string;
-
 export function cppArrayDeclaration(
     symbol: string,
     elementType: string,
     values: ArrayLike<number>,
     spell: (value: number) => string,
-    registerTable?: CppArrayTableRegistrar,
     resultMode: "vector" | "span" = "vector",
 ): { readonly lines: readonly string[]; readonly expression: string } {
     const resultType =
@@ -185,16 +178,6 @@ export function cppArrayDeclaration(
         }
         return text;
     });
-    if (registerTable) {
-        const table = registerTable(symbol, elementType, spelled);
-        return {
-            lines: [],
-            expression:
-                resultMode === "span"
-                    ? `${resultType}(${table})`
-                    : `${resultType}(${table}.begin(), ${table}.end())`,
-        };
-    }
     const lines = [`static const ${elementType} ${symbol}[] = {`];
     for (let start = 0; start < spelled.length; start += VALUES_PER_LINE) {
         lines.push(
@@ -335,8 +318,13 @@ export function moduleCppStem(modulePath: string): string {
 export function cppIdentifier(name: string): string {
     const cleaned = sanitizeCppIdentifier(name);
     const prefixed = /^[0-9]/.test(cleaned) ? `_${cleaned}` : cleaned;
-    return cppKeywords.has(prefixed) ? `${prefixed}_` : prefixed;
+    return cppKeywords.has(prefixed) || platformMacros.has(prefixed)
+        ? `${prefixed}_`
+        : prefixed;
 }
+
+/** Words `windows.h` defines as macros, in units that include it before generated code. */
+const platformMacros: ReadonlySet<string> = new Set(["far", "near"]);
 
 const cppKeywords: ReadonlySet<string> = new Set([
     "alignas",
@@ -437,3 +425,9 @@ const cppKeywords: ReadonlySet<string> = new Set([
     "xor",
     "xor_eq",
 ]);
+
+export const indentUnit = "    ";
+
+export function indent(lines: readonly string[]): string[] {
+    return lines.map((line) => (line === "" ? line : `${indentUnit}${line}`));
+}

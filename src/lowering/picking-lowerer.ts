@@ -1,4 +1,5 @@
 import type { PinnedCallSpelling } from "./pinned-numeric-lowerer.js";
+import { recordLiteralCpp } from "./pinned-numeric-lowerer.js";
 import ts from "typescript";
 import { jsToUint32Call } from "./pinned-operators.js";
 import { LoweredSource, LoweringContext } from "./context.js";
@@ -8,7 +9,7 @@ import {
     PinnedNumericLowerer,
 } from "./pinned-numeric-lowerer.js";
 
-import { normalizeVec3Call } from "./pinned-normalize-vec3.js";
+import { normalizeVec3Call, pinnedVec3Include } from "./pinned-vec3.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import { pinnedHeader } from "./pinned-header.js";
 import {
@@ -22,6 +23,7 @@ import {
     sameSource,
     soleBindingName,
     isOneOfSources,
+    soleDeclaration,
 } from "../compiler/syntax.js";
 
 /** The pinned modules the detailed pipeline's CPU half lives in. */
@@ -174,6 +176,7 @@ export class PickingLowerer {
         return pinnedHeader(
             [
                 "<bblite/js_data.hpp>",
+                "<bblite/units/pick_pointer.hpp>",
                 "",
                 "<algorithm>",
                 "<array>",
@@ -286,9 +289,7 @@ inline std::uint32_t decode_pick_id(const std::uint8_t* color_data) {
         );
         const statements = declaration.body!.statements;
         const declares = (statement: ts.Statement, name: string): boolean =>
-            ts.isVariableStatement(statement) &&
-            statement.declarationList.declarations.length === 1 &&
-            sameSource(statement.declarationList.declarations[0]!.name, name);
+            sameSource(soleDeclaration(statement)?.name, name);
         const first = statements.findIndex((statement) =>
             declares(statement, "backingWidth"),
         );
@@ -485,20 +486,7 @@ inline std::uint32_t decode_pick_id(const std::uint8_t* color_data) {
                 return undefined;
             },
         });
-        return `/**
- * What \`pickAsyncImpl\`'s preamble hands the rest of the pick: the viewport
- * extent (\`w\`, \`h\`) the sheared projection and the readback are built at,
- * the sampled point inside it, and the unsheared view projection (\`vp\`).
- */
-struct PickPointer {
-    double w = 0.0;
-    double h = 0.0;
-    double sample_x = 0.0;
-    double sample_y = 0.0;
-    std::array<float, 16> view_projection{};
-};
-
-// ${this.context.provenance(gpuPickerModule, "pickAsyncImpl")}
+        return `// ${this.context.provenance(gpuPickerModule, "pickAsyncImpl")}
 // The pointer mapping and the pick scene block, from \`backingWidth\` through
 // \`_pickVP[17]\`.
 template <typename ResolveViewport, typename ViewProjection, typename SceneBlock>
@@ -536,6 +524,13 @@ ${body}
         for (const name of ["createGpuPicker", "pickAsync", "disposePicker"]) {
             this.context.functionDeclaration(modulePath, name);
         }
+        // `pickBillboardSprite` is a wrapper over this same pass: its `_spritePick`
+        // read is the caller's, which tests `picked_kind`.
+        if (billboardPick)
+            this.context.functionDeclaration(
+                "src/sprite/picking/pick-billboard.ts",
+                "pickBillboardSprite",
+            );
         // The `filter` option's two arms, restated by the shared candidate
         // collector and both backends' pick passes: a mesh the predicate
         // refuses neither answers nor occludes, and a filtered pick takes
@@ -562,18 +557,19 @@ ${body}
             header: "",
             source: `// ${this.context.provenance(modulePath, "pickAsync")}
 #include <bblite/runtime.hpp>
+#include <bblite/units/picking.hpp>
 #include <bblite/js_data.hpp>
 #include <bblite/upstream/camera_math.hpp>
 ${
     detailed
-        ? "#include <bblite/upstream/pinned_normalize_vec3.hpp>\n" +
-          "#include <bblite/upstream/renderer_plan.hpp>\n"
+        ? pinnedVec3Include + "#include <bblite/upstream/renderer_plan.hpp>\n"
         : ""
 }
 #include <cmath>
 ${detailed ? "#include <limits>\n" : ""}#include <stdexcept>
 ${detailed ? "#include <vector>\n" : ""}
 namespace bbl {
+using namespace picking_detail;
 
 namespace {
 
@@ -586,31 +582,8 @@ ${invertMat4}
 ${unprojectPoint}
 ${detailed ? this.lowerDetailedHelpers() : ""}
 
-GpuPickerRecord& picker_record(
-    Engine& engine,
-    GpuPickerHandle picker) {
-    if (picker.value >= engine.gpu_pickers.size()) {
-        throw std::runtime_error("Invalid GPU picker handle.");
-    }
-    return ${recordAt("engine.gpu_pickers", "picker")};
-}
-
 } // namespace
 
-// The pinned record starts with no device and no targets; both are made
-// on the first pick, which is why a picker created before the loop starts
-// costs nothing.
-GpuPickerHandle create_gpu_picker(Scene& scene) {
-    if (!scene.engine) {
-        throw std::runtime_error(
-            "createGpuPicker requires a scene bound to an engine.");
-    }
-    Engine& engine = *scene.engine;
-    engine.gpu_pickers.push_back(GpuPickerRecord{});
-    engine.gpu_pickers.back().scene = scene.state;
-    return GpuPickerHandle{
-        static_cast<std::uint32_t>(engine.gpu_pickers.size() - 1)};
-}
 ${detailed ? this.lowerDetailedEntryPoints() : ""}
 ${detailed || pointerDrag ? this.lowerPickRay() : ""}
 // ${this.context.provenance(modulePath, "pickAsync")}
@@ -670,39 +643,6 @@ PickingInfo gpu_pick(
     return gpu_pick_through_hook(engine, picker, x, y, &options);
 }
 
-// The name a pick resolved to, read where the scene asks for it rather
-// than captured at pick time: upstream \`pickedMesh\` is a live node
-// reference, so a scene that renames the node between the pick and the
-// read sees the new name.
-std::string picked_node_name(
-    const Engine& engine,
-    const PickingInfo& info) {
-    switch (info.picked_kind) {
-        case PickedNodeKind::mesh:
-            return ${recordAt("engine.meshes", "picked_mesh(info)")}.name;
-        case PickedNodeKind::splat_mesh:
-            return engine.splat_meshes[info.picked_index].name;
-        // A billboard sprite is not a node: the pin leaves
-        // \`info.pickedMesh\` null for it and hangs \`_spritePick\` on the
-        // info instead, so there is no name to read through.
-        case PickedNodeKind::billboard_sprite:
-        case PickedNodeKind::none:
-            break;
-    }
-    return {};
-}
-
-std::string picked_node_name(const PickingInfo& info) {
-    return picked_node_name(picking_engine(info), info);
-}
-
-js::Nullable<js::Tuple<3>> picked_point(
-    const PickingInfo& info) {
-    return info.picked_point
-        ? js::Nullable<js::Tuple<3>>{*info.picked_point}
-        : js::Nullable<js::Tuple<3>>{};
-}
-
 // The basic picker still reconstructs \`pickedPoint\`; only \`ray\` is gated by
 // the detailed flag. This is the pinned readback formula over its original
 // (un-sheared) view projection, sampled NDC and r32float depth attachment --
@@ -720,22 +660,34 @@ void populate_picked_point(
     if (!inverse) return;
     info.picked_point = unproject_point(
         *inverse,
-        2.0 * sample_x / width - 1.0,
-        1.0 - 2.0 * sample_y / height,
+        ${this.pickedNdc("ndcX")},
+        ${this.pickedNdc("ndcY")},
         depth);
 }
 
 ${this.lowerPickedDistance()}
 
-// The backend owns the resources, so it frees them through the same hook
-// it installed; the record only stops answering.
-void dispose_picker(Engine& engine, GpuPickerHandle picker) {
-    picker_record(engine, picker).disposed = true;
-}
-${billboardPick ? this.lowerBillboardWrapper() : ""}
 } // namespace bbl
+#include <bblite/detail/picking_impl.inl>
 `,
         };
+    }
+
+    /** One NDC coordinate of the sampled pixel, as `pickAsyncImpl` states it. */
+    private pickedNdc(name: "ndcX" | "ndcY"): string {
+        const { file, declaration } = this.context.functionDeclaration(
+            gpuPickerModule,
+            "pickAsyncImpl",
+        );
+        return new PinnedNumericLowerer(file, {
+            calls: new Map(),
+            bindings: new Map<string, PinnedBinding>([
+                ["sampleX", { cpp: "sample_x", type: "scalar" }],
+                ["sampleY", { cpp: "sample_y", type: "scalar" }],
+                ["w", { cpp: "width", type: "scalar" }],
+                ["h", { cpp: "height", type: "scalar" }],
+            ]),
+        }).expression(this.context.variableInitializer(declaration, name));
     }
 
     /**
@@ -883,11 +835,7 @@ ${billboardPick ? this.lowerBillboardWrapper() : ""}
                     PICK_INFO_RAY,
                     ...tupleMembers("ray.direction", "info.ray->direction"),
                 ]),
-                returns: {
-                    type: "bool",
-                    value: (lowerer, expression) =>
-                        lowerer.expression(expression!),
-                },
+                returns: "bool",
             },
         );
         const populate = lowerPinnedFunction(
@@ -1155,20 +1103,6 @@ ${this.lowerPickedNormalImpl(calls)}
             "enableDetailedPicking",
         );
         return `
-// ${this.context.provenance(detailedModule, "enableDetailedPicking")}
-// Upstream this is a FEATURE PROBE rather than a flag:
-// \`picker._detailedPicking = engine._device.features.has("primitive-index")\`,
-// and a device without the feature leaves the picker coarse. Every
-// backend this port builds reaches that feature -- Dawn requests it from
-// the adapter, and Tint lowers \`@builtin(primitive_index)\` onto the core
-// D3D12 \`SV_PrimitiveId\` for SDL_GPU -- and a device that could not
-// would fail the detailed pipeline's own shader module rather than
-// answering a pick the scene cannot tell apart from a hit. So the arm
-// that silently stays coarse is not composed; the throw is the answer.
-void enable_detailed_picking(Engine& engine, GpuPickerHandle picker) {
-    picker_record(engine, picker).detailed = true;
-}
-
 // ${this.context.provenance(helpersModule, "getPickedNormal")}
 // The pinned body above reads the live mesh resolved from this handle.
 js::Nullable<js::Tuple<3>> picked_normal(
@@ -1347,9 +1281,7 @@ void populate_pick_ray(
             declaration,
             (node): node is ts.VariableStatement =>
                 ts.isVariableStatement(node) &&
-                node.declarationList.declarations.length === 1 &&
-                ts.isIdentifier(node.declarationList.declarations[0]!.name) &&
-                node.declarationList.declarations[0]!.name.text === "origin",
+                sameSource(soleDeclaration(node)?.name, "origin"),
         );
         const originStatement = origins[0];
         if (origins.length !== 1 || !originStatement) {
@@ -1419,7 +1351,7 @@ void populate_pick_ray(
                 ],
             ]),
 
-            vec3Literal: (x, y, z) => `Vec3d{${x}, ${y}, ${z}}`,
+            recordLiteral: recordLiteralCpp,
             statement: (statement, inner, indent) => {
                 if (statement === originStatement) {
                     return [
@@ -1442,39 +1374,5 @@ double picked_distance(const CameraRecord& camera, const PickingInfo& info) {
     const std::array<double, 3>& point = *info.picked_point;
 ${body}
 }`;
-    }
-
-    /**
-     * `pickBillboardSprite`, which is a wrapper and nothing else.
-     *
-     * Upstream it creates a throwaway picker, runs the shared
-     * `pickAsync`, and reads the `_spritePick` payload the billboard
-     * contributor hung on the info. All three statements survive: the
-     * picker is still created and disposed per call (its record costs one
-     * vector slot and the GPU resources are the renderer's), and the
-     * payload read is the caller's -- the compiled call site tests
-     * `picked_kind` and builds the scene's own record.
-     *
-     * `distance` is the second half the pin computes beside `pickedPoint`,
-     * which the shared resolve stores (`lowerPickedDistance`).
-     */
-    private lowerBillboardWrapper(): string {
-        const wrapperModule = "src/sprite/picking/pick-billboard.ts";
-        this.context.functionDeclaration(wrapperModule, "pickBillboardSprite");
-        return `
-// ${this.context.provenance(wrapperModule, "pickBillboardSprite")}
-// The pin's \`picker ?? createGpuPicker(scene)\` with no caller-owned
-// picker, and its \`finally\` disposing only what it made.
-PickingInfo pick_billboard_sprite(
-    Engine& engine,
-    Scene& scene,
-    double x,
-    double y) {
-    const GpuPickerHandle picker = create_gpu_picker(scene);
-    const PickingInfo info = gpu_pick(engine, picker, x, y);
-    dispose_picker(engine, picker);
-    return info;
-}
-`;
     }
 }

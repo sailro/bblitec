@@ -25,12 +25,13 @@ import {
 } from "./model.js";
 import { absentAt } from "./storage-absences.js";
 import { mayFallThrough, walkFunction } from "./walk.js";
-import type { HandleKind } from "../compiler/data-types/model.js";
+import type { HandleKind } from "../compiler/data-types/handle-kinds.js";
 import {
     isHandleKind,
     SCENE_NODE_HANDLES,
 } from "../compiler/data-types/handles.js";
 import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
+import { ownContainers } from "./engine.js";
 import { engineOperation, FRAME_GRAPH_CONTEXT } from "../engine-operations.js";
 import type { StorageFlowResult } from "./storage-flow.js";
 import { createValueKinds } from "./storage-kinds.js";
@@ -160,6 +161,7 @@ export function createRepresentationResolver(
         entryLoops,
         tested,
         numericOperands,
+        emptySlots,
         nodes,
         returns,
         fieldsOf,
@@ -170,6 +172,9 @@ export function createRepresentationResolver(
         storesOf,
     } = flow;
 
+    /** Whether `value` is asserted present, and checked so where it is read. */
+    const assertsPresent = (value: IrExpression): boolean =>
+        assertedPresent(value) && !emptySlots.unasserted.has(value);
     /** The one native object every store of a field slot produces (`producedHandle`). */
     const producedSlot = (layout: IrLayout, name: string) => {
         const stores = storesOf(layout, name);
@@ -642,6 +647,17 @@ export function createRepresentationResolver(
         return voidOnly;
     };
 
+    /** Whether a place typed as a container may hold one the program makes, whose object is then what it holds. */
+    const mayBeOwnContainer = (
+        place: FlowNode | undefined,
+        type: ts.Type,
+    ): boolean =>
+        place !== undefined &&
+        engineHandleKind(checker.getNonNullableType(type)) === "asset" &&
+        (place.values.some(isLayout) ||
+            (nativeState?.opaque.has(place) === true &&
+                ownContainers(program).length > 0));
+
     const computeRepresentation = (value: IrStored): IrRepresentation => {
         if ("body" in value) {
             const result = representationOf(
@@ -685,7 +701,11 @@ export function createRepresentationResolver(
                                   }
                                 : { kind: "dynamic" }
                             : (result.kind === "handle" &&
-                                    returnsDynamicHandle(value)) ||
+                                    (returnsDynamicHandle(value) ||
+                                        mayBeOwnContainer(
+                                            storedNode(value),
+                                            value.returnType,
+                                        ))) ||
                                 (!value.async &&
                                     !value.generator &&
                                     isPrimitiveRep(result) &&
@@ -704,11 +724,21 @@ export function createRepresentationResolver(
         // A native local boxed for the operation reading it.
         if ("kind" in value && nativeState?.boxedReads.has(value))
             return { kind: "dynamic" };
+        // An asserted read that gives the undefined it finds is the read.
+        if (
+            "kind" in value &&
+            value.kind === "view" &&
+            emptySlots.unasserted.has(value)
+        )
+            return representation(value.value);
         // An allocation storage holds natively.
         const place =
             nativeState && groupRepresentationFn
                 ? storedNode(value)
                 : undefined;
+        // A container an operation gives back (`WeakRef.prototype.deref`).
+        if (place?.values.length === 0 && mayBeOwnContainer(place, value.type))
+            return { kind: "dynamic" };
         if (place && place.values.length > 0) {
             const valueLocal = !("kind" in value)
                 ? value
@@ -754,12 +784,16 @@ export function createRepresentationResolver(
                     (value.kind === "array" || value.kind === "object"),
             );
             if (native) return native;
-            // The program's own object, given for one of the browser's.
+            // The program's own object, given for one of the browser's or
+            // for a container the engine loads.
             if (
                 isHostType(value.type) &&
-                !engineHandleKind(checker.getNonNullableType(value.type)) &&
-                nativeState?.opaque.has(place) &&
-                place.values.some(isLayout)
+                (mayBeOwnContainer(place, value.type) ||
+                    (!engineHandleKind(
+                        checker.getNonNullableType(value.type),
+                    ) &&
+                        nativeState?.opaque.has(place) &&
+                        place.values.some(isLayout)))
             )
                 return { kind: "dynamic" };
         }
@@ -944,6 +978,15 @@ export function createRepresentationResolver(
             (value.kind === "local"
                 ? unchecked.has(value.local) && kinds.mayStray(value)
                 : kinds.strays(value) && passesForeign(value))
+        )
+            return { kind: "dynamic" };
+        // One held dynamic may be undefined, which its type leaves out.
+        if (
+            value.kind === "local" &&
+            unchecked.has(value.local) &&
+            checked.kind === "optional" &&
+            checked.absent === "null" &&
+            unboxed(checked.value)
         )
             return { kind: "dynamic" };
         return checked.kind === "handle" &&
@@ -1411,7 +1454,7 @@ export function createRepresentationResolver(
             // engine object: `entities[0] as SceneNode` names the handle a
             // native operation takes, unboxed checked as the asserted type.
             case "view": {
-                if (ts.isNonNullExpression(value.node)) return false;
+                if (assertsPresent(value)) return false;
                 const asserted = representationOf(
                     checker,
                     value.type,
@@ -1575,10 +1618,7 @@ export function createRepresentationResolver(
             case "constant":
                 return value.value === undefined;
             case "view":
-                return (
-                    !ts.isNonNullExpression(value.node) &&
-                    mayBeUndefined(value.value)
-                );
+                return !assertsPresent(value) && mayBeUndefined(value.value);
             case "element": {
                 let objectRep = representation(value.object);
                 while (objectRep.kind === "optional")
@@ -1637,7 +1677,6 @@ export function createRepresentationResolver(
             case "local":
                 return (
                     unchecked.has(value.local) ||
-                    uninitializedLocals.has(value.local) ||
                     mayRepBeUndefined(representation(value.local))
                 );
             case "logical":
@@ -1733,9 +1772,6 @@ export function createRepresentationResolver(
                 if (value) fieldStores.push([name, value]);
     // The locals a compound store or an update writes besides.
     const rewritten = new Set<IrLocal>();
-    // Locals declared without an initializer start as `undefined`, which
-    // `optional<null, T>` cannot distinguish from `null`.
-    const uninitializedLocals = new Set<IrLocal>();
     // The primitive parameters a method's caller gives an absence their type
     // leaves out: methods are bivariant, so one taking a `string` stands
     // where its interface says `string | null`.
@@ -1832,11 +1868,8 @@ export function createRepresentationResolver(
                 }
             },
             (statement) => {
-                if (statement.kind === "declare") {
-                    if (statement.initializer)
-                        stores.push([statement.local, statement.initializer]);
-                    else uninitializedLocals.add(statement.local);
-                }
+                if (statement.kind === "declare" && statement.initializer)
+                    stores.push([statement.local, statement.initializer]);
             },
         );
     /** The locals the program tells values of other kinds than their type's from (`createValueKinds`). */
@@ -1860,21 +1893,8 @@ export function createRepresentationResolver(
         promotedOptional.clear();
         uncheckedFields.clear();
         for (const local of absentParameters) unchecked.add(local);
-        for (const local of uninitializedLocals) {
-            const held = produced(local.type, producedLocals.get(local));
-            if (
-                (held.kind === "optional" &&
-                    held.absent === "null" &&
-                    unboxed(held.value)) ||
-                (!unboxed(held) &&
-                    held.kind !== "handle" &&
-                    absentOf(local.type) === "null")
-            )
-                unchecked.add(local);
-        }
         const isNarrowedPresent = (expr: IrExpression): boolean => {
-            if (expr.kind === "view" && ts.isNonNullExpression(expr.node))
-                return true;
+            if (assertsPresent(expr)) return true;
             if (absentOf(expr.type) !== "none") return false;
             const raw = unview(expr);
             if (raw.kind === "local")
@@ -1893,6 +1913,14 @@ export function createRepresentationResolver(
             }
             return false;
         };
+        /** Whether a primitive held so holds undefined apart from its other values. */
+        const holdsUndefined = (held: IrRepresentation): boolean =>
+            (held.kind === "optional" &&
+                held.absent === "undefined" &&
+                unboxed(held.value)) ||
+            (held.kind === "variant" &&
+                (held.absent === "undefined" || held.absent === "both") &&
+                held.members.every(unboxed));
         const provenCtx = getProvenCtx();
         for (let changed = true; changed;) {
             clearRepresentationMemo();
@@ -1920,6 +1948,14 @@ export function createRepresentationResolver(
                     kinds.given(local).some(heldForeign)
                 )
                     demote(local);
+            // An empty slot's undefined, as an unchecked read's.
+            for (const local of emptySlots.locals) {
+                if (unchecked.has(local) || promotedOptional.has(local))
+                    continue;
+                const held = produced(local.type, producedLocals.get(local));
+                if (isSinglePrimitive(held)) promote(local, held.kind);
+                else if (!holdsUndefined(held)) demote(local);
+            }
             for (const [local, value] of stores) {
                 if (unchecked.has(local)) continue;
                 const held = produced(local.type, producedLocals.get(local));
@@ -2002,15 +2038,7 @@ export function createRepresentationResolver(
                             // unchecked undefined as none. For a `T | null`
                             // non-unboxed local, `null` is already valid; only
                             // a possible `undefined` widens it to `both`.
-                            !(
-                                (held.kind === "optional" &&
-                                    held.absent === "undefined" &&
-                                    unboxed(held.value)) ||
-                                (held.kind === "variant" &&
-                                    (held.absent === "undefined" ||
-                                        held.absent === "both") &&
-                                    held.members.every(unboxed))
-                            ) &&
+                            !holdsUndefined(held) &&
                             (absentOf(local.type) === "null"
                                 ? mayBeUndefined(value)
                                 : mayBeUnchecked(value))
@@ -2058,15 +2086,7 @@ export function createRepresentationResolver(
                 } else if (
                     !unboxed(held) &&
                     held.kind !== "handle" &&
-                    !(
-                        (held.kind === "optional" &&
-                            held.absent === "undefined" &&
-                            unboxed(held.value)) ||
-                        (held.kind === "variant" &&
-                            (held.absent === "undefined" ||
-                                held.absent === "both") &&
-                            held.members.every(unboxed))
-                    ) &&
+                    !holdsUndefined(held) &&
                     (absentOf(local.type) === "null"
                         ? mayBeUndefined(value)
                         : mayBeUnchecked(value))

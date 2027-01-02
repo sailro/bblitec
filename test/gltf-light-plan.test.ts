@@ -10,9 +10,9 @@ import {
     packagedGltfMeshPlan,
 } from "../src/gltf-mesh-plan.js";
 import { gltfNodeLights } from "../src/pinned-material-arms.js";
-import { gltfLoadPromise } from "../src/lowering/gltf/load-promise.js";
 import { GltfLowerer } from "../src/lowering/gltf/loader.js";
 import { LoweringContext } from "../src/lowering/context.js";
+import { LightLowerer } from "../src/lowering/light-lowerer.js";
 import { buildGlb } from "./glb-fixture.js";
 import { doctoredContext } from "./doctored-store.js";
 import {
@@ -21,7 +21,6 @@ import {
     readPackedGltfAttribute,
 } from "./gltf-mesh-fixture.js";
 import {
-    cppFunction,
     cppSection,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
@@ -338,34 +337,21 @@ test("native light transport preserves source worlds, registration aliases and n
     );
     const loader = new GltfLowerer(new LoweringContext()).lowerLoaderAdapter({
         animationPointer: true,
+        punctualLights: true,
     }).source;
     const file = resolve(directory, "check.cpp"),
         executable = resolve(directory, "check.exe");
     writeFileSync(
         file,
         `#include <bblite/runtime.hpp>
-#include <bblite/ts_runtime.hpp>
+#include <bblite/units/gltf_animation.hpp>
+#include <bblite/units/gltf_loader.hpp>
 #include <bit>
 #include <cassert>
 #include <fstream>
 namespace bbl {
-${gltfLoadPromise}
-${[
-    "ts::JsonValue required(",
-    "std::optional<ts::JsonValue> optional(",
-    "std::size_t unsigned_value(",
-    "template <typename Prepared, typename Compute> auto take_prepared(Prepared* prepared,",
-    "template <typename Prepared, typename Compute> auto take_prepared(std::vector<Prepared>* prepared,",
-    "struct AnimatedLightBinding {",
-    "struct PreparedGltfLight {",
-    "template <typename Accessors, typename ReadMatrix> PreparedGltfLight prepare_gltf_light(",
-]
-    .map(
-        (signature) =>
-            cppFunction(loader, signature) +
-            (signature.startsWith("struct") ? ";" : ""),
-    )
-    .join("\n")}
+${new LightLowerer(new LoweringContext()).lowerSpotCone().refresh}
+using namespace gltf_detail;
 struct WorldView { std::string type = "VEC4"; int component_type = 5126; std::size_t count = 4; std::array<float, 16> matrix{}; };
 void check(const nlohmann::json& input) {
     const auto mesh_plan = ts::JsonValue::from_native(input.at("plan"));
@@ -385,25 +371,24 @@ ${cppSection(loader, "    std::vector<LightHandle> loaded_lights;", "    const a
     for (std::size_t i = 0; i < expected.at("lights").size(); ++i) {
         const auto& source = expected.at("lights")[i]; const auto& light = engine.lights[i + 2];
         const auto& world = accessors.at(source.at("world").get<std::size_t>()).matrix;
-        const auto bits = [](float value) { return std::bit_cast<std::uint32_t>(value); };
+        const auto bits = [](double value) { return std::bit_cast<std::uint64_t>(value); };
         assert(bits(light.position.x) == bits(world[12]) && bits(light.position.y) == bits(world[13]) && bits(light.position.z) == bits(world[14]));
         if(source.contains("direction")) {
             const auto& direction=source.at("direction");
-            assert(bits(light.direction.x)==bits(direction[0].get<float>()) && bits(light.direction.y)==bits(direction[1].get<float>()) && bits(light.direction.z)==bits(direction[2].get<float>()));
+            assert(bits(light.direction.x)==bits(direction[0].get<double>()) && bits(light.direction.y)==bits(direction[1].get<double>()) && bits(light.direction.z)==bits(direction[2].get<double>()));
         }
         const auto& diffuse = source.at("diffuse"); const auto& specular = source.at("specular");
-        assert(light.diffuse_color.r == diffuse[0].get<float>() && light.diffuse_color.g == diffuse[1].get<float>() && light.diffuse_color.b == diffuse[2].get<float>());
-        assert(light.specular_color.r == specular[0].get<float>() && light.specular_color.g == specular[1].get<float>() && light.specular_color.b == specular[2].get<float>());
-        assert(light.intensity == source.at("intensity").get<float>());
-        const double range = source.value("range", static_cast<double>(std::numeric_limits<float>::max()));
-        assert(light.range == static_cast<float>(std::min(range, static_cast<double>(std::numeric_limits<float>::max()))));
+        assert(light.diffuse_color.r == diffuse[0].get<double>() && light.diffuse_color.g == diffuse[1].get<double>() && light.diffuse_color.b == diffuse[2].get<double>());
+        assert(light.specular_color.r == specular[0].get<double>() && light.specular_color.g == specular[1].get<double>() && light.specular_color.b == specular[2].get<double>());
+        assert(light.intensity == source.at("intensity").get<double>());
+        assert(light.range == source.value("range", std::numeric_limits<double>::max()));
         const auto kind = source.at("kind").get<std::string>();
         assert(light.kind == (kind == "point" ? LightKind::point : kind == "spot" ? LightKind::spot : LightKind::directional));
         if (source.contains("spot")) {
             const auto& spot = source.at("spot");
             assert(light.angle == spot.at("angle").get<double>());
-            assert(bits(light.cos_half_angle) == bits(spot.at("cosine").get<float>()));
-            assert(light.exponent == spot.at("exponent").get<float>());
+            assert(bits(light.cos_half_angle) == bits(spot.at("cosine").get<double>()));
+            assert(light.exponent == spot.at("exponent").get<double>());
         }
         if (!source.at("node").is_null()) {
             assert(light_node_bindings.at(binding).light.value == i + 2);

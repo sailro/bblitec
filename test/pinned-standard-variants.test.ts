@@ -782,15 +782,11 @@ test("the babylon walk mirrors the generated loader's records", async () => {
 test("the native-support block flows from the pin's own declarations", async () => {
     const context = new LoweringContext(new UpstreamSourceStore());
     const flags = await importPinnedModule<{
-        NEEDS_UV: number;
         NO_COLOR_OUTPUT: number;
-        HAS_DIFFUSE_TEXTURE: number;
         DISABLE_LIGHTING: number;
-        MATERIAL_ALPHA_BLEND: number;
     }>("material/standard/standard-flags.js");
     const meshBits = await importPinnedModule<{
         MSH_HAS_MORPH_TARGETS: number;
-        MSH_HAS_THIN_INSTANCES: number;
     }>("material/mesh-features.js");
     const block = inlineCpp(
         pinnedStandardSupportBlock(context, {
@@ -810,38 +806,15 @@ test("the native-support block flows from the pin's own declarations", async () 
         }),
     );
     // The pinned values, evaluated from their own declarations rather than
-    // restated: NEEDS_UV, the pass bit, and the MSH_* runtime OR bits.
-    assert.ok(
-        block.includes(
-            `inline constexpr std::uint32_t standard_needs_uv_mask = ` +
-                `${flags.NEEDS_UV}u;`,
-        ),
-    );
+    // restated: the pass bit and the MSH_* runtime OR bit. The feature word
+    // itself is `standard-material-features.test.ts`.
     assert.ok(block.includes(`${flags.NO_COLOR_OUTPUT}u`));
-    assert.ok(block.includes(`${meshBits.MSH_HAS_MORPH_TARGETS}u`));
-    assert.ok(block.includes(`${meshBits.MSH_HAS_THIN_INSTANCES}u`));
-    // The lowered derivation carries the pin's own structure: the diffuse
-    // presence guard, the alpha-blend comparison and the disable-lighting flag.
-    assert.ok(
-        block.includes(
-            "if (material.base_color_texture.has_image() || " +
-                "material.has_diffuse_render_texture) {",
+    assert.match(
+        block,
+        new RegExp(
+            `std_msh_has_morph_targets =\\s+${meshBits.MSH_HAS_MORPH_TARGETS}u;`,
         ),
     );
-    assert.ok(
-        block.includes(
-            `features |= ${flags.HAS_DIFFUSE_TEXTURE}u; // ` +
-                "HAS_DIFFUSE_TEXTURE",
-        ),
-    );
-    assert.ok(block.includes("if (material.alpha < 1.0f) {"));
-    assert.ok(
-        block.includes(
-            `features |= ${flags.MATERIAL_ALPHA_BLEND}u; // ` +
-                "MATERIAL_ALPHA_BLEND",
-        ),
-    );
-    assert.ok(block.includes("if (material.lightmap_texture.has_image()) {"));
     // The record-gap closures: the alpha lane and the pin-default fields
     // left untouched. bump_level is one-to-one — the record stores the
     // authored level and the pinned writer derives 1 / level itself.
@@ -857,10 +830,6 @@ test("the native-support block flows from the pin's own declarations", async () 
             "props.reflection_coord_mode = material.reflection_coord_mode;",
         ),
     );
-    // The lowered derivation reaches both new record sources: the nested
-    // OPACITY_FROM_RGB arm and the 2D reflection presence.
-    assert.ok(block.includes("if (material.opacity_from_rgb) {"));
-    assert.ok(block.includes("if (material.reflection_texture.has_image()) {"));
     // The composed variants' rT/rS pair resolves through the slot table,
     // not the cube path.
     assert.ok(

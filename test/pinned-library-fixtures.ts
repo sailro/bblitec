@@ -1,9 +1,22 @@
-import type { LoweredRecordFamily } from "../src/lowering/library-record-schema.js";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import ts from "typescript";
+import { hasExportModifier } from "../src/compiler/syntax.js";
+import type { Feature } from "../src/compiler/types.js";
+import { LoweringContext } from "../src/lowering/context.js";
+import {
+    type LoweredLibrary,
+    loweredLibraryHeader,
+} from "../src/lowering/library-runtime.js";
 import { pinnedRawShaderText } from "../src/lowering/library-shaders.js";
 import {
     createJavaScriptFunction,
     transpileCommonJs,
 } from "../src/typescript-transpile.js";
+import {
+    DEFAULT_UPSTREAM_EMIT_OPTIONS,
+    emitUpstreamGenerated,
+} from "../src/upstream-lower.js";
 import { sharedUpstreamStore } from "../src/upstream-source.js";
 
 /** One pinned module's CommonJS exports under Node. */
@@ -59,22 +72,51 @@ export function pinnedModules(
     return loaded;
 }
 
-/** A lowered record family as the header a fixture includes. */
-export function recordFamilyHeader(family: LoweredRecordFamily): string {
-    const includes = [
-        "bblite/pinned_records.hpp",
-        "bblite/gpu.hpp",
-        "bblite/web_platform.hpp",
-        ...family.includes,
-    ];
-    return `#pragma once
-${includes.map((header) => `#include <${header}>`).join("\n")}
-namespace bbl {
-${family.structs}
-${family.declarations}
-${family.definitions}
-} // namespace bbl
-`;
+/**
+ * Writes `<name>.hpp`, the library's generated header with every function
+ * `modules` export as its roots, over the model and the records a program's
+ * own header has, beside the generated headers it includes. Returns the
+ * header and the include flags.
+ */
+export function writeLibraryModules(
+    directory: string,
+    name: string,
+    feature: Feature,
+    library: LoweredLibrary,
+    modules: readonly string[],
+): { header: string; includes: string[] } {
+    const context = new LoweringContext();
+    const model = library.model(context);
+    const header = loweredLibraryHeader(
+        context,
+        library,
+        modules.flatMap((module) =>
+            model.typed
+                .sourceFile(module)
+                .statements.filter(
+                    (statement): statement is ts.FunctionDeclaration =>
+                        ts.isFunctionDeclaration(statement) &&
+                        statement.name !== undefined &&
+                        statement.body !== undefined &&
+                        hasExportModifier(statement),
+                ),
+        ),
+    );
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, `${name}.hpp`), header);
+    // The fixtures run no pipeline: the headers are all they take.
+    emitUpstreamGenerated(directory, ["core", "renderer:scene", feature], {
+        ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+        meshLoDShaders: [],
+        gpsShaders: [],
+    });
+    return {
+        header,
+        includes: [
+            `/I${directory}`,
+            `/I${join(directory, "upstream/include")}`,
+        ],
+    };
 }
 
 // ── Camera ─────────────────────────────────────────────────────────────

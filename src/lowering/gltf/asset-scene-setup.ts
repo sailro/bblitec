@@ -5,7 +5,8 @@ import {
     collectionBinding,
     type PinnedBinding,
 } from "../pinned-numeric-lowerer.js";
-import { sameSource } from "../../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../../compiler/syntax.js";
+import { gltfFeatureRegistry } from "./feature-registry.js";
 
 const module = "src/loader-gltf/load-gltf.ts";
 const registryModule = "src/loader-gltf/gltf-feature-registry.ts";
@@ -85,11 +86,8 @@ export function lowerGltfAssetSceneSetup(context: LoweringContext): string {
                     );
                 return [];
             }
-            if (
-                ts.isVariableStatement(statement) &&
-                statement.declarationList.declarations.length === 1
-            ) {
-                const variable = statement.declarationList.declarations[0]!;
+            const variable = soleDeclaration(statement);
+            if (variable) {
                 if (ts.isObjectBindingPattern(variable.name)) {
                     context.assertStatementShapes(
                         statement,
@@ -200,8 +198,8 @@ export function gltfAssetSceneSetupOrder(
     context: LoweringContext,
     gaussianSplats: boolean,
     interactivity: boolean,
+    { file, rows } = gltfFeatureRegistry(context),
 ): string[] {
-    const file = context.sourceFile(registryModule);
     context.assertFunctionBodyShape(
         context.functionDeclaration(registryModule, "loadGltfFeatures")
             .declaration,
@@ -212,60 +210,33 @@ export function gltfAssetSceneSetupOrder(
     }`,
         "glTF registry order transport",
     );
-    const registry = context.variableInitializer(file, "_features");
-    if (!ts.isArrayLiteralExpression(registry))
-        context.contractError(registry, "Expected the glTF feature registry.");
     const adapters = new Map([
         [
-            "./gltf-feature-gaussian-splatting.js",
+            "src/loader-gltf/gltf-feature-gaussian-splatting.ts",
             gaussianSplats ? "gaussian_splat_setup" : undefined,
         ],
-        ["./gltf-ext-lights-image-based.js", "ibl_scene_setup"],
+        ["src/loader-gltf/gltf-ext-lights-image-based.ts", "ibl_scene_setup"],
         [
-            "./gltf-feature-interactivity.js",
+            "src/loader-gltf/gltf-feature-interactivity.ts",
             interactivity ? "interactivity_scene_setup" : undefined,
         ],
     ]);
     const seen = new Set<string>(),
         ordered: string[] = [];
-    for (const row of registry.elements) {
-        if (!ts.isArrayLiteralExpression(row) || row.elements.length !== 2)
+    for (const { row, module: feature } of rows) {
+        if (!adapters.has(feature)) continue;
+        if (seen.has(feature))
             context.contractError(
                 row,
-                "Expected a glTF trigger and feature loader.",
+                "Repeated glTF setup feature needs distinct native fragment resources.",
             );
-        const imports = context.findNodes(
-            row.elements[1]!,
-            (node): node is ts.CallExpression =>
-                ts.isCallExpression(node) &&
-                node.expression.kind === ts.SyntaxKind.ImportKeyword,
-        );
-        for (const call of imports) {
-            const path = call.arguments[0];
-            if (
-                !path ||
-                !ts.isStringLiteralLike(path) ||
-                !adapters.has(path.text)
-            )
-                continue;
-            if (seen.has(path.text))
-                context.contractError(
-                    row,
-                    "Repeated glTF setup feature needs distinct native fragment resources.",
-                );
-            context.assertExpressionShape(
-                row.elements[1]!,
-                `() => import(${JSON.stringify(path.text)})`,
-                "glTF setup feature loader",
-            );
-            seen.add(path.text);
-            const adapter = adapters.get(path.text);
-            if (adapter) ordered.push(adapter);
-        }
+        seen.add(feature);
+        const adapter = adapters.get(feature);
+        if (adapter) ordered.push(adapter);
     }
     if (seen.size !== adapters.size)
         context.contractError(
-            registry,
+            file,
             "Missing glTF scene setup feature in the registry.",
         );
     return ordered;

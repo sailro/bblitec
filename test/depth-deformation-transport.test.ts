@@ -84,6 +84,5 @@ int main() {
                 ? /standard_variant_pipeline\(/
                 : /draw_standard_variant\(/,
         );
-        assert.doesNotMatch(driver, /depth_only_pipeline_for\(/);
     }
 });

@@ -17,10 +17,11 @@ import {
     type IncomingMessage,
     type ServerResponse,
 } from "node:http";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import type { TestContext } from "node:test";
 
 import type { Feature } from "../src/compiler/types.js";
+import { pinnedDepthStateHeader } from "../src/lowering/pinned-depth-state.js";
 import {
     discoverDevelopmentTools,
     discoverWindowsBuildTools,
@@ -28,6 +29,10 @@ import {
     type DevelopmentTools,
     type WindowsBuildTools,
 } from "../src/development-tools.js";
+import { LoweringContext } from "../src/lowering/context.js";
+import { pinnedMatrixHeader } from "../src/lowering/pinned-matrix.js";
+import { pinnedVec3Header } from "../src/lowering/pinned-vec3.js";
+import { pinnedWorldTransformHeader } from "../src/lowering/pinned-world-transform.js";
 import { artifactPatchState } from "../src/patch-inventory.js";
 import {
     featureMacros,
@@ -36,6 +41,7 @@ import {
     type FeatureMacroReach,
 } from "../src/feature-macros.js";
 import {
+    DEFAULT_UPSTREAM_EMIT_OPTIONS,
     emitUpstreamGenerated,
     type UpstreamEmitOptions,
 } from "../src/upstream-lower.js";
@@ -49,6 +55,8 @@ import {
     sharedFixtureBuildCache,
     type FixtureCompile,
 } from "./native-fixture-cache.js";
+import { nativeUnitSource, unitNativeSources } from "./unit-native-sources.js";
+import { runCaptured } from "../src/tooling/logged-process.js";
 
 /** The development vcpkg install for `triplet` (the one scene builds link against). */
 export function developmentVcpkgRoot(triplet = "x64-windows"): string {
@@ -110,16 +118,46 @@ export function cppSection(
     return source.slice(start, end);
 }
 
-/** Isolate a namespace-level record, including its member implementations. */
-export function cppRecord(source: string, signature: string): string {
-    const start = source.indexOf(signature);
-    const end = source.indexOf("\n};", start);
-    assert.ok(start >= 0 && end > start, signature);
-    return source.slice(start, end + 3);
+/** Writes the generated depth convention, which the GPU headers read, under an include folder. */
+export function writePinnedDepthState(include: string): void {
+    const directory = join(include, "bblite/upstream");
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(
+        join(directory, "pinned_depth_state.hpp"),
+        pinnedDepthStateHeader(new LoweringContext()),
+    );
 }
 
-/** Isolate an emitted declaration for a CPU fixture without changing its body. */
+/**
+ * Isolate a namespace-level record, including its member implementations,
+ * read as `cppFunction` reads a function.
+ */
+export function cppRecord(source: string, signature: string): string {
+    const units = source.includes(signature)
+        ? source
+        : unitNativeSources(source);
+    const start = units.indexOf(signature);
+    const end = units.indexOf("\n};", start);
+    assert.ok(start >= 0 && end > start, signature);
+    return units.slice(start, end + 3);
+}
+
+/**
+ * Isolate a declaration of a lowered unit for a CPU fixture without changing
+ * its body, read from its native includes when the generated text has none.
+ */
 export function cppFunction(source: string, signature: string): string {
+    const found =
+        findCppFunction(source, signature) ??
+        findCppFunction(unitNativeSources(source), signature);
+    assert.ok(found, signature);
+    return found;
+}
+
+function findCppFunction(
+    source: string,
+    signature: string,
+): string | undefined {
     const pattern = signature
         .trim()
         .split(/(\s+)/)
@@ -162,7 +200,7 @@ export function cppFunction(source: string, signature: string): string {
         assert.equal(depth, 0);
         return source.slice(start, end);
     }
-    assert.fail(signature);
+    return undefined;
 }
 
 /**
@@ -185,6 +223,16 @@ export function cppDeclaration(source: string, signature: string): string {
         from = source.indexOf(signature, from + signature.length);
     }
     assert.fail(signature);
+}
+
+/** The registration of the scenes a mesh's material setter reaches, which lowered setters call. */
+export function meshMaterialSceneOwners(): string {
+    const unit = nativeUnitSource("units/scene_core.hpp");
+    return ["insert", "erase"]
+        .map((verb) =>
+            cppFunction(unit, `inline void ${verb}_mesh_material_scene(`),
+        )
+        .join("\n");
 }
 
 /**
@@ -316,7 +364,6 @@ const nativeFixtureBuildOptions: ReadonlyMap<string, string> = new Map([
     ["BBLITE_HAS_DAWN", "0"],
     ["BBLITE_DAWN_DXC", "0"],
     ["BBLITE_HAS_YYJSON", "0"],
-    ["BBLITE_HAS_LIBDEFLATE", "0"],
     ["BT_THREADSAFE", "1"],
 ]);
 const nativeFixtureReach: FeatureMacroReach = {
@@ -526,9 +573,6 @@ export function nativeFixtureArguments(
     const linksYyjson = arguments_.some((argument) =>
         /(?:^|[\\/])yyjson\.lib$/i.test(argument),
     );
-    const linksLibdeflate = arguments_.some((argument) =>
-        /(?:^|[\\/])deflate(?:static)?\.lib$/i.test(argument),
-    );
     const extraLibs: string[] = [];
     if (!compileOnly) {
         if (
@@ -538,17 +582,6 @@ export function nativeFixtureArguments(
         ) {
             const yyjsonLib = join(nativeFixtureVcpkgRoot, "lib/yyjson.lib");
             if (existsSync(yyjsonLib)) extraLibs.push(yyjsonLib);
-        }
-        if (
-            !linksLibdeflate &&
-            defined.has("BBLITE_HAS_LIBDEFLATE") &&
-            defined.get("BBLITE_HAS_LIBDEFLATE") !== "0"
-        ) {
-            const deflateLib = [
-                join(nativeFixtureVcpkgRoot, "lib/deflate.lib"),
-                join(nativeFixtureVcpkgRoot, "lib/deflatestatic.lib"),
-            ].find((candidate) => existsSync(candidate));
-            if (deflateLib) extraLibs.push(deflateLib);
         }
     }
     const clang = isClangCl(tools);
@@ -563,8 +596,6 @@ export function nativeFixtureArguments(
             .filter(([name]) => !defined.has(name))
             .map(([name, value]) => {
                 if (name === "BBLITE_HAS_YYJSON" && linksYyjson)
-                    return `/D${name}=1`;
-                if (name === "BBLITE_HAS_LIBDEFLATE" && linksLibdeflate)
                     return `/D${name}=1`;
                 return `/D${name}=${value}`;
             }),
@@ -1489,6 +1520,28 @@ export function runLabSoundFixture(options: {
     });
 }
 
+/** Generated sources by file name, or all the features reach but some. */
+type UpstreamSourceSelection =
+    readonly string[] | { readonly except: readonly string[] };
+
+/** The emitted units of the selected sources: the numbered parts of a split one go with it. */
+function selectUpstreamUnits(
+    emitted: readonly string[],
+    selection: UpstreamSourceSelection,
+): string[] {
+    const sourceOf = (unit: string): string =>
+        basename(unit).replace(/\.part\d+\.cpp$/, ".cpp");
+    if ("except" in selection)
+        return emitted.filter(
+            (unit) => !selection.except.includes(sourceOf(unit)),
+        );
+    return selection.flatMap((source) => {
+        const units = emitted.filter((unit) => sourceOf(unit) === source);
+        assert.ok(units.length > 0, `the features emit no ${source}`);
+        return units;
+    });
+}
+
 export interface NativeFixtureOptions extends ExecutableRunOptions {
     /** One of several builds of a fixture, in `artifacts/<folder>/<variant>`. */
     variant?: string;
@@ -1497,10 +1550,11 @@ export interface NativeFixtureOptions extends ExecutableRunOptions {
     prelude?: string;
     /** Generated files by path in the build's folder, its first include folder; a `.cpp` one is compiled. */
     files?: Readonly<Record<string, string>>;
-    /** Features whose upstream tree the build's folder gets, and the units of `upstream/src` it compiles. */
+    /** Features (and emit options beside the defaults) whose upstream tree the build's folder gets, and the sources of it to compile. */
     upstream?: {
         readonly features: readonly Feature[];
-        readonly sources?: readonly string[];
+        readonly options?: Partial<UpstreamEmitOptions>;
+        readonly sources?: UpstreamSourceSelection;
     };
     /** Include folders and units beside the fixture's own, from the repository's root. */
     includes?: readonly string[];
@@ -1523,8 +1577,15 @@ export function runNativeFixture(
         options.variant ? join(fixture, options.variant) : fixture,
         options.files ?? {},
     );
-    if (options.upstream)
-        emitUpstreamGenerated(output, [...options.upstream.features]);
+    const upstreamUnits = options.upstream
+        ? selectUpstreamUnits(
+              emitUpstreamGenerated(output, [...options.upstream.features], {
+                  ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+                  ...options.upstream.options,
+              }),
+              options.upstream.sources ?? [],
+          )
+        : [];
     const executable = join(output, "check.exe");
     let source = `test/fixtures/${fixture}.cpp`;
     if (options.prelude !== undefined) {
@@ -1550,9 +1611,7 @@ export function runNativeFixture(
         ...Object.keys(options.files ?? {})
             .filter((file) => file.endsWith(".cpp"))
             .map((file) => join(output, file)),
-        ...(options.upstream?.sources ?? []).map((file) =>
-            join(output, "upstream/src", file),
-        ),
+        ...upstreamUnits.map((unit) => join(output, unit)),
         ...(options.sources ?? []),
         "/link",
         `/LIBPATH:${join(nativeFixtureVcpkgRoot, "lib")}`,
@@ -1567,6 +1626,53 @@ export function runNativeFixture(
             PATH: `${join(nativeFixtureVcpkgRoot, "bin")};${options.env?.PATH ?? tools.environment.PATH ?? ""}`,
         },
     });
+}
+
+/** `runNativeFixture` with the scene core `features` generate and the PAL units it calls. */
+export function runSceneCoreFixture(
+    tools: WindowsBuildTools,
+    fixture: string,
+    features: readonly Feature[],
+    options: Omit<NativeFixtureOptions, "upstream" | "sources"> = {},
+): string {
+    return runNativeFixture(tools, fixture, {
+        ...options,
+        flags: ["/DSDL_STATIC_LIB", ...(options.flags ?? [])],
+        // The engine factory's unit needs the platform layer.
+        upstream: { features, sources: { except: ["engine.cpp"] } },
+        sources: [
+            "native/src/pal_gpu_shared.cpp",
+            "native/src/pal_gpu_images.cpp",
+        ],
+    });
+}
+
+/**
+ * Compiles `test/fixtures/<fixture>.cpp`, which needs no library and no unit
+ * beside its own, in `artifacts/<fixture>`, and expects it to print `ok`.
+ */
+export function runHeaderFixture(
+    tools: WindowsBuildTools,
+    fixture: string,
+    flags: readonly string[],
+): void {
+    const directory = resolve("artifacts", fixture);
+    mkdirSync(directory, { recursive: true });
+    const executable = resolve(directory, "check.exe");
+    runNativeFixtureCompiler(tools, [
+        ...flags,
+        resolve(`test/fixtures/${fixture}.cpp`),
+        `/Fo${directory}/`,
+        `/Fe${executable}`,
+    ]);
+    const result = spawnSync(executable, {
+        encoding: "utf8",
+        timeout: 20000,
+        env: tools.environment,
+    });
+    if (result.error) throw result.error;
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), "ok");
 }
 
 /** `runNativeFixture` of `<name>-check.cpp`, which includes the Bullet PAL. */
@@ -1625,6 +1731,8 @@ export interface GeneratedProgramOptions {
     flags?: readonly string[];
     timeoutMs?: number;
     expectedOutput?: string;
+    /** Whether AddressSanitizer watches the run. */
+    asan?: boolean;
 }
 
 interface PreparedGeneratedProgram {
@@ -1645,7 +1753,10 @@ function prepareGeneratedProgram(
     const source = join(directory, "check.cpp");
     const executable = join(directory, "check.exe");
     writeFileSync(source, cpp);
-    const flags = options.flags ?? [];
+    const flags = [
+        ...(options.flags ?? []),
+        ...(options.asan ? ASAN_FLAGS : []),
+    ];
     return {
         executable,
         object: join(directory, "check.obj"),
@@ -1672,21 +1783,37 @@ export function withLocaleSupport(
     return `#include <bblite/pal_locale.hpp>\n${cpp}\n#pragma comment(lib, "icu.lib")\n#include "${implementation}"\n`;
 }
 
+export const ASAN_FLAGS: readonly string[] = ["-fsanitize=address"];
+
+/** The folder of clang-cl's sanitizer runtime, which a program built with `ASAN_FLAGS` loads. */
+export function asanRuntimeDirectory(tools: WindowsBuildTools): string {
+    return runCaptured(
+        tools.compiler,
+        ["--print-runtime-dir"],
+        "Find clang-cl's ASan runtime",
+    ).trim();
+}
+
+/** The environment a fixture runs in: the libraries it loads on its `PATH`. */
+export function fixtureRunEnvironment(
+    ...directories: readonly string[]
+): NodeJS.ProcessEnv {
+    return {
+        ...process.env,
+        PATH: [
+            ...directories,
+            join(nativeFixtureVcpkgRoot, "bin"),
+            process.env.PATH ?? "",
+        ].join(delimiter),
+    };
+}
+
 /**
  * Compiles one generated translation unit in `artifacts/<name>` with the
  * fixture's own `flags`, its preamble precompiled (`precompiledPreamble`),
  * and runs it: a failed assertion or an uncaught throw in the program fails
  * the caller. Returns what the program printed.
  */
-function fixtureRunEnvWithVcpkgBin(): NodeJS.ProcessEnv | undefined {
-    const vcpkgBin = join(nativeFixtureVcpkgRoot, "bin");
-    if (!existsSync(vcpkgBin)) return undefined;
-    return {
-        ...process.env,
-        PATH: `${vcpkgBin};${process.env.PATH ?? ""}`,
-    };
-}
-
 export function runGeneratedProgram(
     tools: WindowsBuildTools,
     name: string,
@@ -1700,9 +1827,10 @@ export function runGeneratedProgram(
         arguments_,
         preamble && compileReadingPreamble(tools, preamble, arguments_, object),
     );
-    const env = fixtureRunEnvWithVcpkgBin();
     const output = runFixtureExecutable(executable, {
-        ...(env ? { env } : {}),
+        env: fixtureRunEnvironment(
+            ...(options.asan ? [asanRuntimeDirectory(tools)] : []),
+        ),
         timeoutMs: options.timeoutMs ?? 0,
     });
     if (options.expectedOutput !== undefined)
@@ -1729,9 +1857,10 @@ export async function runGeneratedProgramAsync(
         preamble &&
             compileReadingPreambleAsync(tools, preamble, arguments_, object),
     );
-    const env = fixtureRunEnvWithVcpkgBin();
     const output = await runFixtureExecutableAsync(executable, {
-        ...(env ? { env } : {}),
+        env: fixtureRunEnvironment(
+            ...(options.asan ? [asanRuntimeDirectory(tools)] : []),
+        ),
         timeoutMs: options.timeoutMs ?? 0,
     });
     if (options.expectedOutput !== undefined)
@@ -1751,10 +1880,31 @@ export function writeFixtureHeaders(
     mkdirSync(directory, { recursive: true });
     for (const [file, text] of Object.entries(headers)) {
         const path = join(directory, file);
+        // Suites that run at once share a folder: a file already right stays untouched.
+        if (existsSync(path) && readFileSync(path, "utf8") === text) continue;
         mkdirSync(dirname(path), { recursive: true });
         writeFileSync(path, text);
     }
     return directory;
+}
+
+/** The include flag of a fixture program whose `math:vec3` reaches the generated Vec3 header. */
+export function pinnedVec3HeaderFlag(): string {
+    return `/I${writeFixtureHeaders("native-fixture-vec3", {
+        "bblite/upstream/pinned_vec3.hpp": pinnedVec3Header(
+            new LoweringContext(),
+        ),
+    })}`;
+}
+
+/** The include flag of a fixture program whose native units read the pinned matrix headers. */
+export function pinnedTransformHeadersFlag(): string {
+    const context = new LoweringContext();
+    return `/I${writeFixtureHeaders("native-fixture-transforms", {
+        "bblite/upstream/pinned_matrix.hpp": pinnedMatrixHeader(context),
+        "bblite/upstream/pinned_world_transform.hpp":
+            pinnedWorldTransformHeader(context),
+    })}`;
 }
 
 /**

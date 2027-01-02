@@ -4,7 +4,7 @@
  * statement semantics belong to PinnedNumericLowerer.
  */
 import ts from "typescript";
-import { doubleLiteral } from "../cpp-literals.js";
+import { doubleCpp, doubleLiteral } from "../cpp-literals.js";
 import type { LoweringContext } from "./context.js";
 import {
     CPP_ELEMENT,
@@ -47,6 +47,11 @@ interface PinnedLocalStorage {
 interface PinnedFunctionArm {
     condition: string;
     arm: "then" | "else";
+}
+
+/** JavaScript's global `Infinity`, which is a name and no literal. */
+function isInfinity(expression: ts.Expression): boolean {
+    return ts.isIdentifier(expression) && expression.text === "Infinity";
 }
 
 function functionStatements(
@@ -156,7 +161,7 @@ export interface PinnedFunctionParameter {
      * those callers or restate the number beside them --
      * `normalizeVec3(x, y, z)` is the pin's own three-argument spelling in
      * `detailed-picking.ts` and `picking-helpers.ts`, and `1e-10` is not
-     * this port's to retype. Only a numeric or boolean literal is accepted,
+     * this port's to retype. Only a numeric or boolean literal or `Infinity` is accepted,
      * because a defaulted expression is a body the translator has not been
      * given.
      */
@@ -446,6 +451,66 @@ export function lowerMat4MultiplyWriterCpp(
     );
 }
 
+/** Scalar parameters whose native names are their pinned ones. */
+export function numberParameters(
+    names: readonly string[],
+): PinnedFunctionParameter[] {
+    return names.map((name) => ({ pinned: name, cpp: name, kind: "number" }));
+}
+
+/** The TRS operands `composeMat4` and its buffer writer take, in order. */
+export const TRS_OPERANDS = numberParameters([
+    "tx",
+    "ty",
+    "tz",
+    "qx",
+    "qy",
+    "qz",
+    "qw",
+    "sx",
+    "sy",
+    "sz",
+]);
+
+/**
+ * The pinned TRS matrix writer, into the storage the caller holds: sixteen
+ * lanes of `kind`'s width, or the `container` that has them at `off`.
+ */
+export function lowerMat4ComposeWriterCpp(
+    context: LoweringContext,
+    options: {
+        cppName: string;
+        inline?: boolean;
+        kind?: "mat4" | "mat4F64";
+        container?: string;
+        offset?: "number" | "index";
+    },
+): string {
+    return lowerPinnedFunction(
+        context,
+        "src/math/compose-mat4-into-buffer.ts",
+        "composeMat4IntoBuffer",
+        [
+            {
+                pinned: "dst",
+                cpp: "dst",
+                kind: options.kind ?? "mat4",
+                annotation: MAT4_BUFFER_ANNOTATION,
+                ...(options.container
+                    ? { cppType: options.container, mutableRecord: true }
+                    : {}),
+            },
+            { pinned: "off", cpp: "off", kind: options.offset ?? "number" },
+            ...TRS_OPERANDS,
+        ],
+        {
+            cppName: options.cppName,
+            returns: "void",
+            inline: options.inline ?? false,
+        },
+    );
+}
+
 /**
  * A function declared INSIDE a pinned function's body, by name.
  *
@@ -537,11 +602,15 @@ export function lowerMat4InvertCpp(
 /**
  * `invertMat4ToRefOrIdentity`, over any 16-element matrix the caller holds
  * (`Matrix`), into an f32 result: one lowering for every translation unit
- * that reaches it.
+ * that reaches it. `fixedInput` takes sixteen f32 lanes instead.
  */
 export function lowerInvertMat4ToRefOrIdentityCpp(
     context: LoweringContext,
-    calls: ReadonlyMap<string, (args: readonly string[]) => string>,
+    options: {
+        calls?: ReadonlyMap<string, (args: readonly string[]) => string>;
+        cppName?: string;
+        fixedInput?: boolean;
+    } = {},
 ): string {
     return lowerPinnedFunction(
         context,
@@ -552,7 +621,7 @@ export function lowerInvertMat4ToRefOrIdentityCpp(
                 pinned: "input",
                 kind: "mat4Const",
                 cpp: "input",
-                cppType: "Matrix",
+                ...(options.fixedInput ? {} : { cppType: "Matrix" }),
             },
             {
                 pinned: "result",
@@ -562,10 +631,12 @@ export function lowerInvertMat4ToRefOrIdentityCpp(
             },
         ],
         {
-            cppName: "mat4_invert_to_ref_or_identity",
+            cppName: options.cppName ?? "mat4_invert_to_ref_or_identity",
             inline: true,
-            templateParameters: ["typename Matrix"],
-            calls,
+            ...(options.fixedInput
+                ? {}
+                : { templateParameters: ["typename Matrix"] }),
+            ...(options.calls ? { calls: options.calls } : {}),
             returns: "void",
         },
     );
@@ -611,13 +682,12 @@ export const PINNED_FLOAT_ARRAY_METHODS: NonNullable<
 
 /**
  * `packMat4IntoF32`'s fast path: one sixteen-element matrix at source
- * offset zero, which the pin's own `view.set(src, offsetFloats)` copies.
- * The slab walk behind the guard is asserted present and not translated,
- * so a caller reaching it is a pin change this lowering refuses.
+ * offset zero, which the pin's own `view.set(src, offsetFloats)` copies
+ * (`bblite/units/pack_mat4.hpp`). The slab walk behind the guard is asserted
+ * present and not translated, so a caller reaching it is a pin change this
+ * lowering refuses.
  */
-export function lowerPackMat4IntoF32FastPathCpp(
-    context: LoweringContext,
-): string {
+export function assertPackMat4IntoF32FastPath(context: LoweringContext): void {
     const module = "src/math/pack-mat4-into-f32.ts";
     const { declaration } = context.functionDeclaration(
         module,
@@ -642,17 +712,6 @@ export function lowerPackMat4IntoF32FastPathCpp(
                 "at source offset zero through view.set.",
         );
     }
-    return `// ${context.provenance(module, "packMat4IntoF32")}
-// The fast path: one matrix, source offset zero, \`view.set(src, offset)\`.
-void pack_mat4_into_f32(
-    float* view,
-    const std::array<float, 16>& mat,
-    double offset_floats) {
-    std::copy_n(
-        mat.data(),
-        16,
-        view + static_cast<std::size_t>(offset_floats));
-}`;
 }
 
 /** A pinned function of scalars (and at most a Mat4Storage target), as C++. */
@@ -664,8 +723,8 @@ export function lowerPinnedFunction(
     options: {
         cppName: string;
         /**
-         * `void` emits no return contract and `double` wires the value
-         * through unchanged; a `{ type, value }` pair is a caller-owned
+         * `void` emits no return contract, `double` and `bool` wire the
+         * value through unchanged; a `{ type, value }` pair is a caller-owned
          * return — the emitted C++ type, and how a returned expression
          * becomes it (a `new F32([...])` literal, an object literal the
          * caller mirrors as a struct). The lowerer is passed in so the
@@ -674,6 +733,7 @@ export function lowerPinnedFunction(
         returns:
             | "void"
             | "double"
+            | "bool"
             | {
                   type: string;
                   value: (
@@ -722,8 +782,6 @@ export function lowerPinnedFunction(
         statement?: PinnedNumericScope["statement"];
         /** See `PinnedNumericScope.expression`. */
         expression?: PinnedNumericScope["expression"];
-        /** See `PinnedNumericScope.vec3Literal`. */
-        vec3Literal?: PinnedNumericScope["vec3Literal"];
         /** See `PinnedNumericScope.indexedCall`. */
         indexedCall?: PinnedNumericScope["indexedCall"];
         /** See `PinnedNumericScope.callShapes`. */
@@ -759,7 +817,8 @@ export function lowerPinnedFunction(
  * The same lowering as its parts -- the provenance line, the declaration
  * (`<return type> <name>(<parameters>)`) and the body -- for a caller that
  * emits the prototype ahead of the definition, as a translation unit with
- * mutually calling functions has to.
+ * mutually calling functions has to. `definitionHead` is the declaration
+ * without default arguments, which C++ forbids the definition to repeat.
  */
 export function lowerPinnedFunctionParts(
     context: LoweringContext,
@@ -767,7 +826,12 @@ export function lowerPinnedFunctionParts(
     symbolName: string,
     parameters: readonly PinnedFunctionParameter[],
     options: Parameters<typeof lowerPinnedFunction>[4],
-): { provenance: string; declaration: string; body: string } {
+): {
+    provenance: string;
+    declaration: string;
+    definitionHead: string;
+    body: string;
+} {
     const { file, declaration } = options.enclosing
         ? nestedFunctionDeclaration(
               context,
@@ -784,7 +848,9 @@ export function lowerPinnedFunctionParts(
         );
     }
     const bindings = new Map<string, PinnedBinding>();
-    const signature: string[] = [...(options.leadingParameters ?? [])];
+    const signature: { declared: string; defaulted?: string }[] = (
+        options.leadingParameters ?? []
+    ).map((declared) => ({ declared }));
     declaration.parameters.forEach((parameter, index) => {
         const spec = parameters[index]!;
         const kind = parameterKinds[spec.kind];
@@ -799,7 +865,9 @@ export function lowerPinnedFunctionParts(
             : undefined;
         const defaultAnnotation = !defaulted
             ? undefined
-            : ts.isNumericLiteral(defaulted)
+            : ts.isNumericLiteral(defaulted) ||
+                isInfinity(defaulted) ||
+                (ts.isIdentifier(defaulted) && context.constantOf(defaulted))
               ? "number"
               : defaulted.kind === ts.SyntaxKind.TrueKeyword ||
                   defaulted.kind === ts.SyntaxKind.FalseKeyword
@@ -880,11 +948,16 @@ export function lowerPinnedFunctionParts(
             spec.pinnedDefault && defaulted
                 ? defaultAnnotation === "boolean"
                     ? String(defaulted.kind === ts.SyntaxKind.TrueKeyword)
-                    : doubleLiteral(context.numericValue(defaulted, file))
+                    : isInfinity(defaulted)
+                      ? doubleCpp(Infinity)
+                      : doubleLiteral(context.numericValue(defaulted, file))
                 : spec.cppDefault;
-        signature.push(
-            cppDefault === undefined ? declared : `${declared} = ${cppDefault}`,
-        );
+        signature.push({
+            declared,
+            ...(cppDefault === undefined
+                ? {}
+                : { defaulted: `${declared} = ${cppDefault}` }),
+        });
         if (spec.kind === "record" && !spec.cppType) {
             context.contractError(
                 parameter,
@@ -892,7 +965,9 @@ export function lowerPinnedFunctionParts(
             );
         }
     });
-    signature.push(...(options.trailingParameters ?? []));
+    signature.push(
+        ...(options.trailingParameters ?? []).map((declared) => ({ declared })),
+    );
     for (const [text, binding] of options.memberBindings ?? []) {
         bindings.set(text, binding);
     }
@@ -949,7 +1024,6 @@ export function lowerPinnedFunctionParts(
             : {}),
         ...(options.statement ? { statement: options.statement } : {}),
         ...(options.expression ? { expression: options.expression } : {}),
-        ...(options.vec3Literal ? { vec3Literal: options.vec3Literal } : {}),
         ...(options.returns === "void"
             ? {}
             : {
@@ -979,6 +1053,8 @@ export function lowerPinnedFunctionParts(
         typeof options.returns === "string"
             ? options.returns
             : options.returns.type;
+    const head = (list: readonly string[]): string =>
+        `${returnType} ${options.cppName}(\n    ${list.join(",\n    ")})`;
     return {
         provenance: context.provenance(
             modulePath,
@@ -986,7 +1062,10 @@ export function lowerPinnedFunctionParts(
                 ? `${options.enclosing}.${symbolName}`
                 : symbolName,
         ),
-        declaration: `${returnType} ${options.cppName}(\n    ${signature.join(",\n    ")})`,
+        declaration: head(
+            signature.map(({ declared, defaulted }) => defaulted ?? declared),
+        ),
+        definitionHead: head(signature.map(({ declared }) => declared)),
         body,
     };
 }

@@ -11,6 +11,12 @@ export interface RenderedCpp {
     precedence: number;
 }
 
+/**
+ * C++ operator precedence, carried on a spelled expression so that an outer
+ * one parenthesizes it only where the grammar or a warning
+ * (`-Wparentheses`, `-Wparentheses-equality`, `-Wlogical-op-parentheses`,
+ * `-Wlogical-not-parentheses`) requires it.
+ */
 export const cppPrecedence = {
     conditional: 0,
     logicalOr: 1,
@@ -20,8 +26,11 @@ export const cppPrecedence = {
     additive: 5,
     multiplicative: 6,
     unary: 7,
-    primary: 8,
+    postfix: 8,
+    primary: 9,
 } as const;
+
+export type CppPrecedence = (typeof cppPrecedence)[keyof typeof cppPrecedence];
 
 export interface PinnedExpressionSpelling {
     parentheses?: "grouped" | "source" | "minimal";
@@ -40,6 +49,8 @@ export function numericLogicalValueCpp(
     or: boolean,
     temporary: string,
 ): string {
+    if (or && /^-?[\d.]+$/.test(right))
+        return `bbl::js::number_or(static_cast<double>(${left}), ${right})`;
     return `([&]() { auto&& ${temporary} = ${left}; return bbl::js::number_truthy(static_cast<double>(${temporary})) ? static_cast<double>(${or ? temporary : right}) : static_cast<double>(${or ? right : temporary}); }())`;
 }
 
@@ -136,7 +147,7 @@ export function renderPinnedArithmetic(
                 render(node.left).text,
                 render(node.right).text,
                 staticNumber?.(node.right),
-            ).cpp,
+            ),
         );
     }
     const operator =

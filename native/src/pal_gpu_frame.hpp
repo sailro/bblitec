@@ -44,7 +44,10 @@ class TextGpuCapture;
 bool registered_scene_set_changed(const Engine& engine,
                                   const std::vector<std::shared_ptr<Scene>>& planned);
 
-/** Stop this render plan whenever its scene set changes, including removal. */
+/**
+ * Stop this render plan whenever its scene set changes, including removal, or
+ * a scene draws surroundings the plan did not upload.
+ */
 bool request_renderer_restart_if_scene_set_changed(
     Engine& engine, const std::vector<std::shared_ptr<Scene>>& planned);
 
@@ -63,7 +66,6 @@ struct FrameOptions {
     std::string screenshot_path;
     std::string id_buffer_path;
     std::string cluster_buffer_path;
-    std::string shader_directory;
     std::string copy_task_filter;
     // Where to write the frame's full CPU-side description
     // (pal_render_capture.hpp), for diffing against the browser's
@@ -154,22 +156,16 @@ struct FrameOptions {
     }
 
     /**
-     * Whether the run draws the environment background: only when asked
-     * for, or when the scene enables it by default and the flag says
-     * nothing. Both frame loops read the flags through these three
-     * methods, so a run's flags cannot mean different draws per backend.
+     * Whether the run draws the scene's skyboxes, which a flag can refuse.
+     * Both frame loops read the flags through these two methods, so a run's
+     * flags cannot mean different draws per backend.
      */
-    [[nodiscard]] bool background_enabled(const EnvironmentState& environment) const {
-        return background_flag == "1" || background_flag == "true" ||
-               (background_flag.empty() && environment.background_enabled_by_default);
+    [[nodiscard]] bool skyboxes_enabled() const {
+        return background_flag.empty() || background_flag == "1" || background_flag == "true";
     }
-    /** The skybox draws with the background when the scene carries one. */
-    [[nodiscard]] bool skybox_enabled(const EnvironmentState& environment) const {
-        return background_enabled(environment) && environment.has_skybox;
-    }
-    /** The scene's ground draws unless the flag refuses it. */
-    [[nodiscard]] bool ground_enabled(const EnvironmentState& environment) const {
-        return environment.has_ground && ground_flag != "0" && ground_flag != "false";
+    /** The same, for the scene's grounds. */
+    [[nodiscard]] bool ground_enabled() const {
+        return ground_flag != "0" && ground_flag != "false";
     }
 };
 
@@ -296,8 +292,7 @@ void finish_animation_turn(Engine& engine);
  * capture can still be outstanding: a topology update defers it by a
  * frame, and a null swapchain acquisition advances scene callbacks
  * without consuming one. Both backends therefore extend the loop by a
- * bounded grace period, and both used to carry their own copy of the
- * rule -- including the comment saying it matched the other one.
+ * bounded grace period.
  */
 class CaptureGate {
 public:

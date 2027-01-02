@@ -23,25 +23,50 @@ import { importPinnedModule } from "./pinned-shader-composer.js";
 import {
     defaultToneMappingName,
     pinnedToneMapping,
+    toneMappingExportNames,
 } from "./pinned-tone-mapping.js";
 
-/** One reachable scene arm: what it is, and the composer input for it. */
-export interface PinnedSceneArm {
-    /** Human-readable, and the disambiguating half of a variant's file name. */
-    label: string;
+/** What a scene's draws select an arm by. */
+export interface PinnedSceneArmKey {
     lightMode: 0 | 1 | 2;
     /** The single-light kind for `lightMode` 1, empty otherwise. */
     singleLightType: string;
     toneMapping: boolean;
-    /** Whether the arm carries `PBR_HAS_ENV`; set only when the program
-     *  composes both non-IBL and IBL arms. */
+    /** The curve of a tone-mapped arm, as its `toneMappingExportNames` index,
+     *  0 for another arm; set only where scenes may select several. */
+    toneCurve?: number;
+    /** Whether the arm carries `PBR_HAS_ENV`; set only where the program's
+     *  scenes may draw with and without one, which the variants key on. */
     environment?: boolean;
+    /** Whether the arm carries `PBR_HAS_FOG`; set only where a scene may be
+     *  given its fog once built, which the variants key on. */
+    fog?: boolean;
     /**
      * The scene's area lighting this arm composes under, as its
      * `rectAreaLightingModes` index; absent in a program that never enables
      * area lighting, whose keys carry no area lane.
      */
     areaLighting?: number;
+}
+
+/** The arm key a wider record carries. */
+export function sceneArmKey(source: PinnedSceneArmKey): PinnedSceneArmKey {
+    const { toneCurve, environment, fog, areaLighting } = source;
+    return {
+        lightMode: source.lightMode,
+        singleLightType: source.singleLightType,
+        toneMapping: source.toneMapping,
+        ...(toneCurve !== undefined ? { toneCurve } : {}),
+        ...(environment !== undefined ? { environment } : {}),
+        ...(fog !== undefined ? { fog } : {}),
+        ...(areaLighting !== undefined ? { areaLighting } : {}),
+    };
+}
+
+/** One reachable scene arm: what it is, and the composer input for it. */
+export interface PinnedSceneArm extends PinnedSceneArmKey {
+    /** Human-readable, and the disambiguating half of a variant's file name. */
+    label: string;
     /**
      * An installed area lighting's scene bits with `RECT_AREA_PBR_SELECTED`
      * added: what the arm's renderables compose under when an area light
@@ -70,18 +95,21 @@ interface PinnedSceneArmRequest {
     /** Tone-mapping states to include; `[false]` for a scene without it. */
     toneMapping: readonly boolean[];
     /**
-     * The pinned tone-mapping export the scene selected, or undefined for the
-     * pin's own default -- which is exactly what `pbr-renderable.ts` composes
-     * for an unset `imageProcessing.toneMapping`.
+     * The pinned tone-mapping exports a scene's group may compose with, each
+     * an arm's own where there are several; undefined for the pin's own
+     * default -- which is exactly what `pbr-renderable.ts` composes for an
+     * unset `imageProcessing.toneMapping`.
      */
-    toneMappingName?: string;
-    /** Whether the scene has an environment (`PBR_HAS_ENV`), or both states
-     *  when a program can draw with and without one. */
+    toneMappings?: readonly string[];
+    /** Whether the scene has an environment (`PBR_HAS_ENV`), or the states to
+     *  compose, each an arm's own, of a program that can draw with and
+     *  without one. */
     environment: boolean | readonly boolean[];
     /** Whether the scene reaches fog (`PBR_HAS_FOG`); the composed fog arm's
      *  helper and block are lifted from the pin unconditionally, and this bit
-     *  is what makes the composer insert them. */
-    fog: boolean;
+     *  is what makes the composer insert them. A program whose scenes may be
+     *  given one once built composes both states, each an arm's own. */
+    fog: boolean | readonly boolean[];
     /** Optional task-owned PBR fragment extension for opaque variants
      *  (volumetric fog self-shadow, light cookies). */
     taskExtension?: unknown;
@@ -116,19 +144,31 @@ export async function pinnedSceneArms(
             getMultiLightLoop: () => string;
         }>("material/pbr/fragments/multilight-wgsl.js"),
     ]);
-    const toneMapping = pinnedToneMapping(
-        request.toneMappingName ?? defaultToneMappingName,
-    );
     // The whole record, because the composer takes the whole record: a tone
     // mapping is a value upstream, and splitting it here is what let its
     // dependency key move without anything noticing.
-    const tone = { toneMapping };
-    const environmentStates: readonly boolean[] = Array.isArray(
-        request.environment,
-    )
-        ? request.environment
-        : [request.environment];
-    const environmentKeyed = environmentStates.length > 1;
+    const curves = (request.toneMappings ?? [defaultToneMappingName]).map(
+        (name) => ({
+            name,
+            index: toneMappingExportNames().indexOf(name),
+            toneMapping: pinnedToneMapping(name),
+        }),
+    );
+    const curveKeyed = curves.length > 1;
+    const toneStates = request.toneMapping.flatMap((enabled) =>
+        enabled ? curves : [undefined],
+    );
+    const environmentKeyed = typeof request.environment !== "boolean";
+    const environmentStates =
+        typeof request.environment === "boolean"
+            ? [request.environment]
+            : request.environment;
+    const fogKeyed = typeof request.fog !== "boolean";
+    const sceneStates = environmentStates.flatMap((environmentOn) =>
+        (typeof request.fog === "boolean" ? [request.fog] : request.fog).map(
+            (fogOn) => ({ environmentOn, fogOn }),
+        ),
+    );
     const arms: PinnedSceneArm[] = [];
     for (const mode of request.rectAreaLightings ?? [undefined]) {
         // `scene._lighting` when the scene enabled area lighting: its
@@ -179,19 +219,30 @@ export async function pinnedSceneArms(
                 ? {}
                 : { areaLighting: rectAreaLightingModes.indexOf(mode) };
         const areaLabel = area ? ` +area ${mode}` : "";
-        for (const environmentOn of environmentStates) {
+        for (const { environmentOn, fogOn } of sceneStates) {
             const envLabel = environmentKeyed && environmentOn ? " +ibl" : "";
             const envKey = environmentKeyed
                 ? { environment: environmentOn }
                 : {};
-            for (const toneMappingOn of request.toneMapping) {
-                const toneLabel = toneMappingOn ? " +tonemap" : "";
+            const fogLabel = fogKeyed && fogOn ? " +fog" : "";
+            const fogKey = fogKeyed ? { fog: fogOn } : {};
+            for (const curve of toneStates) {
+                const toneLabel = !curve
+                    ? ""
+                    : curveKeyed
+                      ? ` +tonemap ${curve.name}`
+                      : " +tonemap";
+                const curveKey = curveKeyed
+                    ? { toneCurve: curve?.index ?? 0 }
+                    : {};
                 const sceneFeatures =
                     (environmentOn ? bits.PBR_HAS_ENV : 0) |
-                    (request.fog ? bits.PBR_HAS_FOG : 0) |
-                    (toneMappingOn ? bits.PBR_HAS_TONEMAP : 0) |
+                    (fogOn ? bits.PBR_HAS_FOG : 0) |
+                    (curve ? bits.PBR_HAS_TONEMAP : 0) |
                     (area?.sceneFeatures ?? 0);
-                const toneOptions = toneMappingOn ? tone : {};
+                const toneOptions = curve
+                    ? { toneMapping: curve.toneMapping }
+                    : {};
                 const push = (
                     label: string,
                     lightMode: 0 | 1 | 2,
@@ -199,11 +250,13 @@ export async function pinnedSceneArms(
                     lightOptions: PinnedComposeOptions,
                 ) => {
                     arms.push({
-                        label: `${label}${areaLabel}${envLabel}${toneLabel}`,
+                        label: `${label}${areaLabel}${envLabel}${fogLabel}${toneLabel}`,
                         lightMode,
                         singleLightType,
-                        toneMapping: toneMappingOn,
+                        toneMapping: curve !== undefined,
+                        ...curveKey,
                         ...envKey,
+                        ...fogKey,
                         ...areaKey,
                         ...(area
                             ? {

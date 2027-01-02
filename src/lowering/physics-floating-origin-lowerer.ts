@@ -176,7 +176,10 @@ export function floatingOriginStructs(context: LoweringContext): string {
  * member read goes through `physics_region`, which refuses a missing region
  * the way the pin's own read of `undefined.origin` throws.
  */
-function regionMembers(pinned: string, cpp: string): [string, PinnedBinding][] {
+export function regionMembers(
+    pinned: string,
+    cpp: string,
+): [string, PinnedBinding][] {
     const record = `physics_region(${cpp})`;
     return [
         [pinned, { cpp, type: "opaque", absentCpp: `${cpp} == nullptr` }],
@@ -195,7 +198,10 @@ function regionList(cpp: string): PinnedBinding {
 }
 
 /** A body record's members, on the lvalue `cpp`. */
-function bodyMembers(pinned: string, cpp: string): [string, PinnedBinding][] {
+export function bodyMembers(
+    pinned: string,
+    cpp: string,
+): [string, PinnedBinding][] {
     return [
         [pinned, { cpp, type: "opaque" }],
         [`${pinned}._hkBody`, { cpp: `${cpp}.handle`, type: "opaque" }],
@@ -217,8 +223,35 @@ function bodyMembers(pinned: string, cpp: string): [string, PinnedBinding][] {
     ];
 }
 
+/** The members of a pinned `as const` enum, each the number it is. */
+export function physicsEnumBindings(
+    type: string,
+    members: Iterable<readonly [member: string, value: number]>,
+): [string, PinnedBinding][] {
+    return Array.from(members, ([member, value]) => [
+        `${type}.${member}`,
+        { ...scalar(`${value}.0`), staticNumber: value },
+    ]);
+}
+
+/**
+ * The pin's `as const` motion and prestep types, compared as the numbers
+ * they are; the native enumerators carry the same values.
+ */
+export function physicsTypeBindings(
+    motionTypes: ReadonlyMap<string, number>,
+    prestepTypes: ReadonlyMap<string, number>,
+): [string, PinnedBinding][] {
+    return (
+        [
+            ["PhysicsMotionType", motionTypes],
+            ["PhysicsPrestepType", prestepTypes],
+        ] as const
+    ).flatMap(([type, members]) => physicsEnumBindings(type, members));
+}
+
 /** A `pal::PhysicsTransform` binding and its `[0]`/`[1]` lanes. */
-function transformMembers(
+export function transformMembers(
     pinned: string,
     cpp: string,
     mutable = false,
@@ -446,23 +479,13 @@ function floatingOriginScope(
     methods: NonNullable<PinnedNumericScope["methods"]>;
     statement: NonNullable<PinnedNumericScope["statement"]>;
     expression: NonNullable<PinnedNumericScope["expression"]>;
-    vec3Literal: NonNullable<PinnedNumericScope["vec3Literal"]>;
     recordLiteral: NonNullable<PinnedNumericScope["recordLiteral"]>;
 } {
     const memberBindings = new Map<string, PinnedBinding>([
         ...worldMembers(),
         ...contextMembers(),
         ...bodyMembers("body", "body"),
-        // The pin's `as const` motion and prestep types, compared as the
-        // numbers they are; the native enumerators carry the same values.
-        ...[...motionTypes].map(([member, value]): [string, PinnedBinding] => [
-            `PhysicsMotionType.${member}`,
-            { ...scalar(`${value}.0`), staticNumber: value },
-        ]),
-        ...[...prestepTypes].map(([member, value]): [string, PinnedBinding] => [
-            `PhysicsPrestepType.${member}`,
-            { ...scalar(`${value}.0`), staticNumber: value },
-        ]),
+        ...physicsTypeBindings(motionTypes, prestepTypes),
         ...extra,
     ]);
     const calls = new Map<string, PinnedCallSpelling>();
@@ -652,7 +675,6 @@ function floatingOriginScope(
         ]),
         statement,
         expression,
-        vec3Literal: (x, y, z) => `Vec3d{${x}, ${y}, ${z}}`,
         recordLiteral: recordLiteralCpp,
     };
 }
@@ -793,7 +815,10 @@ function declaration(
         ts.isCallExpression(initializer) &&
         solverCall(initializer)?.name === "HP_Body_SetQTransform"
     ) {
-        return [`${indent}${lowerer.expression(initializer)};`];
+        bind([[name, { cpp: name, type: "bool" }]]);
+        return [
+            `${indent}const bool ${name} = ${lowerer.expression(initializer)};`,
+        ];
     }
     // `const linVel = linearVelocity ?? hknp.HP_Body_GetLinearVelocity(handle)[1];`
     if (
@@ -969,7 +994,7 @@ function expressionStatement(
         const localPose = lowerer.expression(call.arguments[2]!);
         const limit = lowerer.expression(call.arguments[3]!);
         return [
-            `${indent}submit_action_prestep(${engine}, body, ${localPose}, ${limit});`,
+            `${indent}submit_prestep(${engine}, body, ${localPose}, ${limit});`,
         ];
     }
     // `node.position.set(...)` / `node.rotationQuaternion.set(...)`: the
@@ -1176,10 +1201,7 @@ export function floatingOriginFunctionsCpp(
                 { pinned: "z", kind: "number", cpp: "z" },
                 { pinned: "radius", kind: "number", cpp: "radius" },
             ],
-            {
-                type: "bool",
-                value: (lowerer, expression) => lowerer.expression(expression!),
-            },
+            "bool",
             "*world.engine",
         ),
         lower(
@@ -1299,14 +1321,8 @@ export function floatingOriginFunctionsCpp(
                 },
             ],
             {
-                type: "void",
-                value: (lowerer, expression) => {
-                    if (!expression) return "";
-                    const returned = context.unwrapExpression(expression);
-                    return sameSource(returned, "result")
-                        ? ""
-                        : lowerer.expression(returned);
-                },
+                type: "bool",
+                value: (lowerer, expression) => lowerer.expression(expression!),
             },
             "*world.engine",
             {
@@ -1665,37 +1681,6 @@ ${parts.declaration} {
 ${parts.body}
 }`;
 }
-
-/** The node setters the two sync directions write through. */
-export const floatingOriginNodeSettersCpp = `/**
- * A region the pin reads a member off. A body created before the world
- * enabled floating origin names none, and the pin's read of \`undefined\`
- * throws there.
- */
-PhysicsRegion& physics_region(const std::shared_ptr<PhysicsRegion>& region) {
-    if (!region) {
-        throw std::runtime_error(
-            "A floating-origin body names no region: it was created before "
-            "enableHavokFloatingOrigin.");
-    }
-    return *region;
-}
-
-/**
- * The pin's \`node.position.set(...)\` and \`node.rotationQuaternion.set(...)\`,
- * on whichever arena the body's node lives in. A native record stores its
- * quaternion at float width.
- */
-void set_physics_node_position(Engine& engine, PhysicsNodeRef node, Vec3d position) {
-    PhysicsNodePose pose = physics_node_pose(engine, node);
-    write_node_pose(engine, node, position, pose.rotation);
-}
-
-void set_physics_node_rotation(Engine& engine, PhysicsNodeRef node, double x, double y, double z, double w) {
-    PhysicsNodePose pose = physics_node_pose(engine, node);
-    write_node_pose(engine, node, pose.position,
-                    Vec4{static_cast<float>(x), static_cast<float>(y), static_cast<float>(z), static_cast<float>(w)});
-}`;
 
 /** Where the header's `PhysicsBody` needs the region record declared. */
 export const floatingOriginForwardDeclaration = "struct PhysicsRegion;\n";

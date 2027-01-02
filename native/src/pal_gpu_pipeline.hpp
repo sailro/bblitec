@@ -8,9 +8,11 @@
 #include <bblite/runtime.hpp>
 #include <bblite/upstream/render_capabilities.hpp>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <vector>
 #if BBLITE_HAS_PBR_RENDERER
 #include <bblite/upstream/renderer_plan.hpp>
@@ -147,74 +149,36 @@ geometry_color_target_formats(const FrameTaskRecord& task, std::size_t entry_col
     return formats;
 }
 
-/**
- * The skybox stage in sub-draw order: load-env.ts pushes the solid cube
- * before the DDS and .env arms, every background renderable carries
- * order 0, and the image-skybox cube draws after the environment arm.
- * Both backends walk this one array, so the stage cannot reorder on one
- * of them.
- */
-enum class SkyboxLayer {
-    solid,
-    environment,
-    image,
-};
-
-inline constexpr std::array<SkyboxLayer, 3> skybox_stage_order{
-    SkyboxLayer::solid,
-    SkyboxLayer::environment,
-    SkyboxLayer::image,
-};
-
 #if BBLITE_PINNED_BACKGROUNDS
 /**
- * The background arms a run draws, by the stage slot each one fills.
+ * The arms one loader call draws, in draw order: load-env.ts pushes the solid
+ * cube before the DDS and .env arms, and the ground, the one transparent arm,
+ * closes the pass.
  *
  * The entry points push one renderable per arm, and the pin keys each
  * arm's pipeline on its own flags: the ground and the DDS skybox compose
  * WGSL_DITHER or WGSL_NO_DITHER on `enableNoise`, and the environment
  * skybox is the .env arm when it samples the environment's own cube.
- * Stated once, so both backends build and draw the same arms.
  */
-struct PinnedBackgroundDraws {
-    std::optional<upstream::PinnedBackgroundArmKind> solid;
-    std::optional<upstream::PinnedBackgroundArmKind> environment;
-    std::optional<upstream::PinnedBackgroundArmKind> image;
-    std::optional<upstream::PinnedBackgroundArmKind> ground;
+std::vector<upstream::PinnedBackgroundArmKind>
+select_pinned_backgrounds(const FrameOptions& options, const SceneBackground& background);
 
-    [[nodiscard]] std::optional<upstream::PinnedBackgroundArmKind> skybox(SkyboxLayer layer) const {
-        switch (layer) {
-        case SkyboxLayer::solid:
-            return solid;
-        case SkyboxLayer::environment:
-            return environment;
-        case SkyboxLayer::image:
-            return image;
-        }
-        return std::nullopt;
-    }
+/** Whether an arm draws after the transparent meshes, where every other one opens the pass. */
+inline bool is_ground_arm(upstream::PinnedBackgroundArmKind kind) {
+    return kind == upstream::PinnedBackgroundArmKind::ground ||
+           kind == upstream::PinnedBackgroundArmKind::ground_dither;
+}
 
-    template <typename Visit> void for_each(Visit visit) const {
-        for (const std::optional<upstream::PinnedBackgroundArmKind>& kind :
-             {solid, environment, image, ground}) {
-            if (kind)
-                visit(*kind);
-        }
-    }
-};
-
-PinnedBackgroundDraws select_pinned_backgrounds(const FrameOptions& options,
-                                                const EnvironmentState& environment);
-
-/** One drawn arm and the buffers its lowered builders read from the scene. */
+/** One drawn arm, what it draws and the buffers its lowered builders fill from that. */
 struct PinnedBackgroundArmBuffers {
     upstream::PinnedBackgroundArmKind kind{};
+    std::shared_ptr<const SceneBackground> background;
     upstream::PinnedBackgroundBuffers buffers;
 };
 
-/** Each drawn arm with its buffers, in `for_each` order, read before GPU preparation. */
-std::vector<PinnedBackgroundArmBuffers>
-pinned_background_arm_buffers(const PinnedBackgroundDraws& draws, const Scene& scene);
+/** Each arm `scene` draws with its buffers, in draw order, read before GPU preparation. */
+std::vector<PinnedBackgroundArmBuffers> pinned_background_arm_buffers(const FrameOptions& options,
+                                                                      const Scene& scene);
 #endif
 
 /**
@@ -281,6 +245,52 @@ DiagnosticIdUniforms diagnostic_id_uniforms(std::uint32_t draw_id,
 
 DiagnosticClusterUniforms diagnostic_cluster_uniforms(std::uint32_t cluster_base,
                                                       const std::array<float, 4>& alpha_options);
+
+/** One draw of a diagnostic id or cluster pass. */
+struct DiagnosticDraw {
+    std::size_t mesh_index = 0;
+    const upstream::RenderItem& item;
+    /** The pipeline to bind before this draw, or nothing when the last draw's stays. */
+    std::optional<DiagnosticPipeline> bind{};
+    /** The fragment's `DiagnosticIdUniforms` or `DiagnosticClusterUniforms`. */
+    std::array<std::byte, sizeof(DiagnosticIdUniforms)> uniforms{};
+};
+static_assert(sizeof(DiagnosticIdUniforms) == sizeof(DiagnosticClusterUniforms));
+
+/**
+ * Every draw of a diagnostic id or cluster pass: the culled items, then the
+ * double-sided ones, each numbered by its place in `render_plan`, whose rows
+ * `meshes` parallels.
+ */
+template <class Meshes, class Draw>
+void for_each_diagnostic_draw(const Engine& engine, const Meshes& meshes,
+                              std::span<const upstream::RenderItem> render_plan, bool cluster_ids,
+                              Draw&& draw) {
+    std::optional<DiagnosticPipeline> bound;
+    for (const bool double_sided : {false, true}) {
+        std::uint32_t cluster_id_base = 1;
+        for (std::size_t index = 0; index < meshes.size() && index < render_plan.size(); ++index) {
+            const ClusterRange cluster =
+                advance_cluster_range(meshes[index].index_count, cluster_id_base);
+            const upstream::RenderItem& item = render_plan[index];
+            const DiagnosticPipeline pipeline = diagnostic_pipeline(item);
+            if ((pipeline == DiagnosticPipeline::double_sided) != double_sided)
+                continue;
+            DiagnosticDraw entry{.mesh_index = index, .item = item};
+            if (bound != pipeline)
+                entry.bind = bound = pipeline;
+            const std::array<float, 4> alpha_options =
+                diagnostic_alpha_options(item, handle_find(engine.materials, item.material));
+            using Bytes = std::array<std::byte, sizeof(DiagnosticIdUniforms)>;
+            entry.uniforms = cluster_ids
+                                 ? std::bit_cast<Bytes>(
+                                       diagnostic_cluster_uniforms(cluster.id_start, alpha_options))
+                                 : std::bit_cast<Bytes>(diagnostic_id_uniforms(
+                                       static_cast<std::uint32_t>(index + 1), alpha_options));
+            draw(entry);
+        }
+    }
+}
 #endif
 
 } // namespace bbl::pal

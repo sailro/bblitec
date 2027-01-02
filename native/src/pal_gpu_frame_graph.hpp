@@ -47,10 +47,11 @@ inline void rebuild_standalone_frame_graph(State& state, const Engine& engine, s
                                            ReleaseGraph&& release_graph, InitTarget&& init_target,
                                            AllocateTarget&& allocate_target,
                                            ResizeTasks&& resize_tasks) {
+    bool revived = false;
 #if BBLITE_RENDER_TARGET_DISPOSAL || BBLITE_LIVE_TASK_ADD
-    require_executable_frame_tasks(engine);
+    revived = prepare_executed_frame_tasks(engine);
 #endif
-    if (state.render_targets_version == engine.render_targets_version &&
+    if (!revived && state.render_targets_version == engine.render_targets_version &&
         state.targets.size() == engine.render_targets.size() && state.width == width &&
         state.height == height) {
         return;
@@ -64,7 +65,7 @@ inline void rebuild_standalone_frame_graph(State& state, const Engine& engine, s
     state.targets.resize(engine.render_targets.size());
     for (std::size_t index = 0; index < engine.render_targets.size(); ++index) {
         const RenderTargetRecord& record = engine.render_targets[index];
-        if (record.retired) {
+        if (!render_target_allocated(record)) {
             continue;
         }
         auto& target = state.targets[index];

@@ -4,12 +4,17 @@
 // define `window_host::presented(presentation)`, which pushes the fixture's
 // gestures as the display presents (counted from the first presentation after
 // the document is live). The program's `log` element text, read on its realm
-// as the page hides, is `window_host::final_log`.
+// as the page hides, is `window_host::final_log`. A program that needs more
+// presentations than WINDOW_HOST_FRAMES before it closes defines that too.
 #pragma once
+#ifndef WINDOW_HOST_FRAMES
+#define WINDOW_HOST_FRAMES "400"
+#endif
 #include "pal_ui_rml.cpp"
 #include "window-frame-clock-fixture.hpp"
 #include <cassert>
 #include <cstdio>
+#include <map>
 
 static SDL_Window* hidden_window(const char* title, int width, int height, SDL_WindowFlags flags) {
     return SDL_CreateWindow(title, width, height, flags | SDL_WINDOW_HIDDEN);
@@ -43,6 +48,8 @@ namespace window_host {
 std::atomic<bool> document_live = false;
 bbl::pal::WorkerEntry program = nullptr;
 std::string final_log;
+/** The process environment the program runs in, beside the test pass's own. */
+std::map<std::string, std::string, std::less<>> environment;
 
 /** The fixture's gestures for the display's `presentation`th live presentation. */
 void presented(int presentation);
@@ -70,6 +77,12 @@ void button(bool down, float x, float y) {
     push(event);
 }
 
+void click(float x, float y) {
+    move(x, y);
+    button(true, x, y);
+    button(false, x, y);
+}
+
 void observed_program(bbl::pal::WorkerRealm& realm) {
     using namespace bbl;
     program(realm);
@@ -92,8 +105,9 @@ std::string environment_variable(const char* name) {
     if (key == "BBLITE_TEST_PASS")
         return "1";
     if (key == "BBLITE_MAX_FRAMES")
-        return "400";
-    return {};
+        return WINDOW_HOST_FRAMES;
+    const auto set = window_host::environment.find(key);
+    return set == window_host::environment.end() ? std::string() : set->second;
 }
 double performance_milliseconds() { return 0; }
 double monotonic_milliseconds() {

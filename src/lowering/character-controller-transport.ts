@@ -13,7 +13,11 @@ import {
     type KernelSchema,
     type KernelValue,
 } from "./character-kernel-lowerer.js";
-import { sameSource, propertyPath } from "../compiler/syntax.js";
+import {
+    sameSource,
+    propertyPath,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 
 export const queryResultType = tupleOf([
     recordScalars.number,
@@ -55,13 +59,9 @@ export function characterTransportSchema(
     };
     return {
         statement(node, _lowerer, indent) {
+            const declaration = soleDeclaration(node);
             if (
-                !ts.isVariableStatement(node) ||
-                node.declarationList.declarations.length !== 1
-            )
-                return;
-            const declaration = node.declarationList.declarations[0]!;
-            if (
+                !declaration ||
                 !ts.isIdentifier(declaration.name) ||
                 declaration.name.text !== "hknp"
             )

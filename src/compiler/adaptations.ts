@@ -1,5 +1,5 @@
 // The adaptations manifest describes semantic differences reached by this compilation.
-import type { LoweringServices } from "./lowering-services.js";
+import type { ReachServices } from "./reach-services.js";
 import type { CompileAdaptation } from "../fidelity.js";
 import { pixelsSourcePrefix } from "../executed-module-assets.js";
 import type { Feature } from "./types.js";
@@ -9,7 +9,7 @@ import type { Feature } from "./types.js";
  * reach.
  */
 export interface AdaptationContext extends Pick<
-    LoweringServices,
+    ReachServices,
     | "hasMainEntry"
     | "erasedBrowserExpressions"
     | "unwrappedAwaitExpressions"
@@ -19,10 +19,9 @@ export interface AdaptationContext extends Pick<
     | "executedVideoFunctions"
     | "canvasReadbackFunctions"
 > {
-    readonly options: Pick<LoweringServices["options"], "pendingActivations">;
-    readonly assets: Pick<LoweringServices["assets"], "size" | "values">;
+    readonly assets: Pick<ReachServices["assets"], "size" | "values">;
     readonly sceneManifest: Pick<
-        LoweringServices["sceneManifest"],
+        ReachServices["sceneManifest"],
         "reachedShaderPrograms" | "geometryOutputTasks"
     >;
     readonly ui: {
@@ -49,25 +48,7 @@ export function featureKeyedAdaptations(
     appendGizmoAdaptations(features, adaptations);
     appendPhysicsAdaptations(features, adaptations);
     appendTransmissionAdaptations(features, adaptations);
-    appendEntropyAdaptations(features, adaptations);
     return adaptations;
-}
-
-function appendEntropyAdaptations(
-    features: readonly Feature[],
-    adaptations: CompileAdaptation[],
-): void {
-    if (features.includes("data:crypto"))
-        adaptations.push({
-            id: "host-entropy-random-values",
-            category: "determinism",
-            sourceSemantics:
-                "crypto.getRandomValues fills a typed array from the browser's cryptographic generator.",
-            nativeSemantics:
-                "crypto.getRandomValues fills it from the host's entropy source; neither runtime is seeded, so a frame that depends on the values is not reproducible against a capture.",
-            risk: "low",
-            validation: ["random-values construct test"],
-        });
 }
 
 /**
@@ -270,21 +251,6 @@ export function compileAdaptations(
                 "typed Promise<T> runtime",
                 "local asset manifest",
                 "generated glTF loader tests",
-            ],
-        });
-    }
-    if (context.options.pendingActivations) {
-        adaptations.push({
-            id: "synchronous-constructed-promise",
-            category: "async",
-            sourceSemantics:
-                "A constructed promise settles whenever its escaped resolving functions run, and an await on it suspends until then, for good when nothing settles it.",
-            nativeSemantics:
-                "The executor and the platform callbacks it starts run in place, so an await reads the settlement where it stands: a value, a rejection rethrown, or a still-pending promise that ends the awaiting activation there without running its catch or finally blocks, resuming after the statement that discarded its promise. A settlement after that throws; an activation that can end this way is only awaited, returned or discarded as a statement.",
-            risk: "medium",
-            validation: [
-                "synchronous promise compiler and native execution fixture",
-                "pending-activation refusal tests",
             ],
         });
     }

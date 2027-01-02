@@ -136,17 +136,24 @@ function withoutDefaults(
     return text;
 }
 
+/** An include of a unit's fixed C++. */
+const NATIVE_HELPERS =
+    /^#include <bblite\/(?:units|detail)\/\w+\.(?:hpp|inl)>$/m;
+
 /**
  * Pack namespace-level library definitions with the application's unit budget.
  * Bodies remain opaque here. Anonymous namespaces gain one module-private name
  * so records, mutable globals and function-local statics retain one identity.
+ * A module that includes its fixed C++ is one unit: those helpers and types have
+ * internal linkage, and its code inlines them.
  */
 export function renderLoweredSourceUnits(
     path: string,
     source: string,
 ): ReadonlyMap<string, string> {
     const unchanged = new Map([[path, source]]);
-    if (source.length < unitMaximumWeight) return unchanged;
+    if (source.length < unitMaximumWeight || NATIVE_HELPERS.test(source))
+        return unchanged;
     const firstNamespace = /^namespace\s+[\w:]+\s*\{/m.exec(source);
     if (!firstNamespace) return unchanged;
     const prefix = source.slice(0, firstNamespace.index);

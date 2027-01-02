@@ -1,16 +1,11 @@
 // A28: inject failures inside the real pinned Recast/Detour implementation.
 #include "pal_navigation_recast.cpp"
-#include "navigation_build_plan.hpp"
+#include "navigation_queries.hpp"
 #include <RecastAlloc.h>
 #include <DetourNode.h>
 #include <cstdio>
 #include <cstdlib>
 #include <unordered_set>
-
-#ifdef BBLITE_NAV_OOM_TRACE
-#include <Windows.h>
-#include <DbgHelp.h>
-#endif
 
 namespace {
 std::unordered_set<void*> allocations;
@@ -21,24 +16,6 @@ bool injected = false;
 void* allocate(std::size_t bytes) {
     if (++allocation_count == fail_at) {
         injected = true;
-#ifdef BBLITE_NAV_OOM_TRACE
-        std::fprintf(stderr, "failed allocation: %zu bytes\n", bytes);
-        void* frames[32];
-        const auto count = CaptureStackBackTrace(0, 32, frames, nullptr);
-        const auto process = GetCurrentProcess();
-        SymInitialize(process, nullptr, TRUE);
-        for (unsigned i = 0; i < count; ++i) {
-            alignas(SYMBOL_INFO) char storage[sizeof(SYMBOL_INFO) + MAX_SYM_NAME]{};
-            auto* symbol = reinterpret_cast<SYMBOL_INFO*>(storage);
-            symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
-            symbol->MaxNameLen = MAX_SYM_NAME;
-            DWORD64 displacement = 0;
-            if (SymFromAddr(process, reinterpret_cast<DWORD64>(frames[i]), &displacement, symbol)) {
-                std::fprintf(stderr, "%s + %llu\n", symbol->Name, displacement);
-            }
-        }
-        SymCleanup(process);
-#endif
         return nullptr;
     }
     void* pointer = std::malloc(bytes);
@@ -306,14 +283,14 @@ int main(int argc, char** argv) try {
     const NavMeshGeometry ground{{-10, 0, -10, -10, 0, 10, 10, 0, 10, 10, 0, -10},
                                  {0, 1, 2, 0, 2, 3}};
     const NavMeshBuildParams params{};
-    const NavQueryDefaults& defaults = bbl::upstream::navigation_query_defaults;
+    const double max_nodes = bbl::upstream::navigation_query_max_nodes;
     const NavSoloBuild solo = bbl::upstream::solo_nav_mesh_build(ground, params);
     unsigned build_allocations = 0;
     {
         auto plugin = navigation_create_plugin();
-        navigation_create_solo_nav_mesh(plugin, ground, solo, defaults);
+        navigation_create_solo_nav_mesh(plugin, ground, solo, max_nodes);
         allocation_count = 0;
-        navigation_create_solo_nav_mesh(plugin, ground, solo, defaults);
+        navigation_create_solo_nav_mesh(plugin, ground, solo, max_nodes);
         build_allocations = allocation_count;
         require(build_allocations == 498, "pinned solo-floor allocation sequence changed");
         if (selection.empty() || selection == "queries")
@@ -337,7 +314,7 @@ int main(int argc, char** argv) try {
             std::fprintf(stderr, "failure %u\n", failure);
             bool failed = false;
             try {
-                navigation_create_solo_nav_mesh(plugin, ground, solo, defaults);
+                navigation_create_solo_nav_mesh(plugin, ground, solo, max_nodes);
             } catch (const std::bad_alloc&) {
                 failed = true;
             } catch (const std::runtime_error& error) {
@@ -367,7 +344,7 @@ int main(int argc, char** argv) try {
                                  static_cast<long long>(before.size()));
                 throw std::runtime_error("failed build leaked library allocations");
             }
-            require(!navigation_compute_path(plugin, {-2, 0, -2}, {2, 0, 2}).empty(),
+            require(!bbl::upstream::nav_compute_path(plugin, {-2, 0, -2}, {2, 0, 2}).empty(),
                     "failed build invalidated the surviving query");
             if (failed)
                 ++refused;

@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { runInNewContext } from "node:vm";
 import test from "node:test";
 import ts from "typescript";
 import { LoweringContext } from "../src/lowering/context.js";
 import { GizmoLowerer } from "../src/lowering/gizmo-lowerer.js";
+import { pinnedVec3Header } from "../src/lowering/pinned-vec3.js";
 import { FactoryLowerer } from "../src/lowering/factory/material-factories.js";
+import { LightLowerer } from "../src/lowering/light-lowerer.js";
 import { SceneLowerer } from "../src/lowering/scene-lowerer.js";
 import { lowerPointerDrag } from "../src/lowering/pointer-drag-lowerer.js";
 import {
@@ -19,9 +21,11 @@ import { importPinnedModule } from "../src/pinned-shader-composer.js";
 import { UpstreamSourceStore } from "../src/upstream-source.js";
 import {
     cppFunction,
+    cppRecord,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
+import { nativeUnitSource } from "./unit-native-sources.js";
 
 const CAMERA = "src/gizmo/camera-gizmo.ts";
 const LIGHT = "src/gizmo/light-gizmo.ts";
@@ -443,9 +447,10 @@ function geometryHeader(context: LoweringContext): string {
 #include <cmath>
 #include <limits>
 namespace bbl {
+${cppRecord(nativeUnitSource("units/gizmo.hpp"), "struct GizmoHemisphereGeometry {")}
 ${pinnedGizmoGeometry(context, { camera: true, light: true })}
 ${pinnedGizmoFollowGeometry(context, { camera: true, light: true, editing: true })}
-struct BoundingBoxBounds { Vec3d min, max, centre, size; };
+${cppRecord(nativeUnitSource("units/bounding_box_gizmo.hpp"), "struct BoundingBoxBounds {")}
 ${pinnedGizmoBoundsGeometry(context)}
 }
 `;
@@ -601,6 +606,55 @@ test("gizmo geometry carriers and resource boundaries reject incompatible pinned
 
 const nativeTools = optionalNativeFixtureTools();
 test(
+    "a utility layer's light holds the direction, intensity and ground colour the pin gives it",
+    { skip: !nativeTools },
+    () => {
+        const context = new GeometryContext();
+        const gizmo = new GizmoLowerer(context, ["gizmo:axis-drag"]).lower()
+            .source;
+        const directory = resolve("artifacts/test-utility-layer-light");
+        mkdirSync(directory, { recursive: true });
+        const source = join(directory, "check.cpp"),
+            executable = join(directory, "check.exe");
+        writeFileSync(
+            source,
+            `#include <bblite/runtime.hpp>
+#include <cassert>
+namespace bbl {
+${cppFunction(new LightLowerer(context).lowerFactory().source, "LightHandle create_hemispheric_light(")}
+Scene create_overlay_scene(Scene& main, OverlayTargets) {
+    Scene overlay;
+    overlay.engine = main.engine;
+    return overlay;
+}
+void on_before_render(Scene&, js::Callback<void(double)>) {}
+void add_to_scene(Scene& scene, LightHandle light) { scene.lights.push_back(light); }
+${cppFunction(gizmo, "UtilityLayerHandle create_utility_layer(")}
+}
+int main() {
+    bbl::Engine engine;
+    bbl::Scene main;
+    main.engine = &engine;
+    const auto layer = bbl::create_utility_layer(main, {});
+    const auto& scene = engine.utility_layers[layer.value]->scene;
+    assert(scene.lights.size() == 1);
+    const bbl::LightRecord& light = engine.lights[scene.lights[0].value];
+    assert(light.kind == bbl::LightKind::hemispheric && light.intensity == 2.0);
+    assert(light.direction.x == 0.0 && light.direction.y == 1.0 && light.direction.z == 0.0);
+    assert(light.ground_color.r == 0.5 && light.ground_color.g == 0.5 && light.ground_color.b == 0.5);
+}
+`,
+        );
+        runNativeFixtureCompiler(nativeTools!, [
+            "/Od",
+            source,
+            `/Fe:${executable}`,
+            `/Fo:${join(directory, "check.obj")}`,
+        ]);
+        execFileSync(executable, [], { stdio: "pipe" });
+    },
+);
+test(
     "gizmo colors survive registration and first hover with the pinned channel values",
     {
         skip: !nativeTools,
@@ -645,7 +699,7 @@ Scene& utility_layer_scene(Engine&, UtilityLayerHandle) { return fixture_scene; 
 std::shared_ptr<PointerDragDispatcher> create_pointer_drag_dispatcher(Engine&, UtilityLayerHandle, bool) { return {}; }
 js::Callback<void()> register_pointer_drag(const std::shared_ptr<PointerDragDispatcher>&, PointerDragHandle) { return []() {}; }
 ${cppFunction(pointer, "void initialize_pointer_gizmo(")}
-${cppFunction(pointer, "void pointer_drag_hover(")}
+${cppFunction(nativeUnitSource("detail/pointer_drag_impl.inl"), "void pointer_drag_hover(")}
 }
 int main() {
     bbl::Engine engine;
@@ -811,7 +865,14 @@ test(
     },
     async () => {
         const output = resolve("artifacts", "pinned-gizmo-unit-check");
-        mkdirSync(output, { recursive: true });
+        const pinnedVec3 = join(
+            output,
+            "bblite",
+            "upstream",
+            "pinned_vec3.hpp",
+        );
+        mkdirSync(dirname(pinnedVec3), { recursive: true });
+        writeFileSync(pinnedVec3, pinnedVec3Header(new GeometryContext()));
         for (const [name, features] of [
             ["display", ["gizmo:camera", "gizmo:light"]],
             // Each display half alone, an editing widget alone and the cage
@@ -842,6 +903,8 @@ test(
                 "/c",
                 `/Fo:${output}\\`,
                 "/I",
+                output,
+                "/I",
                 "generated\\scene224\\upstream\\include",
                 source,
             ]);
@@ -850,6 +913,7 @@ test(
             join(output, "math_helpers.hpp"),
             `#include <bblite/runtime.hpp>
 #include <bblite/js_data.hpp>
+#include <bblite/upstream/pinned_vec3.hpp>
 #include <cmath>
 namespace bbl {
 ${new GizmoLowerer(new GeometryContext(), ["gizmo:light"])["mathHelpers"]()}
@@ -863,14 +927,14 @@ ${new GizmoLowerer(new GeometryContext(), ["gizmo:light"])["mathHelpers"]()}
 #include <iomanip>
 #include <iostream>
 int main() {
-    bbl::Vec3 value{};
+    bbl::Vec3d value{};
     std::cout << std::setprecision(17);
     while (std::cin >> value.x >> value.y >> value.z) {
         const auto rotation = bbl::direction_to_quat(value);
-        const auto normal = bbl::normalize_vec3(value);
+        const auto normal = bbl::upstream::normalize_vec3_object(value);
         for (const double lane : rotation) std::cout << lane << ' ';
         std::cout << normal.x << ' ' << normal.y << ' ' << normal.z << ' '
-                  << bbl::length_vec3(value) << '\\n';
+                  << bbl::upstream::length_vec3(value) << '\\n';
     }
 }
 `,
@@ -879,6 +943,8 @@ int main() {
         runNativeFixtureCompiler(nativeTools!, [
             `/Fo:${output}\\`,
             `/Fe:${executable}`,
+            "/I",
+            output,
             fixture,
         ]);
         const input = [

@@ -213,8 +213,8 @@ Connection& connection(const std::string& name) {
     auto& all = connections().open;
     if (const auto found = all.find(name); found != all.end())
         return found->second;
-    const auto path = detail::storage_directory("indexeddb", "IndexedDB") /
-                      (detail::encode_storage_name(name, "An IndexedDB database name") + ".sqlite");
+    const auto path = detail::storage_file(detail::storage_directory("indexeddb", "IndexedDB"),
+                                           name, ".sqlite", "An IndexedDB database name");
     return all.try_emplace(name, path).first->second;
 }
 

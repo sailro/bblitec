@@ -187,11 +187,18 @@ export async function gltfVariantPlan(
     return { baseCount, materials, selections };
 }
 
-export async function packageVariantPlan(document: JsonObject): Promise<void> {
+/** Packages the document's variant plan with the variant the program selected on this asset. */
+export async function packageVariantPlan(
+    document: JsonObject,
+    selected?: string,
+): Promise<void> {
     if (GLTF_VARIANT_PLAN in document)
         throw new Error(
             "glTF source already carries compiler variant material metadata.",
         );
     if (gltfVariantNames(document).length)
-        document[GLTF_VARIANT_PLAN] = await gltfVariantPlan(document);
+        document[GLTF_VARIANT_PLAN] = {
+            ...(await gltfVariantPlan(document)),
+            ...(selected === undefined ? {} : { selected }),
+        };
 }

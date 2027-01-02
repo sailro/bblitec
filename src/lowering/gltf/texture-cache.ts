@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../../compiler/syntax.js";
 import { LoweringContext } from "../context.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
 import type { PinnedBinding } from "../pinned-numeric-lowerer.js";
@@ -196,12 +197,7 @@ export function lowerGltfTextureCache(context: LoweringContext): string {
         },
         returnValue: (node, lowerer) => lowerer.expression(node!),
     });
-    return `struct GltfTextureCache {
-    bbl::js::Map<GltfMaterialImage, GltfMaterialTexture> linear;
-    bbl::js::Map<GltfMaterialImage, GltfMaterialTexture> srgb;
-    std::size_t size() const { return linear.size() + srgb.size(); }
-};
-// ${context.provenance(module, "uploadMeshes")}
+    return `// ${context.provenance(module, "uploadMeshes")}
 template<class Upload> GltfMaterialTexture gltf_cached_texture(
     GltfTextureCache& texture_cache, GltfMaterialImage bitmap, bool srgb, Upload upload) {
 ${body}
@@ -329,15 +325,13 @@ export function lowerGltfExtendedTexturePicker(
     const declarations = declaration
         .body!.statements.slice(1, 5)
         .map((statement) => {
-            if (
-                !ts.isVariableStatement(statement) ||
-                statement.declarationList.declarations.length !== 1
-            )
+            const declared = soleDeclaration(statement);
+            if (!declared)
                 context.contractError(
                     statement,
                     "Expected extension texture cache bindings.",
                 );
-            return statement.declarationList.declarations[0]!;
+            return declared;
         });
     const expected = ["_localCache", "_ids", "_nextId", "pickTex"];
     declarations.forEach((variable, index) => {
@@ -568,10 +562,7 @@ export function lowerGltfExtendedTexturePicker(
             },
         },
     );
-    return `using GltfSamplerTextures = bbl::js::Map<double, GltfMaterialTexture>;
-using GltfLocalTextureCache = bbl::js::Map<GltfMaterialSampler, GltfSamplerTextures>;
-using GltfTextureImageIds = bbl::js::Map<GltfMaterialImage, double>;
-// ${context.provenance(module, "buildDefaultPbrTexturesExt")}
+    return `// ${context.provenance(module, "buildDefaultPbrTexturesExt")}
 template<class Cached, class Upload> auto gltf_extended_texture_picker(
     std::function<GltfMaterialSampler(const std::optional<ts::JsonValue>&)> sampler_for, Cached cached_texture, Upload upload) {
 ${initial}

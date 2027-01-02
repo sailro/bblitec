@@ -22,11 +22,14 @@ import {
 import { recordAt } from "../compiler/record-access.js";
 import { finalReturn } from "../compiler/loop-control.js";
 import {
-    cameraControlLifecycleHelpers,
     cameraControlPublication,
     lowerCameraControlLifecycle,
 } from "./camera-control-attachment.js";
-import { isValueReference, sameSource } from "../compiler/syntax.js";
+import {
+    isValueReference,
+    sameSource,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 
 const arcRotateEyeMembers = [
     "alpha",
@@ -269,13 +272,21 @@ export class CameraLowerer {
         const members = new Map<string, PinnedBinding>(
             arcRotateEyeMembers.map((member): [string, PinnedBinding] => [
                 `cam.${member}`,
-                { cpp: `camera.${member}`, type: "scalar" },
+                {
+                    cpp: member.startsWith("target.")
+                        ? member
+                        : `camera.${member}`,
+                    type: "scalar",
+                },
             ]),
         );
         return lowerPinnedFunction(this.context, module, symbol, [], {
             cppName: "arc_rotate_local_eye_position",
             enclosing: "createArcRotateCamera",
-            leadingParameters: ["const CameraRecord& camera"],
+            leadingParameters: [
+                "const CameraRecord& camera",
+                "const Vec3d& target",
+            ],
             calls: new Map(),
             memberBindings: members,
             returns: {
@@ -301,19 +312,14 @@ export class CameraLowerer {
     private lowerArcRotateFactoryBody(): string {
         const modulePath = "src/camera/arc-rotate.ts";
         const symbolName = "createArcRotateCamera";
-        const { file, declaration } = this.context.functionDeclaration(
+        const { declaration } = this.context.functionDeclaration(
             modulePath,
             symbolName,
         );
         const upVector = this.readPinnedUpVector();
         const camera = this.context.objectInitializer(declaration, "cam");
         const number = (name: string): string =>
-            this.context.doubleLiteral(
-                this.context.numericValue(
-                    this.context.propertyInitializer(camera, name),
-                    file,
-                ),
-            );
+            this.context.doubleProperty(camera, name);
         return `namespace bbl {
 
 CameraHandle create_arc_rotate_camera(
@@ -366,29 +372,12 @@ CameraHandle create_arc_rotate_camera(
         if (gltfCameras) {
             this.assertParentWorldComposition();
         }
-        const parentArm = gltfCameras
-            ? `
-// src/scene/world-matrix-state.ts getWorldMatrix: with a parent the world
-// is multiplyMat4IntoBuffer(out, 0, parent.worldMatrix, 0, local, 0) — parent
-// on the left, the camera's own look-at local on the right. The record's
-// parent_world is the imported camera's fixup-node world, written by the
-// glTF loader.
-std::array<CameraMatrixScalar, 16> camera_parented_world(
-    const CameraRecord& camera,
-    const std::array<CameraMatrixScalar, 16>& local) {
-    std::array<CameraMatrixScalar, 16> world{};
-    mat4_multiply_into(world, 0, camera.parent_world, 0, local, 0);
-    return world;
-}
-`
-            : "";
         return {
             modulePath,
             symbolName,
             header: pinnedHeader(
                 ["<bblite/runtime.hpp>", "", "<array>"],
                 `
-Vec3d arc_rotate_eye_position(const CameraRecord& camera);
 /**
  * The width the camera's world matrix is kept at.
  *
@@ -417,27 +406,25 @@ inline void set_mesh_camera_parent(Engine& engine, MeshHandle mesh, CameraHandle
             return out;
         },
         [eng, camera]() -> double {
-            const CameraRecord& c = handle_at(eng->cameras, camera);
-            return c.world_matrix_version +
-                   c.alpha * 1e-3 + c.beta * 1e-4 + c.radius * 1e-5 +
-                   c.position.x * 1e-6 + c.position.y * 1e-7 + c.position.z * 1e-8 +
-                   c.target.x * 1e-9 + c.target.y * 1e-10 + c.target.z * 1e-11;
+            return handle_at(eng->cameras, camera).world_matrix_version;
         });
 }
 `,
             ),
             source: `// ${this.context.provenance(modulePath, symbolName)}
+#include <bblite/units/camera_math.hpp>
 #include <bblite/upstream/camera_math.hpp>
 #include <bblite/upstream/pinned_matrix.hpp>
 #include <bblite/runtime.hpp>
 
-${highPrecisionMatrix ? "#include <bit>\n" : ""}#include <cmath>
+#include <algorithm>
+#include <cmath>
 
 namespace bbl::upstream {
 
 ${this.lowerArcRotateEye()}
 
-Vec3d arc_rotate_eye_position(const CameraRecord& camera) {
+static Vec3d camera_eye_position(const CameraRecord& camera, const Vec3d& target) {
     ${
         geospatial
             ? `// Two of the three pinned factories hold the eye directly:
@@ -447,21 +434,10 @@ Vec3d arc_rotate_eye_position(const CameraRecord& camera) {
     if (camera.kind != CameraKind::arc_rotate) return camera.position;`
             : "if (camera.kind == CameraKind::free) return camera.position;"
     }
-${
-    highPrecisionMatrix
-        ? `    // Memoize the translated eye by its exact F64 inputs.
-    const std::array<std::uint64_t, ${arcRotateEyeMembers.length}> key{
-        ${arcRotateEyeMembers.map((member) => `std::bit_cast<std::uint64_t>(camera.${member})`).join(",\n        ")}};
-    static thread_local std::optional<std::pair<decltype(key), Vec3d>> cached;
-    if (!cached || cached->first != key) {
-        cached.emplace(key, arc_rotate_local_eye_position(camera));
-    }
-    return cached->second;`
-        : "    return arc_rotate_local_eye_position(camera);"
-}
+    return arc_rotate_local_eye_position(camera, target);
 }
 
-${parentArm}${this.lowerLookAtWorld(highPrecisionMatrix)}
+${this.lowerLookAtWorld(highPrecisionMatrix)}
 
 // The camera-to-world matrix both pinned factories write through
 // \`createWorldMatrixState\` (src/camera/arc-rotate.ts cameraLocalWorldMatrix,
@@ -473,25 +449,33 @@ ${parentArm}${this.lowerLookAtWorld(highPrecisionMatrix)}
 // (\`src/scene/world-matrix-state.ts\` getWorldMatrix), and the storage is
 // the \`allocateMat4()\` array the translation above stores at, so
 // \`getViewMatrix\` downstream reads exactly what the pin stored.
-std::array<CameraMatrixScalar, 16> ${gltfCameras ? "camera_local_matrix" : "camera_world_matrix"}(const CameraRecord& camera) {
+static std::array<CameraMatrixScalar, 16> camera_local_matrix(const CameraRecord& camera) {
     std::array<CameraMatrixScalar, 16> out{};
+    const Vec3d target = camera_target(camera);
     mat4_look_at_world_lh_to_ref(
-        out, arc_rotate_eye_position(camera), camera.target, camera.up_vector);
+        out, camera_eye_position(camera, target), target, camera.up_vector);
 ${this.lowerLocalWorldHandedness(highPrecisionMatrix, geospatial)}    return out;
 }
-${
-    gltfCameras
-        ? `
+
+// ${this.context.provenance("src/scene/world-matrix-state.ts", "createWorldMatrixState")}
+// getWorldMatrix keeps what it composed until a write marks the camera
+// dirty, which is a new version.
 std::array<CameraMatrixScalar, 16> camera_world_matrix(
     const CameraRecord& camera) {
-    const std::array<CameraMatrixScalar, 16> local =
-        camera_local_matrix(camera);
-    return camera.has_parent_world
-        ? camera_parented_world(camera, local)
-        : local;
-}
-`
+    std::array<CameraMatrixScalar, 16> world{};
+    if (camera.world_cache_version == camera.world_matrix_version) {
+        std::ranges::transform(camera.world_cache, world.begin(),
+            [](double lane) { return static_cast<CameraMatrixScalar>(lane); });
+        return world;
+    }
+    world = camera_local_matrix(camera);
+${
+    gltfCameras
+        ? "    if (camera.has_parent_world) world = camera_parented_world(camera, world);\n"
         : ""
+}    std::ranges::copy(world, camera.world_cache.begin());
+    camera.world_cache_version = camera.world_matrix_version;
+    return world;
 }
 // ${this.context.provenance(positionModule, positionSymbol)}
 // \`const w = camera.worldMatrix; return { x: w[12], y: w[13], z: w[14] }\`.
@@ -525,22 +509,6 @@ Vec3d camera_position(const CameraRecord& camera) {
 #include <bblite/runtime.hpp>
 
 ${this.lowerArcRotateFactoryBody()}`,
-        };
-    }
-
-    public lowerArcRotateFactory(
-        gltfCameras = false,
-        highPrecisionMatrix = false,
-        geospatial = false,
-    ): LoweredSource {
-        const math = this.lowerCameraMath(
-            gltfCameras,
-            highPrecisionMatrix,
-            geospatial,
-        );
-        return {
-            ...math,
-            source: `${math.source}\n${this.lowerArcRotateFactoryBody()}`,
         };
     }
 
@@ -751,21 +719,14 @@ ${invalidation}
                 bindings,
                 calls: new Map(),
                 statement: (statement, lowerer, indent) => {
-                    if (!ts.isVariableStatement(statement)) return undefined;
-                    const [declaration] =
-                        statement.declarationList.declarations;
+                    const declaration = soleDeclaration(statement);
                     const field =
                         declaration && ts.isIdentifier(declaration.name)
                             ? storage.get(declaration.name.text)
                             : undefined;
-                    if (
-                        !field ||
-                        statement.declarationList.declarations.length !== 1 ||
-                        !declaration!.initializer
-                    )
-                        return undefined;
+                    if (!field || !declaration?.initializer) return undefined;
                     return [
-                        `${indent}${field} = ${lowerer.expression(declaration!.initializer)};`,
+                        `${indent}${field} = ${lowerer.expression(declaration.initializer)};`,
                     ];
                 },
             },
@@ -798,12 +759,7 @@ ${invalidation}
         );
         const camera = this.context.objectInitializer(declaration, "cam");
         const number = (name: string): string =>
-            this.context.doubleLiteral(
-                this.context.numericValue(
-                    this.context.propertyInitializer(camera, name),
-                    file,
-                ),
-            );
+            this.context.doubleProperty(camera, name);
         return {
             modulePath,
             symbolName,
@@ -835,17 +791,8 @@ ${this.lowerFreeOrientation(file, declaration)}
         static_cast<std::uint32_t>(engine.cameras.size() - 1)};
 }
 
-CameraHandle create_banked_free_camera(
-    Engine& engine,
-    Vec3d position,
-    Vec3d target,
-    Vec3d up) {
-    const CameraHandle camera = create_free_camera(engine, position, target);
-    ${recordAt("engine.cameras", "camera")}.up_vector = up;
-    return camera;
-}
-
 } // namespace bbl
+#include <bblite/detail/camera_free_impl.inl>
 `,
         };
     }
@@ -912,7 +859,7 @@ CameraHandle create_banked_free_camera(
                     "expandWorldAabbForMesh",
                     (args: readonly string[]) =>
                         `expand_world_aabb_for_mesh(${args[0]}, ` +
-                        `default_camera_world_aabb_mesh(engine, ${args[1]}))`,
+                        `world_aabb_mesh(engine, ${recordAt("engine.meshes", args[1]!)}))`,
                 ],
                 [
                     "isFinite",
@@ -972,6 +919,7 @@ CameraHandle create_banked_free_camera(
             source: `// ${this.context.provenance(modulePath, symbolName)}
 #include <bblite/js_data.hpp>
 #include <bblite/runtime.hpp>
+#include <bblite/units/world_bounds.hpp>
 #include <bblite/upstream/pinned_matrix.hpp>
 #include <bblite/upstream/pinned_world_transform.hpp>
 #include <bblite/upstream/renderer_plan.hpp>
@@ -985,32 +933,9 @@ CameraHandle create_banked_free_camera(
 namespace bbl {
 namespace {
 
-${lowerWorldAabbHelpers(this.context, { emptyAccumulator: true })}
+using namespace world_bounds_detail;
 
-// The Mesh members the framing reads, off the native record: the object-local
-// box its producer set (\`has_bounds\`), and \`mesh.worldMatrix\`. A .babylon
-// mesh has neither bound upstream (load-babylon.ts builds it without them),
-// so it frames nothing unless the scene assigns them. A scene may replace
-// either public bound.
-WorldAabbMesh default_camera_world_aabb_mesh(const Engine& engine, MeshHandle handle) {
-    WorldAabbMesh result{};
-    if (handle.value >= engine.meshes.size()) return result;
-    const MeshRecord& mesh = ${recordAt("engine.meshes", "handle")};
-    const auto lanes = [](const Vec3& value) {
-        return std::array<float, 3>{value.x, value.y, value.z};
-    };
-    if (mesh.has_bounds && mesh.geometry < engine.geometries.size()) {
-        result.bound_min = lanes(engine.geometries[mesh.geometry].bounds_min);
-        result.bound_max = lanes(engine.geometries[mesh.geometry].bounds_max);
-    }
-    if (const auto min_override = read_mesh_bound_override(mesh.bounds_min_override))
-        result.bound_min = lanes(*min_override);
-    if (const auto max_override = read_mesh_bound_override(mesh.bounds_max_override))
-        result.bound_max = lanes(*max_override);
-    result.world_matrix = upstream::mesh_world_matrix(engine, mesh);
-    read_thin_instance_world_bounds(result, mesh);
-    return result;
-}
+${lowerWorldAabbHelpers(this.context, { emptyAccumulator: true })}
 
 } // namespace
 
@@ -1028,44 +953,21 @@ ${body}
         const symbolName = "attachControl";
         const freeModule = "src/camera/free-camera-controls.ts";
         const mutations = new CameraMutationLowerer(this.context);
-        const ownedMutations = new CameraMutationLowerer(
-            this.context,
-            "control",
-        );
-        const free = lowerFreeCameraControls(this.context);
         return {
             modulePath,
             symbolName,
             header: pinnedHeader(
-                ["<bblite/runtime.hpp>", "", "<functional>", "<string_view>"],
+                ["<bblite/runtime.hpp>"],
                 `
 // ${this.context.provenance(modulePath, symbolName)}
-// The handlers of the pinned attachControl closure. The drag flags are the
-// platform layer's pointer state; the button is a DOM
-// \`PointerEvent.button\`, the deltas relative client motion and
-// \`delta_y\` a DOM \`WheelEvent.deltaY\`.
-void arc_rotate_pointer_down(
-    CameraRecord& camera,
-    bool& is_dragging,
-    bool& is_panning,
-    double button,
-    bool touch,
-    const PlatformMouseEvent& event);
-void arc_rotate_pointer_move(
-    CameraRecord& camera,
-    bool& is_dragging,
-    bool& is_panning,
-    double touch_count,
-    double delta_x,
-    double delta_y);
-void arc_rotate_pointer_up(bool& is_dragging, bool& is_panning);
-void apply_arc_rotate_wheel(CameraRecord& camera, double delta_y);
-void apply_arc_rotate_inertia(CameraRecord& camera);
-${free.declarations}`,
+// The per-frame hook of the pinned attachControl closure.
+void apply_arc_rotate_inertia(CameraRecord& camera);`,
             ),
             source: `// ${this.context.provenance(modulePath, symbolName, `${freeModule}#attachFreeControl`)}
 #include <bblite/upstream/camera_controls.hpp>
 #include <bblite/js_data.hpp>
+#include <bblite/pal_dom_events.hpp>
+#include <bblite/units/camera_controls.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -1077,8 +979,6 @@ ${free.declarations}`,
 #include <string_view>
 
 namespace bbl {
-
-${cameraControlLifecycleHelpers}
 
 void clamp_camera_to_limits(CameraRecord& camera);
 ${mutations.setters()}
@@ -1109,6 +1009,12 @@ void write_camera_limits(
     clamp_camera_to_limits(camera);
 }
 
+namespace {
+${mutations.gestureState()}
+
+${mutations.touchHelpers()}
+} // namespace
+
 // Both attach hooks register input on the camera they are handed and
 // nothing else: the pinned attachControl/attachFreeControl install canvas
 // listeners and push an inertia hook onto scene._beforeRender, and neither
@@ -1123,28 +1029,40 @@ js::Callback<void()> attach_control(Engine& engine, CameraHandle handle, const S
     control->should_handle_pointer_down = std::move(options.should_handle_pointer_down);
     control->external_drag_active = std::move(options.external_drag_active);
     control->external_pick_pending = std::move(options.external_pick_pending);
-    control->pointer_down = [pointer = control.get(), camera_record = &camera](double button, bool touch, [[maybe_unused]] const PlatformMouseEvent& event) {
-        [[maybe_unused]] auto& camera = *camera_record;
+    auto gesture = std::make_shared<ArcRotateGesture>();
+    control->pointer_down = [gesture, pointer = control.get()](const PlatformMouseEvent& event) {
+        auto& state = *gesture;
         auto& control = *pointer;
-        auto& is_dragging = control.dragging;
-        auto& is_panning = control.panning;
-${ownedMutations.pointerDown()}
+${mutations.pointerDown()}
     };
-    control->pointer_move = [pointer = control.get(), camera_record = &camera](double touch_count, double delta_x, double delta_y) {
-        [[maybe_unused]] auto& camera = *camera_record;
+    control->pointer_move = [gesture, pointer = control.get(), camera_record = &camera](const PlatformMouseEvent& event) {
+        auto& state = *gesture;
         auto& control = *pointer;
-        auto& is_dragging = control.dragging;
-        auto& is_panning = control.panning;
-${ownedMutations.pointerMove()}
+        auto& camera = *camera_record;
+${mutations.pointerMove()}
     };
     control->pointer_up = [pointer = control.get()] {
-        auto& is_dragging = pointer->dragging;
-        auto& is_panning = pointer->panning;
-${ownedMutations.pointerUp()}
+        auto& control = *pointer;
+${mutations.pointerUp()}
     };
     control->wheel = [camera_record = &camera](double delta_y) {
-        [[maybe_unused]] auto& camera = *camera_record;
-${ownedMutations.wheel()}
+        auto& camera = *camera_record;
+${mutations.wheel()}
+    };
+    control->touch_start = [gesture, pointer = control.get(), camera_record = &camera](const PlatformTouchEvent& event) {
+        auto& state = *gesture;
+        auto& control = *pointer;
+        auto& camera = *camera_record;
+${mutations.touchStart()}
+    };
+    control->touch_move = [gesture, camera_record = &camera](const PlatformTouchEvent& event) {
+        auto& state = *gesture;
+        auto& camera = *camera_record;
+${mutations.touchMove()}
+    };
+    control->touch_end = [gesture](const PlatformTouchEvent& event) {
+        auto& state = *gesture;
+${mutations.touchEnd()}
     };
     control->update = [camera_record = &camera]([[maybe_unused]] double delta_ms) {
         upstream::apply_arc_rotate_inertia(*camera_record);
@@ -1154,44 +1072,16 @@ ${cameraControlPublication(lowerCameraControlLifecycle(this.context, modulePath,
 
 // The free-camera entry point is a separate pinned symbol reaching a separate
 // input handler, and the same runtime state.
-${free.attachment}
+${lowerFreeCameraControls(this.context)}
 
 } // namespace bbl
 
 namespace bbl::upstream {
 
-void arc_rotate_pointer_down(
-    CameraRecord& camera,
-    bool& is_dragging,
-    bool& is_panning,
-    double button,
-    bool touch,
-    [[maybe_unused]] const PlatformMouseEvent& event) {
-${mutations.pointerDown()}
-}
-
-void arc_rotate_pointer_move(
-    CameraRecord& camera,
-    bool& is_dragging,
-    bool& is_panning,
-    double touch_count,
-    double delta_x,
-    double delta_y) {
-${mutations.pointerMove()}
-}
-
-void arc_rotate_pointer_up(bool& is_dragging, bool& is_panning) {
-${mutations.pointerUp()}
-}
-
-void apply_arc_rotate_wheel(CameraRecord& camera, double delta_y) {
-${mutations.wheel()}
-}
-
 void apply_arc_rotate_inertia(CameraRecord& camera) {
 ${mutations.inertia()}
 }
-${free.definitions}
+
 } // namespace bbl::upstream
 `,
         };

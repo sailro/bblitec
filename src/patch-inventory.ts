@@ -30,7 +30,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join, relative, sep } from "node:path";
 import { compilerRepositoryRoot } from "./repository-root.js";
-import { isMainModule, parseFlags } from "./tooling/flags.js";
+import { runCli } from "./tooling/flags.js";
 import { listFiles } from "./tooling/records.js";
 
 const upstreamStates = [
@@ -59,7 +59,7 @@ interface MaintainedPatch {
     upstream: {
         state: UpstreamState;
         link?: string;
-        /** An upstream issue or pull request someone else opened about the same change. */
+        /** Another upstream issue or pull request about the same change. */
         related?: string;
         retire?: string;
     };
@@ -366,17 +366,17 @@ export function checkPatchInventory(root = moduleRepositoryRoot()): string[] {
             }
             for (const patch of patches) {
                 const inPort = posix(patch.file).startsWith(`${library.port}/`);
-                if (!inPort)
+                const applies = patch.variants.some(
+                    (variant) =>
+                        variant === "all" ||
+                        variant === "vcpkg" ||
+                        features.includes(variant),
+                );
+                if (applies && !inPort)
                     problems.push(
-                        `${patch.file}: a library with an overlay port keeps its patches in ${library.port}/.`,
+                        `${patch.file}: a patch the overlay port applies belongs in ${library.port}/.`,
                     );
-                else if (
-                    library.builder === undefined &&
-                    !patch.variants.some(
-                        (variant) =>
-                            variant === "vcpkg" || features.includes(variant),
-                    )
-                )
+                else if (inPort && !applies)
                     problems.push(
                         `${patch.file}: a patch in the port directory must apply to the port (\`vcpkg\` or a port feature).`,
                     );
@@ -504,16 +504,25 @@ export function checkPatchInventory(root = moduleRepositoryRoot()): string[] {
     return problems;
 }
 
-if (isMainModule(import.meta.url)) {
-    parseFlags(process.argv.slice(2), {}, "patches:check");
-    const problems = checkPatchInventory();
-    for (const problem of problems) console.error(`patches:check: ${problem}`);
-    if (problems.length > 0) {
-        process.exitCode = 1;
-    } else {
-        const manifest = readPatchManifest();
-        console.log(
-            `patches:check: ${manifest.patches.length} patches over ${manifest.libraries.size} libraries are consistent.`,
-        );
-    }
-}
+runCli(
+    import.meta.url,
+    {
+        name: "patches:check",
+        flags: {},
+        summary:
+            "check native/patches/manifest.json against the patch files and their consumers",
+    },
+    () => {
+        const problems = checkPatchInventory();
+        for (const problem of problems)
+            console.error(`patches:check: ${problem}`);
+        if (problems.length > 0) {
+            process.exitCode = 1;
+        } else {
+            const manifest = readPatchManifest();
+            console.log(
+                `patches:check: ${manifest.patches.length} patches over ${manifest.libraries.size} libraries are consistent.`,
+            );
+        }
+    },
+);

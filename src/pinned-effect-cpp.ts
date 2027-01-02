@@ -11,7 +11,7 @@ import { CppDefinitions, type CppModule } from "./cpp-definitions.js";
 import { stringLiteral } from "./cpp-literals.js";
 import type { EffectManifest } from "./compiler/types.js";
 import { effectStageStems } from "./lowering/effect-lowerer.js";
-import { nativeBlendFactor } from "./lowering/pinned-blend-table.js";
+import { blendStateCpp } from "./compiler/blend-state.js";
 import { parseWgslModule } from "./shader-ir.js";
 import { fragmentModifiesDepthOrDiscards } from "./shader-wgsl-emitter.js";
 
@@ -58,9 +58,7 @@ export function pinnedEffectVariantsHeader(
                     `${binding.comparison === true}},`,
             );
         }
-        const blend = effect.blend
-            ? `{${effect.blend.map((factor) => `BlendFactor::${nativeBlendFactor(factor)}`).join(", ")}}`
-            : "{}";
+        const blend = effect.blend ? blendStateCpp(effect.blend) : "{}";
         const mayDiscard = effectFragmentMayDiscard(effect.fragment);
         entries.push(
             `    {${stringLiteral(stems.vertexStem)}, ` +
@@ -128,7 +126,7 @@ struct EffectVariantEntry {
     /** Half-open range into the binding table above. */
     std::size_t first_binding;
     std::size_t binding_count;
-    /** The descriptor's \`blend\` (an add equation of these factors); without one the pass writes its output. */
+    /** The descriptor's \`blend\`; without one the pass writes its output. */
     bool blend_enabled;
     BlendFactors blend;
     /** True when the fragment stage may discard pixels (or cannot be proved discard-free). */

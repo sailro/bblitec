@@ -1,14 +1,15 @@
 import ts from "typescript";
+import { soleDeclaration } from "../../compiler/syntax.js";
 import type { LoweringContext } from "../context.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
-import { jsBitwiseNotCall, jsToUint32Call } from "../pinned-operators.js";
+import { jsToUint32Call } from "../pinned-operators.js";
 
-/** Zero mask denotes an absent entry in the admitted visibility-only native map. */
-export function lowerGltfBoneVisibility(context: LoweringContext): string {
-    const module = "src/skeleton/bone-control.ts";
-    const ensure = context.functionDeclaration(module, "ensureOverride");
+const module = "src/skeleton/bone-control.ts";
+
+/** The native override table's zeroed entry stands for the pin's fresh one. */
+function assertFreshOverride(context: LoweringContext): void {
     context.assertFunctionBodyShape(
-        ensure.declaration,
+        context.functionDeclaration(module, "ensureOverride").declaration,
         `{
         let o = skeleton._overrides.get(bone._nodeIndex);
         if (!o) {
@@ -19,6 +20,47 @@ export function lowerGltfBoneVisibility(context: LoweringContext): string {
     }`,
         "Visibility-only override initialization",
     );
+}
+
+/**
+ * The bit `setBoneVisible` sets in an override's mask. The compiler admits
+ * that setter and refuses the transform setters, so no mask holds another.
+ */
+export function boneHiddenBit(context: LoweringContext): number {
+    assertFreshOverride(context);
+    const { file, declaration } = context.functionDeclaration(
+        module,
+        "setBoneVisible",
+    );
+    const writes = context.findNodes(
+        declaration,
+        (node): node is ts.BinaryExpression =>
+            ts.isBinaryExpression(node) &&
+            node.operatorToken.kind === ts.SyntaxKind.BarEqualsToken &&
+            context.expressionMatchesShape(node.left, "o.mask"),
+    );
+    if (writes.length !== 1)
+        context.contractError(
+            declaration,
+            "Expected one admitted bone visibility bit writer.",
+        );
+    const hidden = context.numericValue(writes[0]!.right, file);
+    if (
+        !Number.isInteger(hidden) ||
+        hidden <= 0 ||
+        hidden > 0x80000000 ||
+        (hidden & (hidden - 1)) !== 0
+    )
+        context.contractError(
+            writes[0]!,
+            "Expected one bone visibility mask bit.",
+        );
+    return hidden;
+}
+
+/** Zero mask denotes an absent entry in the admitted visibility-only native map. */
+export function lowerGltfBoneVisibility(context: LoweringContext): string {
+    assertFreshOverride(context);
     const { file, declaration } = context.functionDeclaration(
         module,
         "setBoneVisible",
@@ -38,20 +80,10 @@ export function lowerGltfBoneVisibility(context: LoweringContext): string {
                     `(entries.at(static_cast<std::size_t>(${args[0]})).mask = 0u)`,
             ],
         ]),
-
-        expression(node, numeric) {
-            if (
-                ts.isPrefixUnaryExpression(node) &&
-                node.operator === ts.SyntaxKind.TildeToken
-            )
-                return jsBitwiseNotCall(numeric.expression(node.operand));
-            return undefined;
-        },
         statement(node, numeric, indent) {
             if (ts.isVariableStatement(node)) {
-                const variable = node.declarationList.declarations[0];
+                const variable = soleDeclaration(node);
                 if (
-                    node.declarationList.declarations.length !== 1 ||
                     !variable ||
                     !variable.initializer ||
                     !ts.isIdentifier(variable.name) ||

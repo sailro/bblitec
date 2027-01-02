@@ -21,6 +21,7 @@ import { pinnedDeclaration } from "./pinned-source.js";
 import {
     cppFunction,
     cppRecord,
+    meshMaterialSceneOwners,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
@@ -674,6 +675,7 @@ test("deferred scene registration observes snapshot order, identity guards, fail
     const cpp = `#include <bblite/upstream_text_renderable.hpp>
 #include <bblite/js_aggregate_error.hpp>
 namespace bbl {
+${meshMaterialSceneOwners()}
 ${lowerMeshMaterialSetter(context)}
 ${bodies}
 }
@@ -822,6 +824,7 @@ test("the text scene pass rebinds when a registration publishes text and does no
 #include <bblite/text_gpu.hpp>
 #include <bblite/js_aggregate_error.hpp>
 namespace bbl {
+${meshMaterialSceneOwners()}
 ${lowerMeshMaterialSetter(context)}
 ${bodies}
 }
@@ -829,7 +832,6 @@ namespace bbl::upstream {
 double scene_camera_change_key(const CameraRecord&) { return 0; }
 }
 namespace bbl::pal {
-${cppFunction(textScene, "inline bool text_in_default_scene_pass(")}
 ${cppFunction(textScene, "inline void validate_text_scene(")}
 ${cppRecord(textScene, "struct TextScenePass {")}
 }
@@ -867,28 +869,34 @@ int main(){
     add_text_renderable_to_scene(scene,first);
     register_scene(scene);
     pal::TextScenePass pass;
-    pass.bind(scene,std::make_shared<TextSurface>(),TextTargetSignature{});
+    const auto surface=std::make_shared<TextSurface>();
+    TextTargetSignature target;
+    pass.follow(scene,surface,target);
     if(binds!=1 || pass.bindings.size()!=1) return 1;
     const auto bound=pass.bindings;
     // Frames with no build since do no binding work.
-    for(int frame=0;frame<3;++frame) pass.follow(scene);
+    for(int frame=0;frame<3;++frame) pass.follow(scene,surface,target);
     if(binds!=1 || pass.bindings!=bound) return 2;
     // Text added to the registered scene waits for its next registration.
     add_text_renderable_to_scene(scene,later);
-    register_scene(scene); pass.follow(scene);
+    register_scene(scene); pass.follow(scene,surface,target);
     if(binds!=1 || pass.bindings!=bound) return 3;
     unregister_scene(scene); register_scene(scene);
-    pass.follow(scene);
+    pass.follow(scene,surface,target);
     // Every renderable rebinds, in the scene's order: the later text sorts first.
     if(binds!=3 || pass.bindings.size()!=2 || pass.bindings[0]->renderable!=later ||
        pass.bindings[1]->renderable!=first) return 4;
     const GpuEncoderHandle encoder=std::make_shared<Encoder>();
     if(pass.draw(encoder,nullptr)!=2 || drawn!=std::vector<TextRenderable>{later,first}) return 5;
-    pass.follow(scene);
+    pass.follow(scene,surface,target);
     if(binds!=3) return 6;
+    // Another target signature binds again.
+    target.sample_count=1; target.color_format="rgba8unorm";
+    pass.follow(scene,surface,target);
+    if(binds!=5) return 8;
     // Disposal empties the list: the next frame binds nothing.
-    dispose_scene(scene); pass.follow(scene);
-    if(!pass.bindings.empty() || binds!=3) return 7;
+    dispose_scene(scene); pass.follow(scene,surface,target);
+    if(!pass.bindings.empty() || binds!=5) return 7;
     return 0;
 }`;
     const path = resolve(directory, "check.cpp"),
@@ -1043,6 +1051,7 @@ test("materialized text preserves byte streams, source identities, atlas ownersh
         baked,
         { kind: "record", name: "DefaultTextData" },
         (index) => `js::ArrayBuffer(read("${index}.bin"))`,
+        "",
     );
     const cpp = `#include <bblite/upstream_text_renderable.hpp>
 #include <fstream>

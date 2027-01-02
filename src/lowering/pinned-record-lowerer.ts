@@ -65,6 +65,7 @@ import {
     ownParameters,
     hasExportModifier,
     plainArrayBindingNames,
+    soleDeclaration,
 } from "../compiler/syntax.js";
 import {
     calledDeclaration,
@@ -217,8 +218,24 @@ export interface RecordSpec {
     readonly reference: boolean;
     /** The handle alias a reference record's signatures spell. */
     readonly handle?: string;
+    /**
+     * A reference record the one native member that stores it owns and
+     * outlives every read of: signatures pass it as a plain pointer, which
+     * that member's `assign` takes over.
+     */
+    readonly owned?: boolean;
+    /**
+     * A value record whose holders keep the one they were given (a view of
+     * native storage): parameters take it by constant reference.
+     */
+    readonly borrowed?: boolean;
     /** Declared by a native header; its members are exactly `members`. */
     readonly native?: boolean;
+    /**
+     * A native record that keeps every member the pin declares: an object
+     * literal with exactly these members is one.
+     */
+    readonly structural?: true;
     /** Emitted from the return type of this pinned function (`module#name`). */
     readonly returnOf?: string;
     /** Pinned members the port does not represent, each with its reason. */
@@ -264,6 +281,19 @@ export interface RecordSpec {
      */
     readonly typeOf?: string;
 }
+
+/**
+ * A record emitted from its own declaration, under its pinned name unless
+ * `cpp` names it; `views` are the pin's narrower views of the same object.
+ */
+export const ownRecord = (
+    pinned: string,
+    reference: boolean,
+    {
+        cpp = pinned,
+        views = [],
+    }: { readonly cpp?: string; readonly views?: readonly string[] } = {},
+): RecordSpec => ({ pinned: [pinned, ...views], cpp, reference });
 
 /** A platform call a lowered body makes, by the pinned declaration it replaces. */
 export interface CallAdapter {
@@ -356,7 +386,7 @@ export interface RecordSchema {
     readonly platformClasses?: ReadonlyMap<string, RecordShape>;
     /**
      * Platform globals read as values (`globalThis.fetch` stored as a
-     * function), keyed by the global's name.
+     * function, `window` as an event target), keyed by the global's name.
      */
     readonly globalValues?: ReadonlyMap<string, ModuleValue>;
     /**
@@ -437,7 +467,7 @@ interface LoweredFunction {
 }
 
 /** A generic function's instantiation at one call. */
-export interface GenericInstance {
+interface GenericInstance {
     /** The instantiation's identity: its type arguments' native shapes. */
     readonly key: string;
     /** The stem the native name carries (`of_voice`). */
@@ -509,7 +539,6 @@ function isFunctionLike(node: ts.Node): node is ts.FunctionLikeDeclaration {
     );
 }
 
-/** The function-like a node sits in (a parameter belongs to its own). */
 /**
  * Each identifier under `scope` naming `name`'s symbol (not `name` itself),
  * in source order, until `found` returns true; whether it did.
@@ -532,6 +561,7 @@ function eachReference(
     return visit(scope);
 }
 
+/** The function-like a node sits in (a parameter belongs to its own). */
 function enclosingFunctionLike(node: ts.Node): ts.Node | undefined {
     if (ts.isParameter(node)) return node.parent;
     for (let current = node.parent; current; current = current.parent)
@@ -634,6 +664,8 @@ interface OrderedSlot {
     name?: string;
     /** Its native value, rendered where the form first reads it. */
     init?: string;
+    /** The awaits `init` holds, which run where it is evaluated. */
+    awaits?: number;
     /** The native type of `init`, for a temporary declared ahead. */
     type?: () => string;
     /** The representation it was rendered in (a natural value or a sink's). */
@@ -1054,10 +1086,12 @@ export class PinnedRecordModel {
                     return `optional_${stem(shape.value)}`;
                 case "array":
                 case "set":
+                case "iterator":
                     return `${stem(shape.element)}_${shape.kind}`;
                 case "native":
                 case "function":
                 case "tuple":
+                case "row":
                 case "map":
                 case "weakmap":
                 case "typed":
@@ -1069,6 +1103,18 @@ export class PinnedRecordModel {
             }
         };
         return `of_${shapes.map(stem).join("_and_")}`;
+    }
+
+    /** A native record every represented member of which may be absent: its own `Partial`. */
+    private optionalNativeRecord(type: ts.Type): RecordShape | undefined {
+        const symbol = type.aliasSymbol ?? type.symbol;
+        const spec = symbol && this.namedRecord(symbol.name, symbol)?.spec;
+        return spec?.native &&
+            [...(spec.members?.values() ?? [])].every(
+                (member) => member.shape.kind === "optional",
+            )
+            ? { kind: "record", name: spec.pinned[0]! }
+            : undefined;
     }
 
     /** The native form of a checked pinned type. */
@@ -1096,6 +1142,16 @@ export class PinnedRecordModel {
             type.aliasTypeArguments?.length === 1
         )
             return this.shapeOf(type.aliasTypeArguments[0]!, site);
+        if (
+            alias === "Partial" &&
+            declaredInDefaultLibrary(type.aliasSymbol) &&
+            type.aliasTypeArguments?.length === 1
+        ) {
+            const whole = this.optionalNativeRecord(
+                type.aliasTypeArguments[0]!,
+            );
+            if (whole) return whole;
+        }
         if (alias !== undefined) {
             const value = this.schema.values.get(alias);
             if (value) return value;
@@ -1147,26 +1203,38 @@ export class PinnedRecordModel {
             const symbol = type.getSymbol();
             const name = symbol?.name;
             if (this.checker.isTupleType(type)) {
+                const { elementFlags } = (type as ts.TupleTypeReference).target;
                 const elements = this.checker
                     .getTypeArguments(type as ts.TypeReference)
-                    .map((element) => this.shapeOf(element, site));
+                    .map((element, index) => {
+                        const shape = this.shapeOf(element, site);
+                        return elementFlags[index]! & ts.ElementFlags.Optional
+                            ? optionalOf(shape)
+                            : shape;
+                    });
                 if (elements.every((element) => element.kind === "number"))
                     return { kind: "tuple", elements };
                 // A tuple is an array: one of a single element type (the
                 // pin's five image URLs) is that array.
                 const [first] = elements;
                 if (
-                    first === undefined ||
-                    elements.some(
+                    first !== undefined &&
+                    elements.every(
                         (element) =>
-                            this.cppType(element) !== this.cppType(first),
+                            this.cppType(element) === this.cppType(first),
                     )
+                )
+                    return { kind: "array", element: first };
+                if (
+                    first === undefined ||
+                    elementFlags.some((flag) => flag & ts.ElementFlags.Variable)
                 )
                     return this.fail(
                         site,
-                        "Pinned tuples are admitted over numbers or one element type.",
+                        "Pinned tuples are admitted over a fixed list of elements.",
                     );
-                return { kind: "array", element: first };
+                this.include("tuple");
+                return { kind: "row", elements };
             }
             const argumentsOf = (): readonly ts.Type[] =>
                 this.checker.getTypeArguments(type as ts.TypeReference);
@@ -1232,6 +1300,11 @@ export class PinnedRecordModel {
                     kind: "set",
                     element: this.shapeOf(argumentsOf()[0]!, site),
                 };
+            if (library && (name === "MapIterator" || name === "SetIterator"))
+                return {
+                    kind: "iterator",
+                    element: this.shapeOf(argumentsOf()[0]!, site),
+                };
             if (name === "WeakMap")
                 return {
                     kind: "weakmap",
@@ -1284,18 +1357,22 @@ export class PinnedRecordModel {
                     ),
                 };
             }
-            // A dictionary (`{ [key: string]: string }`): a Map by key, whose
-            // missing keys read `undefined` (noUncheckedIndexedAccess).
+            // A dictionary (`{ [key: string]: string }`, `Record<number,
+            // T>`): a Map by key, whose missing keys read `undefined`
+            // (noUncheckedIndexedAccess).
             const indexes = this.checker.getIndexInfosOfType(type);
+            const key = indexes[0]
+                ? primitiveRecordShape([indexes[0].keyType])
+                : undefined;
             if (
                 type.getProperties().length === 0 &&
                 signatures.length === 0 &&
                 indexes.length === 1 &&
-                indexes[0]!.keyType.flags & ts.TypeFlags.String
+                (key?.kind === "string" || key?.kind === "number")
             )
                 return {
                     kind: "map",
-                    key: { kind: "string" },
+                    key,
                     value: this.shapeOf(indexes[0]!.type, site),
                 };
             if (type.getProperties().length === 0 && signatures.length === 0)
@@ -1419,7 +1496,7 @@ export class PinnedRecordModel {
         // literal as a member) is not yet comparable, and is not the literal.
         const matching = this.schema.records.filter((spec) => {
             if (
-                spec.native ||
+                (spec.native && !spec.structural) ||
                 this.literalTypes.has(spec.pinned[0]!) ||
                 this.resolvingMembers.has(spec.pinned[0]!) ||
                 this.genericParameters(spec)
@@ -1720,9 +1797,11 @@ export class PinnedRecordModel {
             return {
                 cpp: !spec.reference
                     ? `bbl::${spec.cpp}`
-                    : spec.handle
-                      ? `bbl::${spec.handle}`
-                      : `std::shared_ptr<bbl::${spec.cpp}>`,
+                    : spec.owned
+                      ? `bbl::${spec.cpp}*`
+                      : spec.handle
+                        ? `bbl::${spec.handle}`
+                        : `std::shared_ptr<bbl::${spec.cpp}>`,
                 reference: spec.reference,
             };
         },
@@ -1834,13 +1913,28 @@ export class PinnedRecordModel {
     }
 
     /** Whether a record is a generic declaration, emitted only per instance. */
-    public isGenericRecord(name: string): boolean {
+    private isGenericRecord(name: string): boolean {
         return this.genericParameters(this.record(name).spec) !== undefined;
     }
 
-    /** The instantiated generic records the lowered bodies reached, for `structs`. */
-    public instantiatedRecords(): string[] {
-        return [...this.instances.keys()];
+    /**
+     * The records `structs` emits for `names` and the lowered bodies: each
+     * generic one as the instances reached, and none the runtime declares.
+     */
+    public emittedRecords(names: readonly string[]): string[] {
+        // Every struct's members, so the generic instances they name exist.
+        for (const name of names)
+            if (!this.isGenericRecord(name)) this.record(name).members();
+        return [
+            ...new Set([
+                ...names,
+                ...this.instances.keys(),
+                ...this.literalRecords(),
+            ]),
+        ].filter(
+            (name) =>
+                !this.record(name).spec.native && !this.isGenericRecord(name),
+        );
     }
 
     private resolveRecord(spec: RecordSpec): ResolvedRecord {
@@ -2558,6 +2652,8 @@ export class PinnedRecordModel {
                 case "promise":
                 case "bigint":
                 case "module":
+                case "row":
+                case "iterator":
                     throw new Error(
                         `A pinned ${shape.kind} value does not cross the generation transport.`,
                     );
@@ -2572,12 +2668,14 @@ export class PinnedRecordModel {
 
     /**
      * The C++ that rebuilds a transported graph as `shape`. `buffer` spells
-     * the `bbl::js::ArrayBuffer` of one transported buffer.
+     * the `bbl::js::ArrayBuffer` of one transported buffer, and `indent` is
+     * that of the statement the expression stands in.
      */
     public transportCpp(
         graph: TransportedGraph,
         shape: RecordShape,
         buffer: (index: number) => string,
+        indent: string,
     ): string {
         const lines: string[] = [];
         const declared = new Set<number>();
@@ -2691,7 +2789,14 @@ export class PinnedRecordModel {
             (record, id) =>
                 `    auto record_${id} = ${jsMakeGcShared(`bbl::${this.record(record.name).spec.cpp}`)};`,
         );
-        return `[&] {\n${[...creations, ...lines, ...fills].join("\n")}\n    return ${root};\n}()`;
+        return [
+            "[&] {",
+            ...[...creations, ...lines, ...fills].map(
+                (line) => `${indent}${line}`,
+            ),
+            `${indent}    return ${root};`,
+            `${indent}}()`,
+        ].join("\n");
     }
 
     /**
@@ -3167,7 +3272,7 @@ export class PinnedRecordModel {
         const returns = this.returnShapeOf(entry);
         const parameters = this.parametersOf(entry).map(
             (parameter) =>
-                `${this.parameterRead(parameter) ? "" : "[[maybe_unused]] "}${this.cppType(parameter.shape)} ${parameterCpp(parameter)}${defaults && parameter.node.initializer ? " = {}" : parameter.optional && defaults ? ` = ${this.absent(parameter.shape, parameter.node)}` : ""}`,
+                `${this.parameterRead(parameter) ? "" : "[[maybe_unused]] "}${this.parameterType(parameter)} ${parameterCpp(parameter)}${defaults && parameter.node.initializer ? " = {}" : parameter.optional && defaults ? ` = ${this.absent(parameter.shape, parameter.node)}` : ""}`,
         );
         const self = this.selfShape(entry);
         return `${this.cppType(returns)} ${entry.cpp}(${[
@@ -3183,6 +3288,38 @@ export class PinnedRecordModel {
             parameter.name,
             parameter.node.parent,
             () => true,
+        );
+    }
+
+    private parameterType(parameter: NativeParameter): string {
+        const { shape } = parameter;
+        if (this.onlyDiagnosed(parameter)) return "std::string_view";
+        return shape.kind === "record" && this.record(shape.name).spec.borrowed
+            ? `const ${this.cppType(shape)}&`
+            : this.cppType(shape);
+    }
+
+    /**
+     * Whether a string parameter is read only as an argument of the pin's
+     * error helper, whose native error keeps the code alone: the caller
+     * need not build a string for it.
+     */
+    private onlyDiagnosed(parameter: NativeParameter): boolean {
+        return (
+            parameter.shape.kind === "string" &&
+            !parameter.defaulted &&
+            this.parameterRead(parameter) &&
+            !eachReference(
+                this.checker,
+                parameter.name,
+                parameter.node.parent,
+                (reference) =>
+                    !ts.isCallExpression(reference.parent) ||
+                    !isPinnedErrorCall(
+                        reference.getSourceFile(),
+                        reference.parent,
+                    ),
+            )
         );
     }
 
@@ -3567,6 +3704,8 @@ interface Frame {
     readonly inline?: true;
     /** An async function or closure: a coroutine over `js::Promise`. */
     readonly async?: true;
+    /** The awaits lowered in this frame so far (`inLambda`). */
+    awaits: number;
     /** An object literal's method: the environment holding its `this`. */
     readonly literalThis?: Environment;
     /**
@@ -3667,6 +3806,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             node: entry.declaration,
             returns: model.returnShapeOf(entry),
             scopes: [],
+            awaits: 0,
             ...(self || constructs ? { self: "self" } : {}),
             ...(!ts.isClassDeclaration(entry.declaration) &&
             isAsyncFunction(entry.declaration)
@@ -3811,18 +3951,63 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
     }
 
     /**
-     * A body's leading guards: `if (...) return ...;` (or a throw) with no
-     * else, creating no closure and reading no binding the body declares
-     * besides its parameters, and not always taken. They run before the
-     * frame's environment exists -- a frame that returns at once allocates
-     * nothing -- reading captured parameters where they arrived.
+     * A body's leading guards: `if (...) { ...; return ...; }` (or a throw)
+     * with no else, not always taken, and the locals they look up first,
+     * none creating a closure or reading another binding the body declares
+     * besides its parameters. They run before the frame's environment
+     * exists -- a frame that returns at once allocates nothing -- and a
+     * captured parameter or local among them moves into it afterwards.
      */
     private leadingGuards(
         owner: ts.Node,
         statements: readonly ts.Statement[],
     ): readonly ts.Statement[] {
-        const guards: ts.Statement[] = [];
-        for (const statement of statements) {
+        const looked = new Set<ts.Node>();
+        const clean = (node: ts.Node): boolean => {
+            if (isFunctionLike(node) || ts.isClassExpression(node))
+                return false;
+            if (ts.isIdentifier(node)) {
+                const symbol = declaredSymbol(this.checker, node);
+                const declaration =
+                    symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+                if (
+                    declaration &&
+                    !ts.isParameter(declaration) &&
+                    !looked.has(declaration) &&
+                    this.within(owner, declaration)
+                )
+                    return false;
+            }
+            return (
+                ts.forEachChild(node, (child) =>
+                    clean(child) ? undefined : true,
+                ) !== true
+            );
+        };
+        const exits = (statement: ts.Statement | undefined): boolean =>
+            statement !== undefined &&
+            (ts.isReturnStatement(statement) ||
+                ts.isThrowStatement(statement) ||
+                (ts.isExpressionStatement(statement) &&
+                    ts.isCallExpression(statement.expression) &&
+                    isPinnedErrorCall(this.source, statement.expression)));
+        let guards = 0;
+        for (const [index, statement] of statements.entries()) {
+            if (ts.isVariableStatement(statement)) {
+                for (const declaration of statement.declarationList
+                    .declarations)
+                    looked.add(declaration);
+                if (
+                    !statement.declarationList.declarations.every(
+                        ({ name, initializer }) =>
+                            ts.isIdentifier(name) &&
+                            initializer &&
+                            clean(initializer),
+                    )
+                )
+                    break;
+                continue;
+            }
             if (
                 !ts.isIfStatement(statement) ||
                 statement.elseStatement ||
@@ -3830,45 +4015,18 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             )
                 break;
             const then = statement.thenStatement;
-            const exit =
-                ts.isBlock(then) && then.statements.length === 1
-                    ? then.statements[0]!
-                    : then;
+            const taken = ts.isBlock(then) ? then.statements : [then];
             if (
-                !ts.isReturnStatement(exit) &&
-                !ts.isThrowStatement(exit) &&
-                !(
-                    ts.isExpressionStatement(exit) &&
-                    ts.isCallExpression(exit.expression) &&
-                    isPinnedErrorCall(this.source, exit.expression)
-                )
+                !exits(taken.at(-1)) ||
+                !taken
+                    .slice(0, -1)
+                    .every((effect) => ts.isExpressionStatement(effect)) ||
+                !clean(statement)
             )
                 break;
-            let clean = true;
-            const visit = (node: ts.Node): void => {
-                if (!clean) return;
-                if (isFunctionLike(node) || ts.isClassExpression(node)) {
-                    clean = false;
-                    return;
-                }
-                if (ts.isIdentifier(node)) {
-                    const symbol = declaredSymbol(this.checker, node);
-                    const declaration =
-                        symbol?.valueDeclaration ?? symbol?.declarations?.[0];
-                    if (
-                        declaration &&
-                        !ts.isParameter(declaration) &&
-                        this.within(owner, declaration)
-                    )
-                        clean = false;
-                }
-                ts.forEachChild(node, visit);
-            };
-            visit(statement);
-            if (!clean) break;
-            guards.push(statement);
+            guards = index + 1;
         }
-        return guards;
+        return statements.slice(0, guards);
     }
 
     /** The environment structs this function's frames declared. */
@@ -4293,8 +4451,8 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
     }
 
     /**
-     * What a frame does before its first statement: allocate its
-     * environment, move captured parameters into it, and create its
+     * What a frame does before its first statement past its guards: allocate
+     * its environment, move into it what they captured, and create its
      * nested functions -- hoisted, as JavaScript does -- before anything
      * can call them.
      */
@@ -4377,7 +4535,8 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     : {}),
             };
             frame.environment = environment;
-            // A captured parameter moves into the environment it shares.
+            // A captured parameter, or a local a leading guard looked up,
+            // moves into the environment it shares.
             const moves: string[] = [];
             for (const { name, storage, generic } of capturedHere) {
                 const symbol = declaredSymbol(this.checker, name)!;
@@ -4407,13 +4566,12 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 let field = cppIdentifier(name.text);
                 while (taken.has(field)) field = `${field}_`;
                 taken.add(field);
-                const temporal = this.temporal(symbol, name.parent);
+                const arrived = this.locals.get(symbol)?.cpp;
+                const temporal =
+                    arrived === undefined && this.temporal(symbol, name.parent);
                 fields.push({ field, storage, temporal });
-                const parameter = this.locals.get(symbol);
-                if (ts.isParameter(name.parent) && parameter?.cpp)
-                    moves.push(
-                        `${indent}${variable}->${field} = ${parameter.cpp};`,
-                    );
+                if (arrived !== undefined)
+                    moves.push(`${indent}${variable}->${field} = ${arrived};`);
                 this.locals.set(symbol, {
                     storage,
                     captured: { scope: frame.node, field, temporal },
@@ -4920,6 +5078,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             node,
             returns: to.result,
             scopes: [],
+            awaits: 0,
             ...(received ? { received } : {}),
             ...(thisEnvironment ? { literalThis: thisEnvironment } : {}),
             ...(async ? { async: true as const } : {}),
@@ -5006,6 +5165,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             node,
             returns: result,
             scopes: [],
+            awaits: 0,
             inline: true,
             ...(visible && visibleVariable
                 ? {
@@ -5506,6 +5666,13 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             : `${owner}.${unwrapped.name.text}`;
     }
 
+    /** A platform global read as a value (`globalThis.fetch`, `window`). */
+    private globalValue(node: ts.Expression): ModuleValue | undefined {
+        const values = this.model.schema.globalValues;
+        const global = values?.size ? this.libraryPath(node) : undefined;
+        return global === undefined ? undefined : values?.get(global);
+    }
+
     /** The platform adapter standing in for a pinned call, if one does. */
     private adapterOf(node: ts.CallExpression): CallAdapter | undefined {
         const callee = unwrapTypePreserving(node.expression);
@@ -5684,12 +5851,8 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         if (restElement) return restElement.shape;
         if (this.jsonSource(node))
             return this.jsonNarrowed(this.typeAt(node), node);
-        if (ts.isPropertyAccessExpression(node)) {
-            const global = this.libraryPath(node);
-            const platform =
-                global !== undefined
-                    ? this.model.schema.globalValues?.get(global)
-                    : undefined;
+        if (ts.isPropertyAccessExpression(node) || ts.isIdentifier(node)) {
+            const platform = this.globalValue(node);
             if (platform) return platform.shape;
         }
         if (node.kind === ts.SyntaxKind.ThisKeyword) {
@@ -6636,15 +6799,23 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 );
         }
         if (ts.isConditionalExpression(unwrapped)) {
-            // A value record where its absence is held too (`fragment: c ?
-            // {...} : undefined`): its literal arm is the optional's present
-            // value, so both arms are the optional.
-            const record = stripOptional(to);
+            const detected = this.detectedArm(unwrapped);
+            if (detected) return this.convert(detected, to);
+            // A value record, a dictionary or a typed array where its absence
+            // is held too (`fragment: c ? {...} : undefined`): the arm that
+            // builds one is the optional's present value, so both arms are
+            // the optional.
+            const held = stripOptional(to);
             const arm = (expression: ts.Expression) =>
                 to.kind === "optional" &&
-                record.kind === "record" &&
-                !this.model.record(record.name).spec.reference &&
-                ts.isObjectLiteralExpression(unwrapTypePreserving(expression))
+                (((held.kind === "map" ||
+                    (held.kind === "record" &&
+                        !this.model.record(held.name).spec.reference)) &&
+                    ts.isObjectLiteralExpression(
+                        unwrapTypePreserving(expression),
+                    )) ||
+                    (held.kind === "typed" &&
+                        ts.isNewExpression(unwrapTypePreserving(expression))))
                     ? `${this.cpp(to)}(${this.convert(expression, to)})`
                     : this.convert(expression, to);
             return `(${this.truthy(unwrapped.condition)} ? ${arm(unwrapped.whenTrue)} : ${arm(unwrapped.whenFalse)})`;
@@ -6674,6 +6845,22 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             to,
             unwrapped,
         );
+    }
+
+    /**
+     * The stored value of a native member that may be absent where the pin
+     * declares it present (`props.positionPx === undefined`, which a caller
+     * outside the type checker can make true).
+     */
+    private nativeOptionalMember(node: ts.Expression): string | undefined {
+        if (!ts.isPropertyAccessExpression(node)) return undefined;
+        const owner = this.recordOwner(node.expression);
+        if (owner === undefined || !this.model.record(owner).spec.native)
+            return undefined;
+        const member = this.model.member(owner, node.name.text, node);
+        return member.shape.kind === "optional" && member.storage === "field"
+            ? member.access(this.presentValue(node.expression))
+            : undefined;
     }
 
     private isAbsentLiteral(node: ts.Expression): boolean {
@@ -6841,7 +7028,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         return this.typed(node) ?? super.expressionDomain(node);
     }
 
-    protected override stringExpression(expression: ts.Expression): string {
+    public override stringExpression(expression: ts.Expression): string {
         return this.convert(expression, { kind: "string" });
     }
 
@@ -6861,8 +7048,10 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         if (isTypeOnlyWrapper(node) && this.jsonSource(node.expression))
             return this.renderExpression(node).text;
         if (ts.isIdentifier(node)) return this.identifier(node);
-        if (ts.isAwaitExpression(node))
+        if (ts.isAwaitExpression(node)) {
+            this.frame.awaits += 1;
             return `(co_await ${this.awaited(node.expression)})`;
+        }
         if (node.kind === ts.SyntaxKind.ThisKeyword) {
             // An object literal's method: the object its environment holds.
             const method = this.objectMethodThis(node);
@@ -6949,7 +7138,8 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             if (node.text === "Infinity")
                 return "std::numeric_limits<double>::infinity()";
         }
-        const platform = this.moduleValue(declaration);
+        const platform =
+            this.moduleValue(declaration) ?? this.globalValue(node);
         if (platform) return platform.cpp;
         if (ts.isFunctionDeclaration(declaration))
             return this.functionReference(node, declaration);
@@ -7106,10 +7296,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
     private forInLines(statement: ts.ForInStatement, indent: string): string[] {
         const list = statement.initializer;
         const object = this.frozenObject(statement.expression);
-        const declaration =
-            ts.isVariableDeclarationList(list) && list.declarations.length === 1
-                ? list.declarations[0]!
-                : undefined;
+        const declaration = soleDeclaration(list);
         if (!object || !declaration || !ts.isIdentifier(declaration.name))
             return this.refuse(
                 statement,
@@ -7167,9 +7354,15 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
 
     /** The C++ spelling of a pinned local or parameter an adapter names. */
     private localNamed(name: string, site: ts.Node): string {
-        const found = [...this.locals].filter(
-            ([symbol]) => symbol.name === name,
-        );
+        let found = [...this.locals].filter(([symbol]) => symbol.name === name);
+        // Sibling scopes may each declare the name: the one `site` sees.
+        if (found.length > 1) {
+            const visible = this.checker.getSymbolsInScope(
+                site,
+                ts.SymbolFlags.Variable,
+            );
+            found = found.filter(([symbol]) => visible.includes(symbol));
+        }
         if (found.length !== 1)
             return this.refuse(
                 site,
@@ -7381,7 +7574,11 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     const type = this.cpp(place.storage);
                     const result = this.shapeAt(node);
                     const assigned = this.temporary("assigned");
-                    return `[&]() -> ${this.cpp(result)} { ${type} ${assigned} = ${this.convert(node.right, place.storage)}; ${place.store(assigned)}; return ${this.coerce(assigned, place.storage, result, node)}; }()`;
+                    return this.inLambda(
+                        node,
+                        () =>
+                            `[&]() -> ${this.cpp(result)} { ${type} ${assigned} = ${this.convert(node.right, place.storage)}; ${place.store(assigned)}; return ${this.coerce(assigned, place.storage, result, node)}; }()`,
+                    );
                 },
             );
         if (kind === ts.SyntaxKind.QuestionQuestionToken)
@@ -7405,7 +7602,11 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 !PRIMITIVE_FALSY_KINDS.has(stripOptional(leftShape).kind)
                     ? this.model.absent(result, node)
                     : this.coerce(left, leftShape, result, node.left);
-            return `[&]() -> ${type} { ${this.readInPlace(node.left) ? "const auto&" : "auto"} ${left} = ${this.value(node.left)}; if (${keep}) return ${kept}; return ${this.convert(node.right, result)}; }()`;
+            return this.inLambda(
+                node,
+                () =>
+                    `[&]() -> ${type} { ${this.readInPlace(node.left) ? "const auto&" : "auto"} ${left} = ${this.value(node.left)}; if (${keep}) return ${kept}; return ${this.convert(node.right, result)}; }()`,
+            );
         }
         if (classifyEqualityOperator(kind) !== undefined)
             return this.equality(node);
@@ -7416,18 +7617,39 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         if (kind === ts.SyntaxKind.InKeyword) return this.memberTest(node);
         // An ordering over a BigInt: exact, against a BigInt or a number.
         const ordering = PINNED_RELATIONAL_OPERATORS.get(kind);
-        if (
-            ordering &&
-            [node.left, node.right].some(
-                (side) => this.shapeAt(side).kind === "bigint",
-            )
-        )
-            return this.sequenced(
-                node,
-                [node.left, node.right],
-                () =>
-                    `(${this.value(node.left)} ${ordering} ${this.value(node.right)})`,
-            );
+        if (ordering) {
+            const sides = [node.left, node.right];
+            const shapes: RecordShape[] = [];
+            for (const side of sides) {
+                const shape = this.shapeAt(side);
+                if (shape.kind === "bigint")
+                    return this.sequenced(
+                        node,
+                        sides,
+                        () =>
+                            `(${this.value(node.left)} ${ordering} ${this.value(node.right)})`,
+                    );
+                shapes.push(shape);
+            }
+            // Two strings order by UTF-16 code units, as JavaScript compares them.
+            if (
+                shapes.some((shape) => stripOptional(shape).kind === "string")
+            ) {
+                if (shapes.some((shape) => shape.kind !== "string"))
+                    return this.refuse(
+                        node,
+                        "Pinned ordering of a string against another value.",
+                    );
+                const units = (side: ts.Expression): string =>
+                    `bbl::js::string_code_units(${this.convert(side, { kind: "string" })})`;
+                return this.sequenced(
+                    node,
+                    sides,
+                    () =>
+                        `(${units(node.left)} ${ordering} ${units(node.right)})`,
+                );
+            }
+        }
         if (
             kind === ts.SyntaxKind.PlusToken &&
             this.shapeAt(node).kind === "string"
@@ -7469,20 +7691,35 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             const test = this.jsonEquality(node, left, right);
             return negated ? `!${test}` : test;
         }
+        // `null` and `undefined` are one absence in this model, which a
+        // strict comparison tells apart.
+        const [one, other] = [left, right].map((side) =>
+            nullability(this.checker.getTypeAtLocation(side)),
+        );
+        if (
+            !equality?.loose &&
+            ((one!.null && other!.undefined) || (one!.undefined && other!.null))
+        )
+            return this.refuse(
+                node,
+                "Pinned strict comparison where one side may be null and the other undefined.",
+            );
         const absentSide = this.isAbsentLiteral(right)
             ? left
             : this.isAbsentLiteral(left)
               ? right
               : undefined;
         if (absentSide) {
-            // `null` and `undefined` are one absence in this model; the
-            // pin's strict comparison against one of them is the same test.
             const shape = this.shapeAt(absentSide);
-            const test =
+            const read =
                 shape.kind === "optional" ||
                 this.model.representations.nullable(shape)
-                    ? `!bbl::pinned::truthy_object(${this.value(absentSide)})`
-                    : "false";
+                    ? this.value(absentSide)
+                    : this.nativeOptionalMember(absentSide);
+            const test =
+                read === undefined
+                    ? "false"
+                    : `!bbl::pinned::truthy_object(${read})`;
             return negated ? `!(${test})` : test;
         }
         const leftShape = this.shapeAt(left);
@@ -7735,20 +7972,44 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         return `${value}.strict_equals(${this.convert(other, otherShape)})`;
     }
 
-    private typeofTest(operand: ts.Expression, expected: string): string {
+    /** What `typeof` answers for a global the platform provides, which is always present. */
+    private platformTypeof(
+        operand: ts.Expression,
+    ): "function" | "object" | undefined {
         // Feature detection of a class the platform provides (`typeof
         // AudioBuffer !== "undefined"`), or of the language's own buffer.
         const library = this.libraryName(operand);
-        if (library !== undefined && this.classShape(library) !== undefined)
-            return expected === "function" ? "true" : "false";
-        // A platform object the schema reads members of (`typeof navigator`).
-        if (
-            library !== undefined &&
-            [...(this.model.schema.globalValues?.keys() ?? [])].some((key) =>
-                key.startsWith(`${library}.`),
-            )
-        )
-            return expected === "object" ? "true" : "false";
+        if (library === undefined) return undefined;
+        if (this.classShape(library) !== undefined) return "function";
+        // A platform object the schema reads or calls members of (`typeof
+        // navigator`, `typeof performance`).
+        return [
+            ...(this.model.schema.globalValues?.keys() ?? []),
+            ...(this.model.schema.globals?.keys() ?? []),
+        ].some((key) => key.startsWith(`${library}.`))
+            ? "object"
+            : undefined;
+    }
+
+    /** The arm a feature detection selects (`typeof performance !== "undefined" ? a : b`). */
+    private detectedArm(
+        node: ts.ConditionalExpression,
+    ): ts.Expression | undefined {
+        const condition = unwrapTypePreserving(node.condition);
+        const test = ts.isBinaryExpression(condition)
+            ? matchTypeofComparison(condition, unwrapTypePreserving)
+            : undefined;
+        if (!test || !ts.isStringLiteral(test.expected)) return undefined;
+        const platform = this.platformTypeof(test.operand);
+        if (platform === undefined) return undefined;
+        return (platform === test.expected.text) === test.equality.equal
+            ? node.whenTrue
+            : node.whenFalse;
+    }
+
+    private typeofTest(operand: ts.Expression, expected: string): string {
+        const platform = this.platformTypeof(operand);
+        if (platform !== undefined) return String(platform === expected);
         // A thenable check of a promise (`typeof result.then === "function"`).
         const member = unwrapTypePreserving(operand);
         if (
@@ -7824,7 +8085,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             !this.model.representations.nullable(leftShape)
         )
             return this.convert(node.left, to);
-        const left = this.optionalValue(node.left);
+        const left = (): string => this.optionalValue(node.left);
         const result = this.cpp(to);
         const list = stripOptional(leftShape);
         const elements =
@@ -7833,7 +8094,11 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 : undefined;
         if (elements) {
             const held = this.temporary("list");
-            return `[&]() -> ${result} { auto ${held} = ${left}; if (bbl::pinned::truthy_object(${held})) return ${elements.cpp(held)}; return ${this.convert(node.right, to)}; }()`;
+            return this.inLambda(
+                node,
+                () =>
+                    `[&]() -> ${result} { auto ${held} = ${left()}; if (bbl::pinned::truthy_object(${held})) return ${elements.cpp(held)}; return ${this.convert(node.right, to)}; }()`,
+            );
         }
         if (
             to.kind === "promise" &&
@@ -7847,9 +8112,13 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 to,
                 node,
             );
-            return `[&]() -> ${result} { auto ${held} = ${left}; if (bbl::pinned::truthy_object(${held})) return ${present}; return ${this.convert(node.right, to)}; }()`;
+            return this.inLambda(
+                node,
+                () =>
+                    `[&]() -> ${result} { auto ${held} = ${left()}; if (bbl::pinned::truthy_object(${held})) return ${present}; return ${this.convert(node.right, to)}; }()`,
+            );
         }
-        return `bbl::pinned::nullish<${result}>(${left}, [&]() -> ${result} { return ${this.convert(node.right, to)}; })`;
+        return `bbl::pinned::nullish<${result}>(${left()}, [&]() -> ${result} { return ${this.inLambda(node, () => this.convert(node.right, to))}; })`;
     }
 
     /** Whether a seeded member's read is a `??`'s left side or asserted present (`member!`). */
@@ -7912,10 +8181,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         const owner = node.expression;
         // A platform global read as a value (`globalThis.fetch`).
         const global = this.libraryPath(node);
-        const platformValue =
-            global !== undefined
-                ? this.model.schema.globalValues?.get(global)
-                : undefined;
+        const platformValue = this.globalValue(node);
         if (platformValue)
             return this.narrowed(platformValue.cpp, platformValue.shape, node);
         // `Math.PI` and the other constants of `Math`: the doubles they are.
@@ -7937,8 +8203,8 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             libraryGlobal(this.checker, expression),
         );
         if (numericConstant !== undefined) return doubleCpp(numericConstant);
-        const first = this.firstIterated(node);
-        if (first !== undefined) return first;
+        const next = this.nextIterated(node);
+        if (next !== undefined) return next;
         const shape = this.ownerShape(owner);
         const value = (): string => this.presentValue(owner);
         switch (shape.kind) {
@@ -8037,12 +8303,16 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     );
                 });
                 const last = reads.pop()!;
-                return `[&]() -> ${this.cpp(result)} { const auto& ${held} = ${value()}; ${reads
-                    .map(
-                        (read, index) =>
-                            `if (${held}.index() == ${index}) return ${read}; `,
-                    )
-                    .join("")}return ${last}; }()`;
+                return this.inLambda(
+                    node,
+                    () =>
+                        `[&]() -> ${this.cpp(result)} { const auto& ${held} = ${value()}; ${reads
+                            .map(
+                                (read, index) =>
+                                    `if (${held}.index() == ${index}) return ${read}; `,
+                            )
+                            .join("")}return ${last}; }()`,
+                );
             }
             case "module": {
                 // `fog.PBR_FOG_HELPER`: the constant the module exports.
@@ -8083,11 +8353,10 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
     }
 
     /**
-     * `set.values().next().value`: the set's first element in insertion
-     * order, absent while it is empty, through a fresh iterator nothing
-     * else holds.
+     * `iterator.next().value`: the next element of a map's or set's
+     * iterator, absent once it is done.
      */
-    private firstIterated(
+    private nextIterated(
         node: ts.PropertyAccessExpression,
     ): string | undefined {
         const pulled = unwrapTypePreserving(node.expression);
@@ -8099,23 +8368,14 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             pulled.expression.name.text !== "next"
         )
             return undefined;
-        const view = unwrapTypePreserving(pulled.expression.expression);
-        if (
-            !ts.isCallExpression(view) ||
-            view.arguments.length !== 0 ||
-            !ts.isPropertyAccessExpression(view.expression) ||
-            !["values", "keys"].includes(view.expression.name.text)
-        )
-            return undefined;
-        const set = view.expression.expression;
-        const shape = this.ownerShape(set);
-        if (shape.kind !== "set")
-            return this.refuse(
-                node,
-                "Pinned first iterated value of a non-set.",
-            );
+        const iterator = pulled.expression.expression;
+        const shape = this.ownerShape(iterator);
+        if (shape.kind !== "iterator") return undefined;
         return this.narrowed(
-            `bbl::js::set_iterator<${this.cpp(shape.element)}, false>(${this.presentValue(set)}).next().value`,
+            this.collectionResult(
+                `${this.presentValue(iterator)}.next().value`,
+                shape.element,
+            ),
             optionalOf(shape.element),
             node,
         );
@@ -8146,6 +8406,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         if (frozen !== undefined)
             return this.convert(frozen, this.shapeAt(node));
         const shape = this.ownerShape(node.expression);
+        const awaits = this.frame.awaits;
         const owner = this.presentValue(node.expression);
         const index = this.value(node.argumentExpression);
         switch (shape.kind) {
@@ -8190,14 +8451,11 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 );
             }
             case "record":
+                this.refuseAwaitsSince(node, awaits);
                 return this.keyedMemberRead(node, shape.name, owner);
             case "map":
                 // A dictionary's entry, absent for a missing key.
-                if (stripOptional(shape.key).kind !== "string")
-                    return this.refuse(
-                        node,
-                        "Pinned element read of a non-dictionary map.",
-                    );
+                this.requireDictionary(node, shape);
                 return this.narrowed(
                     this.collectionResult(
                         `${owner}.get_owned(${this.convert(node.argumentExpression, shape.key)})`,
@@ -8209,8 +8467,10 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             case "variant":
                 // A union of number sequences (`Uint32Array | number[]`):
                 // the element of whichever it holds.
-                if (shape.members.every(isNumberSequence))
+                if (shape.members.every(isNumberSequence)) {
+                    this.refuseAwaitsSince(node, awaits);
                     return `std::visit([&](const auto& values) { return ${jsNumberAt("values", index)}; }, ${owner})`;
+                }
                 return this.refuse(
                     node,
                     "Pinned element read of a union holding a non-sequence.",
@@ -8356,6 +8616,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         }
         // An effectful head (`list.find(f)?.id`) is evaluated once.
         if (!this.pure(head)) {
+            const awaits = this.frame.awaits;
             const held = this.temporary("chain");
             const evaluated = ts.isOptionalChain(head)
                 ? this.optionalChain(head)
@@ -8371,6 +8632,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             } finally {
                 this.substitutions.delete(head);
             }
+            this.refuseAwaitsSince(node, awaits);
             if (result.kind === "void")
                 return `[&] { auto ${held} = ${evaluated}; if (bbl::pinned::truthy_object(${held})) ${inner}; }()`;
             return `[&]() -> ${this.cpp(result)} { auto ${held} = ${evaluated}; if (!bbl::pinned::truthy_object(${held})) return ${this.model.absent(result, node)}; return ${this.coerce(inner, this.chainShape(node), result, node)}; }()`;
@@ -8536,6 +8798,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             },
         );
         this.sequencing.add(form);
+        const awaits = this.frame.awaits;
         let text: string;
         try {
             text = render();
@@ -8546,6 +8809,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     this.slots.delete(unwrapTypePreserving(operand));
             });
         }
+        for (const slot of slots) this.frame.awaits += slot?.awaits ?? 0;
         const used = slots.filter(
             (
                 slot,
@@ -8574,10 +8838,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             used.shift();
         }
         if (used.length === 0) return text;
-        if (
-            !used.some((slot) => slot.init.includes("co_await")) &&
-            !text.includes("co_await")
-        )
+        if (this.frame.awaits === awaits)
             return `[&] { ${used.map((slot) => `auto ${slot.name} = ${slot.init};`).join(" ")} return ${text}; }()`;
         const prelude = this.preludes[this.preludes.length - 1];
         if (!prelude)
@@ -8594,7 +8855,6 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         form: ts.Node,
         operands: readonly ts.Expression[],
         render: () => string | undefined,
-        order: OperandOrder = "unordered",
     ): string | undefined {
         let declined = false;
         const text = this.sequenced(
@@ -8605,7 +8865,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 if (rendered === undefined) declined = true;
                 return rendered ?? "";
             },
-            order,
+            "unordered",
         );
         return declined ? undefined : text;
     }
@@ -8626,11 +8886,14 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         if (!slot) return undefined;
         if (slot.name === undefined) {
             this.slots.delete(key);
+            const before = this.frame.awaits;
             try {
                 slot.init = render();
             } finally {
                 this.slots.set(key, slot);
             }
+            slot.awaits = this.frame.awaits - before;
+            this.frame.awaits = before;
             slot.type = type;
             slot.via = via();
             // Its own counter: a slot the form puts back leaves every other
@@ -8656,7 +8919,6 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         } finally {
             this.preludes.pop();
         }
-        this.refuseAwaitInLambda(this.frame.node, [line]);
         return [
             ...prelude.map((declaration) => `${indent}${declaration}`),
             line,
@@ -9275,6 +9537,9 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                         return `${receiver()}.erase(${this.convert(node.arguments[0]!, shape.key)})`;
                     case "clear":
                         return `${receiver()}.clear()`;
+                    case "keys":
+                    case "values":
+                        return `bbl::js::map_iterator<${this.cpp(name === "keys" ? shape.key : shape.value)}, bbl::js::MapPart::${name}>(${receiver()})`;
                     default:
                         break;
                 }
@@ -9306,6 +9571,9 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                         return `${receiver()}.erase(${this.convert(node.arguments[0]!, shape.element)})`;
                     case "clear":
                         return `${receiver()}.clear()`;
+                    case "keys":
+                    case "values":
+                        return `bbl::js::set_iterator<${this.cpp(shape.element)}, false>(${receiver()})`;
                     default:
                         break;
                 }
@@ -9326,7 +9594,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                                 member.call
                                     ? member.call(receiver(), values)
                                     : `${member.access(receiver())}(${values.join(", ")})`,
-                            args(parameters, node.arguments.length - 1),
+                            () => args(parameters, node.arguments.length - 1),
                         );
                     const trailing = node.arguments.slice(parameters.length);
                     if (trailing.length > 0 && !member.rest)
@@ -9417,6 +9685,17 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             produced.kind === "tuple"
                 ? `bbl::pinned::array_tuple<${produced.elements.length}>(${array})`
                 : array;
+        const finishValues = (values: string, items: RecordShape): string =>
+            finish(
+                mapper
+                    ? `bbl::js::array_map<${this.cpp(element)}>(${values}, ${this.callbackArgument(mapper, [items, number], element)})`
+                    : this.coerce(
+                          values,
+                          { kind: "array", element: items },
+                          { kind: "array", element },
+                          node,
+                      ),
+            );
         const unwrapped = unwrapTypePreserving(source);
         if (ts.isObjectLiteralExpression(unwrapped)) {
             const [length] = unwrapped.properties;
@@ -9468,16 +9747,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                               `[](const auto& entry) { return entry.${view === "keys" ? "first" : "second"}; }`,
                           )
                         : jsArrayFromIterable(this.cpp(items), collection);
-                return finish(
-                    mapper
-                        ? `bbl::pinned::array_map<${this.cpp(element)}>(${values}, ${this.callbackArgument(mapper, [items, number], element)})`
-                        : this.coerce(
-                              values,
-                              { kind: "array", element: items },
-                              { kind: "array", element },
-                              node,
-                          ),
-                );
+                return finishValues(values, items);
             }
         }
         const shape = stripOptional(this.shapeAt(unwrapped));
@@ -9505,16 +9775,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                         this.cpp(items),
                         this.presentValue(unwrapped),
                     );
-        return finish(
-            mapper
-                ? `bbl::pinned::array_map<${this.cpp(element)}>(${values}, ${this.callbackArgument(mapper, [items, number], element)})`
-                : this.coerce(
-                      values,
-                      { kind: "array", element: items },
-                      { kind: "array", element },
-                      node,
-                  ),
-        );
+        return finishValues(values, items);
     }
 
     /**
@@ -9534,9 +9795,8 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             seed.arguments.length !== 1
         )
             return undefined;
-        const receiver = stripOptional(
-            this.shapeAt(seed.expression.expression),
-        );
+        const list = seed.expression.expression;
+        const receiver = stripOptional(this.shapeAt(list));
         const mapper = unwrapTypePreserving(seed.arguments[0]!);
         if (
             receiver.kind !== "array" ||
@@ -9562,7 +9822,11 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         const items = this.temporary("items");
         const mapped = this.temporary("mapper");
         const map = this.temporary("map");
-        return `[&] { const auto ${items} = ${this.presentValue(seed.expression.expression)}; const auto ${mapped} = ${lambda}; ${this.cpp(shape)} ${map}{}; for (std::size_t index = 0; index < ${items}.size(); ++index) { auto entry = ${mapped}(${items}[index], static_cast<double>(index)); ${map}.set(entry.first, ${isRecordScalar(shape.value) ? "entry.second" : "std::move(entry.second)"}); } return ${map}; }()`;
+        return this.inLambda(
+            seed,
+            () =>
+                `[&] { const auto ${items} = ${this.presentValue(list)}; const auto ${mapped} = ${lambda}; ${this.cpp(shape)} ${map}{}; for (std::size_t index = 0; index < ${items}.size(); ++index) { auto entry = ${mapped}(${items}[index], static_cast<double>(index)); ${map}.set(entry.first, ${isRecordScalar(shape.value) ? "entry.second" : "std::move(entry.second)"}); } return ${map}; }()`,
+        );
     }
 
     /** A WeakMap or WeakSet key: `bbl::pinned::weak_key` of the value. */
@@ -9781,8 +10045,10 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         spread: ts.SpreadElement,
         parameters: readonly RecordShape[],
         call: (values: readonly string[]) => string,
-        leading: readonly string[],
+        leadingValues: () => readonly string[],
     ): string {
+        const awaits = this.frame.awaits;
+        const leading = leadingValues();
         const rest = this.restSpread(spread.expression);
         if (rest) {
             if (leading.length + rest.values.length > parameters.length)
@@ -9820,7 +10086,9 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 spread,
             ),
         );
-        return `[&](const ${this.cpp(tuple)}& ${held}) { return ${call([...leading, ...elements])}; }(${this.convert(spread.expression, tuple)})`;
+        const called = call([...leading, ...elements]);
+        this.refuseAwaitsSince(node, awaits);
+        return `[&](const ${this.cpp(tuple)}& ${held}) { return ${called}; }(${this.convert(spread.expression, tuple)})`;
     }
 
     /** Arguments and spreads collected in order into one fresh array (or tuple). */
@@ -9956,7 +10224,11 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     const whenAbsent = absent.null
                         ? "0.0"
                         : "std::numeric_limits<double>::quiet_NaN()";
-                    return `[&] { const auto ${value} = ${this.value(first)}; return ${value} ? bbl::pinned::number_of(*${value}) : ${whenAbsent}; }()`;
+                    return this.inLambda(
+                        node,
+                        () =>
+                            `[&] { const auto ${value} = ${this.value(first)}; return ${value} ? bbl::pinned::number_of(*${value}) : ${whenAbsent}; }()`,
+                    );
                 }
                 break;
             }
@@ -10056,10 +10328,10 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 const produced = to ?? stripOptional(this.shapeAt(node));
                 if (produced.kind !== "array")
                     return this.refuse(node, "Pinned map into a non-array.");
-                return `${prefix}map<${this.cpp(produced.element)}>(${receiver()}, ${callback([element, number], produced.element)})`;
+                return `${json ? "bbl::pinned::json_" : "bbl::js::array_"}map<${this.cpp(produced.element)}>(${receiver()}, ${callback([element, number], produced.element)})`;
             }
             case "forEach":
-                return `${prefix}for_each(${receiver()}, ${callback([element, number], { kind: "void" })})`;
+                return `${json ? "bbl::pinned::json_" : "bbl::js::array_"}for_each(${receiver()}, ${callback([element, number], { kind: "void" })})`;
             case "some":
             case "every":
                 return `${prefix}${name}(${receiver()}, ${callback([element, number], this.callbackResult(first))})`;
@@ -10081,8 +10353,8 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     accumulator,
                 );
                 return second
-                    ? `bbl::pinned::array_reduce<${this.cpp(accumulator)}>(${receiver()}, ${reducer}, ${this.convert(second, accumulator)})`
-                    : `bbl::pinned::array_reduce_first<${this.cpp(accumulator)}>(${receiver()}, ${reducer})`;
+                    ? `bbl::js::array_reduce<${this.cpp(accumulator)}>(${receiver()}, ${reducer}, ${this.convert(second, accumulator)})`
+                    : `bbl::js::array_reduce_first<${this.cpp(accumulator)}>(${receiver()}, ${reducer})`;
             }
             case "sort": {
                 // A named comparator is a function value (below); a literal
@@ -10605,7 +10877,11 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 "Pinned Object.assign onto a non-reference record.",
             );
         const name = this.temporary("assigned");
-        return `[&] { auto ${name} = ${this.value(target)}; ${this.spreadWrites(source, shape.name, name)} return ${name}; }()`;
+        return this.inLambda(
+            node,
+            () =>
+                `[&] { auto ${name} = ${this.value(target)}; ${this.spreadWrites(source, shape.name, name)} return ${name}; }()`,
+        );
     }
 
     private propertyWrites(
@@ -10825,15 +11101,34 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             : value;
     }
 
-    /** A dictionary literal: its entries set in source order. */
+    /** `owner[key]` names a dictionary's entry: a plain object's, by string or number. */
+    private requireDictionary(
+        node: ts.ElementAccessExpression,
+        shape: Extract<RecordShape, { kind: "map" }>,
+    ): void {
+        const key = stripOptional(shape.key).kind;
+        if (key !== "string" && key !== "number")
+            this.refuse(node, "Pinned element access of a non-dictionary map.");
+    }
+
+    /** A dictionary literal: its entries set in source order, a spread dictionary's among them. */
     private dictionaryLiteral(
         node: ts.ObjectLiteralExpression,
         shape: Extract<RecordShape, { kind: "map" }>,
     ): string {
+        if (node.properties.length === 0) return `${this.cpp(shape)}{}`;
         if (stripOptional(shape.key).kind !== "string")
             return this.refuse(node, "Pinned dictionary keyed by non-strings.");
         const map = this.temporary("dictionary");
+        const awaits = this.frame.awaits;
         const entries = node.properties.map((property) => {
+            if (
+                ts.isSpreadAssignment(property) &&
+                this.same(this.shapeAt(property.expression), shape)
+            ) {
+                const entry = this.temporary("entry");
+                return `for (const auto& ${entry} : ${this.convert(property.expression, shape)}) ${map}.set(${entry}.first, ${entry}.second);`;
+            }
             const key = ts.isPropertyAssignment(property)
                 ? propertyKey(property.name)
                 : undefined;
@@ -10844,6 +11139,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 );
             return `${map}.set(std::string(${stringLiteral(key)}), ${this.convert(property.initializer, shape.value)});`;
         });
+        this.refuseAwaitsSince(node, awaits);
         return `[&] { ${this.cpp(shape)} ${map}{}; ${entries.join(" ")} return ${map}; }()`;
     }
 
@@ -10903,12 +11199,16 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             );
         const spec = this.model.record(shape.name).spec;
         const name = this.temporary("record");
-        const writes = this.propertyWrites(node, shape.name, name);
+        const writes = this.inLambda(node, () =>
+            this.propertyWrites(node, shape.name, name),
+        );
         // A record that can close a cycle joins cycle collection; any
         // other `make_gc_shared` releases by reference counting alone.
-        const created = spec.reference
-            ? `auto ${name} = ${jsMakeGcShared(`bbl::${spec.cpp}`)};`
-            : `bbl::${spec.cpp} ${name}{};`;
+        const created = spec.owned
+            ? `auto* const ${name} = new bbl::${spec.cpp}();`
+            : spec.reference
+              ? `auto ${name} = ${jsMakeGcShared(`bbl::${spec.cpp}`)};`
+              : `bbl::${spec.cpp} ${name}{};`;
         return `[&] { ${created} ${writes.filter((write) => write.length > 0).join(" ")} return ${name}; }()`;
     }
 
@@ -10979,6 +11279,15 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 return this.refuse(node, "Pinned tuple literal arity.");
             return `${this.cpp(shape)}{${node.elements.map((element) => this.convert(element, { kind: "number" })).join(", ")}}`;
         }
+        if (shape.kind === "row")
+            return `${this.cpp(shape)}{${shape.elements
+                .map((element, index) => {
+                    const item = node.elements[index];
+                    return item
+                        ? this.convert(item, element)
+                        : this.model.absent(element, node);
+                })
+                .join(", ")}}`;
         if (shape.kind === "record") {
             const record = this.model.record(shape.name);
             const order = record.spec.sequence;
@@ -10991,7 +11300,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                         order[index]!,
                         element,
                     );
-                    return `${member.access(value)} = ${this.convert(element, member.shape)};`;
+                    return `${member.access(value)} = ${this.inLambda(element, () => this.convert(element, member.shape))};`;
                 });
                 const built = `[&]() -> ${type} { ${type} ${value}{}; ${stores.join(" ")} return ${value}; }()`;
                 return to.kind === "optional" &&
@@ -11021,7 +11330,9 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         if (rest.length > 0)
             return this.refuse(node, "Pinned new Error takes one message.");
         const message = argument
-            ? this.convert(argument, { kind: "string" })
+            ? this.inLambda(node, () =>
+                  this.convert(argument, { kind: "string" }),
+              )
             : 'std::string("")';
         const name = this.temporary("error");
         return `[&] { auto ${name} = ${jsMakeGcShared(`bbl::${this.model.record(record).spec.cpp}`)}; ${name}->name = "Error"; ${name}->message = ${message}; return ${name}; }()`;
@@ -11088,11 +11399,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         const arms: { test: ts.Expression; hook: ts.Expression }[] = [];
         let forwards = false;
         for (const statement of trap.body.statements) {
-            const declared =
-                ts.isVariableStatement(statement) &&
-                statement.declarationList.declarations.length === 1
-                    ? statement.declarationList.declarations[0]!
-                    : undefined;
+            const declared = soleDeclaration(statement);
             const read = declared?.initializer
                 ? unwrapTypePreserving(declared.initializer)
                 : undefined;
@@ -11191,7 +11498,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         const held = `${scope.variable}->${scope.fields[0]!.field}`;
         const lines = [
             ...prolog,
-            `${held} = ${this.convert(targetNode, target)};`,
+            `${held} = ${this.inLambda(node, () => this.convert(targetNode, target))};`,
             `auto ${proxy} = std::make_shared<${record.spec.proxy}>(${held});`,
         ];
         try {
@@ -11466,18 +11773,26 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     const seed = unwrapTypePreserving(args[0]!);
                     const set = this.temporary("set");
                     if (ts.isArrayLiteralExpression(seed))
-                        return `[&] { ${this.cpp(shape)} ${set}; ${seed.elements
-                            .map(
-                                (element) =>
-                                    `${set}.add(${this.convert(element, shape.element)});`,
-                            )
-                            .join(" ")} return ${set}; }()`;
+                        return this.inLambda(
+                            node,
+                            () =>
+                                `[&] { ${this.cpp(shape)} ${set}; ${seed.elements
+                                    .map(
+                                        (element) =>
+                                            `${set}.add(${this.convert(element, shape.element)});`,
+                                    )
+                                    .join(" ")} return ${set}; }()`,
+                        );
                     const source = stripOptional(this.shapeAt(seed));
                     if (
                         (source.kind === "array" || source.kind === "set") &&
                         this.same(source.element, shape.element)
                     )
-                        return `[&] { ${this.cpp(shape)} ${set}; const auto& values = ${this.presentValue(seed)}; for (const auto& value : values) ${set}.add(value); return ${set}; }()`;
+                        return this.inLambda(
+                            node,
+                            () =>
+                                `[&] { ${this.cpp(shape)} ${set}; const auto& values = ${this.presentValue(seed)}; for (const auto& value : values) ${set}.add(value); return ${set}; }()`,
+                        );
                 }
                 return this.refuse(node, `Pinned seeded ${name}.`);
             case "Array":
@@ -11652,8 +11967,10 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         }
         if (ts.isElementAccessExpression(node)) {
             const shape = this.ownerShape(node.expression);
+            const awaits = this.frame.awaits;
             const owner = this.presentValue(node.expression);
             const index = this.value(node.argumentExpression);
+            const awaited = this.frame.awaits !== awaits;
             if (shape.kind === "array")
                 return {
                     storage: shape.element,
@@ -11666,6 +11983,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     store: (value) =>
                         `bbl::js::typed_array_write(${owner}, ${index}, ${value})`,
                     update: (combine) => {
+                        if (awaited) this.refuseAwaitsSince(node, awaits);
                         const held = this.temporary("typed");
                         const key = this.temporary("key");
                         return `[&] { auto&& ${held} = ${owner}; const double ${key} = ${index}; bbl::js::typed_array_write(${held}, ${key}, ${combine(`bbl::pinned::typed_get(${held}, ${key})`)}); }()`;
@@ -11709,6 +12027,14 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     },
                 };
             }
+            if (shape.kind === "map") {
+                this.requireDictionary(node, shape);
+                return {
+                    storage: shape.value,
+                    store: (value) =>
+                        `static_cast<void>(${owner}.set(${this.convert(node.argumentExpression, shape.key)}, ${value}))`,
+                };
+            }
             return this.refuse(node, "Pinned element write to a non-array.");
         }
         return this.refuse(node, "Pinned assignment target.");
@@ -11742,7 +12068,6 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         } finally {
             this.preludes.pop();
         }
-        this.refuseAwaitInLambda(statement, lines);
         return [
             ...prelude.map((declaration) => `${indent}${declaration}`),
             ...lines,
@@ -11750,41 +12075,24 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
     }
 
     /**
-     * A `co_await` lowered inside an immediately invoked `[&]` lambda (a
-     * value-selecting `||`, a `??` fallback, an optional chain held once):
-     * the lambda is not a coroutine. Refused where it arises, before C++
-     * would.
+     * What `render` lowers into a lambda (a value-selecting `||`, a `??`
+     * fallback, an optional chain held once): the lambda is no coroutine,
+     * so an await lowered into it is refused.
      */
-    private refuseAwaitInLambda(node: ts.Node, lines: readonly string[]): void {
-        if (!this.frame.async) return;
-        const text = lines.join("\n");
-        for (
-            let start = text.indexOf("[&]");
-            start >= 0;
-            start = text.indexOf("[&]", start + 3)
-        ) {
-            const open = text.indexOf("{", start);
-            if (open < 0) return;
-            let depth = 0;
-            let end = open;
-            for (; end < text.length; end += 1) {
-                const character = text[end];
-                if (character === '"') {
-                    for (
-                        end += 1;
-                        end < text.length && text[end] !== '"';
-                        end += 1
-                    )
-                        if (text[end] === "\\") end += 1;
-                } else if (character === "{") depth += 1;
-                else if (character === "}" && --depth === 0) break;
-            }
-            if (text.slice(open, end).includes("co_await"))
-                this.refuse(
-                    node,
-                    "A pinned await inside an expression lowered as a lambda (a value-selecting operator, a `??` fallback, an optional chain).",
-                );
-        }
+    private inLambda<T>(node: ts.Node, render: () => T): T {
+        const before = this.frame.awaits;
+        const rendered = render();
+        this.refuseAwaitsSince(node, before);
+        return rendered;
+    }
+
+    /** Refuse an await lowered since the frame counted `before` of them. */
+    private refuseAwaitsSince(node: ts.Node, before: number): void {
+        if (this.frame.awaits !== before)
+            this.refuse(
+                node,
+                "A pinned await inside an expression lowered as a lambda (a value-selecting operator, a `??` fallback, an optional chain).",
+            );
     }
 
     private statementLines(statement: ts.Statement, indent: string): string[] {
@@ -12073,12 +12381,19 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         if (
             shape.kind === "tuple" ||
             (shape.kind === "array" &&
-                this.checker.isTupleType(this.typeAt(initializer)))
+                (this.checker.isTupleType(this.typeAt(initializer)) ||
+                    // A tuple type the pin ships erased, in the schema's shape.
+                    this.typeAt(initializer).flags & ts.TypeFlags.Any))
         ) {
             const source = this.temporary("destructured");
             return [
                 `${indent}const ${this.cpp(shape)} ${source} = ${this.convert(initializer, shape)};`,
-                ...this.tuplePattern(pattern, source, indent, shape.kind),
+                ...this.tuplePattern(
+                    pattern,
+                    source,
+                    indent,
+                    shape.kind === "array" ? shape.element : undefined,
+                ),
             ];
         }
         return this.refuse(
@@ -12087,39 +12402,45 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         );
     }
 
-    /** `[a, , b]` bound from a tuple or tuple-typed array `source`, a name read in place. */
+    /**
+     * `[a, , b]` bound from a tuple, an array of `elements` or a row of
+     * those shapes, `source` a name read in place.
+     */
     private tuplePattern(
         pattern: ts.ArrayBindingPattern,
         source: string,
         indent: string,
-        kind: "tuple" | "array" = "tuple",
+        elements?: RecordShape | readonly RecordShape[],
     ): string[] {
         const lines: string[] = [];
-        for (const [index, element] of pattern.elements.entries()) {
-            if (ts.isOmittedExpression(element)) continue;
+        const row = elements && !("kind" in elements) ? elements : undefined;
+        const each = elements && "kind" in elements ? elements : undefined;
+        for (const [index, binding] of pattern.elements.entries()) {
+            if (ts.isOmittedExpression(binding)) continue;
             if (
-                element.dotDotDotToken ||
-                element.initializer ||
-                !ts.isIdentifier(element.name)
+                binding.dotDotDotToken ||
+                binding.initializer ||
+                !ts.isIdentifier(binding.name)
             )
-                return this.refuse(element, "Pinned destructuring element.");
-            const elementShape: RecordShape =
-                kind === "array"
-                    ? this.shapeAt(element.name)
-                    : { kind: "number" };
-            const value =
-                kind === "array"
-                    ? `bbl::js::array_at_or_default(${source}, ${index}.0)`
-                    : `bbl::pinned::tuple_at(${source}, ${index}.0)`;
-            const symbol = declaredSymbol(this.checker, element.name);
+                return this.refuse(binding, "Pinned destructuring element.");
+            const elementShape: RecordShape = row
+                ? (row[index] ??
+                  this.refuse(binding, "Pinned destructuring element."))
+                : (each ?? { kind: "number" });
+            const value = row
+                ? `std::get<${index}>(${source})`
+                : each
+                  ? `bbl::js::array_at_or_default(${source}, ${index}.0)`
+                  : `bbl::pinned::tuple_at(${source}, ${index}.0)`;
+            const symbol = declaredSymbol(this.checker, binding.name);
             const captured = symbol ? this.locals.get(symbol) : undefined;
             if (captured?.captured) {
                 lines.push(`${indent}${this.localCpp(captured)} = ${value};`);
                 continue;
             }
-            const cpp = this.declare(element.name, elementShape);
+            const cpp = this.declare(binding.name, elementShape);
             lines.push(
-                `${indent}${this.mayBeUnread(element.name) ? "[[maybe_unused]] " : ""}${this.cpp(elementShape)} ${cpp} = ${value};`,
+                `${indent}${this.mayBeUnread(binding.name) ? "[[maybe_unused]] " : ""}${this.cpp(elementShape)} ${cpp} = ${value};`,
             );
         }
         return lines;
@@ -12467,15 +12788,19 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             ) {
                 const place = this.place(expression.left);
                 // A typed element's update reads, combines and stores it.
-                if (place.cpp === undefined && place.update)
-                    return place.update(
-                        (current) =>
-                            compoundAssignmentValue(
-                                ASSIGNMENT_OPERATORS.get(kind)!,
-                                current,
-                                this.value(expression.right),
-                                undefined,
-                            ).cpp,
+                const update =
+                    place.cpp === undefined ? place.update : undefined;
+                if (update)
+                    return this.inLambda(expression, () =>
+                        update(
+                            (current) =>
+                                compoundAssignmentValue(
+                                    ASSIGNMENT_OPERATORS.get(kind)!,
+                                    current,
+                                    this.value(expression.right),
+                                    undefined,
+                                ).cpp,
+                        ),
                     );
                 return compoundAssignmentStore(
                     kind,
@@ -12601,6 +12926,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 targets,
                 "Pinned destructuring assignment needs an array literal of as many elements.",
             );
+        const awaits = this.frame.awaits;
         const places = targets.elements.map((target) => this.place(target));
         const temporaries = places.map(() => this.temporary("assigned"));
         const reads = values.elements.map(
@@ -12610,6 +12936,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         const stores = places.map(
             (place, index) => `${place.store(temporaries[index]!)};`,
         );
+        this.refuseAwaitsSince(targets, awaits);
         return `[&] { ${[...reads, ...stores].join(" ")} }()`;
     }
 
@@ -12769,8 +13096,13 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         };
         if (!statement.finallyBlock) return guarded(indent);
         const cleanup = this.temporary("finally");
-        const finallyBody = this.withBindings(() =>
-            this.statements(statement.finallyBlock!.statements, `${inner}    `),
+        const finallyBody = this.inLambda(statement.finallyBlock, () =>
+            this.withBindings(() =>
+                this.statements(
+                    statement.finallyBlock!.statements,
+                    `${inner}    `,
+                ),
+            ),
         );
         const guard = this.frame.async
             ? "bbl::pinned::async_finally"
@@ -13184,11 +13516,12 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         if (shape.kind === "array") {
             const index = this.temporary("index");
             const header = `std::size_t ${index} = 0; ${index} < ${range}.size(); ++${index}`;
-            // `for (const [x, y] of points)`: each number of the element's
+            // `for (const [x, y] of points)`: each value of the element's
             // tuple into its own binding.
+            const items = stripOptional(shape.element);
             if (
                 ts.isArrayBindingPattern(binding) &&
-                stripOptional(shape.element).kind === "tuple"
+                (items.kind === "tuple" || items.kind === "row")
             ) {
                 const item = this.temporary("item");
                 return {
@@ -13196,7 +13529,12 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     header,
                     bindings: [
                         `const auto& ${item} = ${range}[${index}];`,
-                        ...this.tuplePattern(binding, item, ""),
+                        ...this.tuplePattern(
+                            binding,
+                            item,
+                            "",
+                            items.kind === "row" ? items.elements : undefined,
+                        ),
                     ],
                 };
             }

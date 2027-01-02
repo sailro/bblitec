@@ -9,13 +9,14 @@ import {
     KEYBOARD_EVENT_MEMBERS,
     MOUSE_EVENT_MEMBERS,
     TOUCH_EVENT_MEMBERS,
+    refusedPropertyReason,
     TOUCH_NUMBER_FIELDS,
     domEventTargetCpp,
     type PlatformEventMember,
 } from "../compiler/properties.js";
 import { libraryName } from "../compiler/symbols.js";
+import { webStorageAreaCpp } from "../compiler/web-storage.js";
 import { stringLiteral } from "../cpp-literals.js";
-import type ts from "typescript";
 import { callbackFunction, unview } from "./engine.js";
 import {
     soleClassMethod,
@@ -35,8 +36,6 @@ export type EventProgram = Pick<IrProgram, "functions" | "classes">;
 export interface EventParameterUse {
     readonly members: readonly string[];
     readonly methods: readonly string[];
-    /** The calls of those methods, each during the function's call: its own, or a sole-called helper's. */
-    readonly methodCalls: ReadonlySet<ts.Node>;
     readonly async: boolean;
     /** The members read of a Touch anywhere among the functions, which a touch event's lists hold. */
     readonly touchMembers: readonly string[];
@@ -45,40 +44,6 @@ export interface EventParameterUse {
      * record holds the native event (`bbl::ir::native_event_key`).
      */
     readonly native?: true;
-}
-
-/**
- * Whether the program calls an event method (`DOM_EVENT_METHODS`) on a
- * value of `type`'s interface anywhere: a passed-on event's record
- * (`passedEventUse`) serves no method call.
- */
-export function eventMethodCalled(
-    program: EventProgram,
-    type: ts.Type,
-): boolean {
-    const symbol = type.getNonNullableType().getSymbol();
-    let called = false;
-    for (const fn of program.functions)
-        walkFunction(fn, (expression) => {
-            if (
-                expression.kind !== "call" ||
-                expression.callee.kind !== "intrinsic" ||
-                !expression.callee.receiver
-            )
-                return;
-            const method = /\.prototype\.(\w+)$/.exec(
-                expression.callee.name,
-            )?.[1];
-            if (
-                method !== undefined &&
-                DOM_EVENT_METHODS.has(method) &&
-                expression.callee.receiver.type
-                    .getNonNullableType()
-                    .getSymbol() === symbol
-            )
-                called = true;
-        });
-    return called;
 }
 
 /**
@@ -111,7 +76,6 @@ export function passedEventUse(family: RecordEventFamily): EventParameterUse {
                 : []),
         ],
         methods: [...DOM_EVENT_METHODS.keys(), "composedPath"],
-        methodCalls: new Set(),
         async: false,
         touchMembers: [],
         native: true,
@@ -192,6 +156,36 @@ export function eventParameterUse(
     return { ...use, async: fn.async, touchMembers: index.touchMembers };
 }
 
+/**
+ * What the one of `functions` the run calls with an event may do with it
+ * (`eventParameterUse`): all that each does; undefined where one does
+ * anything else, or takes more than the event.
+ */
+export function eventUseOfAny(
+    functions: readonly IrFunction[],
+    program: EventProgram,
+): EventParameterUse | undefined {
+    const uses: EventParameterUse[] = [];
+    for (const fn of functions) {
+        if (fn.parameters.length === 0) continue;
+        const use = eventParameterUse(fn, program);
+        if (!use) return undefined;
+        uses.push(use);
+    }
+    const [first, ...others] = uses;
+    if (!first || others.length === 0) return first;
+    const all = (key: "members" | "methods"): string[] => [
+        ...new Set(uses.flatMap((use) => use[key])),
+    ];
+    return {
+        members: all("members"),
+        methods: all("methods"),
+        // An async function's own methods alone may run after the dispatch.
+        async: uses.some((use) => use.async && use.methods.length > 0),
+        touchMembers: first.touchMembers,
+    };
+}
+
 /** Whether every read of `fn`'s first parameter asks its truth alone: a test, or an operand of `!`, `&&` or `||` of one. */
 export function onlyTestsParameter(
     fn: IrFunction,
@@ -247,7 +241,7 @@ function parameterUse(
     program: EventProgram,
     programIndex: EventProgramIndex,
     visiting: Map<IrFunction, Set<number>>,
-): Pick<EventParameterUse, "members" | "methods" | "methodCalls"> | undefined {
+): Pick<EventParameterUse, "members" | "methods"> | undefined {
     const parameter = fn.parameters[index];
     if (
         !parameter ||
@@ -265,7 +259,6 @@ function parameterUse(
     };
     const members = new Set<string>();
     const methods = new Set<string>();
-    const methodCalls = new Set<ts.Node>();
     const accounted = new Set<IrExpression>();
     // Only `fn` and functions capturing an alias can name any local in `aliases`.
     const relevantFunctions = new Set<IrFunction>([fn]);
@@ -364,8 +357,6 @@ function parameterUse(
                                 members.add(name);
                             for (const name of passed.methods)
                                 methods.add(name);
-                            for (const node of passed.methodCalls)
-                                methodCalls.add(node);
                         }
                     }
                 });
@@ -385,7 +376,6 @@ function parameterUse(
             if (name === undefined || each !== fn) other = true;
             else {
                 methods.add(name);
-                methodCalls.add(expression.node);
             }
             accounted.add(receiver);
         });
@@ -400,9 +390,7 @@ function parameterUse(
             }
         });
     indices.delete(index);
-    return other
-        ? undefined
-        : { members: [...members], methods: [...methods], methodCalls };
+    return other ? undefined : { members: [...members], methods: [...methods] };
 }
 
 /**
@@ -631,7 +619,8 @@ export function eventRecordCpp(
         for (const name of use.touchMembers)
             if (!TOUCH_NUMBER_FIELDS.has(name))
                 refuse(
-                    `${reader}'s read of a Touch's ${name} is not spelled yet.`,
+                    refusedPropertyReason("touch", name) ??
+                        `${reader}'s read of a Touch's ${name} is not spelled yet.`,
                 );
     // A listener can keep its record beyond dispatch. Copy only the shared
     // flags for the fields that change while other listeners run, never a
@@ -694,7 +683,7 @@ export function eventRecordCpp(
                 return `(event.${field}.has_value() ? bbl::ir::Value(*event.${field}) : bbl::ir::Value(bbl::js::Null{}))`;
             }
             if (family === "storage" && name === "storageArea")
-                return "bbl::ir::Value(bbl::js::Null{})";
+                return `(event.has_storage_area ? ${webStorageAreaCpp("localStorage")} : bbl::ir::Value(bbl::js::Null{}))`;
             const member: PlatformEventMember | undefined =
                 RECORD_EVENTS[family].members.get(name);
             return member
@@ -735,4 +724,36 @@ export function eventRecordCpp(
         ? `auto record = ${make}; ${getters.join(" ")} return record;`
         : `return ${make};`;
     return `[${capture}](${event}& event) { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${names.join(", ")}}); ${body} }`;
+}
+
+/**
+ * A pointer or keyboard listener reading its event: called with its record
+ * (`eventRecordCpp`); an async listener calls no method of it, as it may
+ * call after the dispatch.
+ */
+export function eventReadingListener(
+    family: string,
+    use: EventParameterUse,
+    engine: string | undefined,
+    refuse: (message: string) => never,
+    nativeCallbackCpp?: string,
+): string {
+    if (!isRecordEventFamily(family))
+        return refuse(
+            `A ${family} listener reading its event is not spelled yet.`,
+        );
+    if (use.async && use.methods.length > 0)
+        refuse(
+            "An async DOM listener calling its event's methods, which may run after the dispatch, is not spelled yet.",
+        );
+    const convert = eventRecordCpp(
+        family,
+        use,
+        `A ${family} listener`,
+        refuse,
+        engine,
+    );
+    return nativeCallbackCpp
+        ? `bbl::ir::native_event_reading_listener<${recordEventCpp(family)}>(${nativeCallbackCpp}, ${convert})`
+        : `bbl::ir::event_reading_listener<${recordEventCpp(family)}>(listener, ${convert})`;
 }

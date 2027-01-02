@@ -1,4 +1,3 @@
-import type { LoweringServices } from "../lowering-services.js";
 // Material option lowering: PBR, grid, clearcoat, and sheen options.
 //
 // Each function turns a material factory's options argument into the
@@ -17,11 +16,10 @@ import type { LoweringServices } from "../lowering-services.js";
 // composer's `createPbrMaterial` is `{...props}` and the feature
 // derivation reads exactly these values back. The intrinsic lowerer
 // in material.ts calls these through its context.
-import ts from "typescript";
+import type { ReachServices } from "../reach-services.js";
 import { knownCondition } from "../values/model.js";
 import { recordAt } from "../record-access.js";
 import { setPbrTextureCpp, type PbrTextureSlot } from "../pbr-texture-slots.js";
-import type { Value } from "../types.js";
 import {
     type DiscardOptionContext,
     type ObjectValidationContext,
@@ -36,48 +34,25 @@ import {
     pinnedDefaultFloatCpp,
     pinnedDefaultNumber,
 } from "../../lowering/pinned-material-defaults.js";
-import { floatLiteral } from "../../cpp-literals.js";
+import { doubleLiteral, floatLiteral } from "../../cpp-literals.js";
 
 interface MaterialOptionContext
     extends
         ObjectValidationContext,
         PositiveIntegerContext,
         DiscardOptionContext,
-        Pick<
-            LoweringServices,
-            | "sceneManifest"
-            | "checker"
-            | "compileValue"
-            | "objectProperty"
-            | "allocateTemporaryCppName"
-            | "emit"
-            | "program"
-        > {}
+        Pick<ReachServices, "sceneManifest" | "checker"> {}
 
 /**
- * `createPbrMaterial`'s resolved options: the two texture values, the
- * nineteen native scalar/flag literals in constructor order, the resolved
- * scene-code occlusion strength and internal metallic F0 factor, and the
- * appended `scenePbrMaterials` index that is this material's compile-time
- * identity.
- */
-/**
- * What a reached `createPbrMaterial` settled.
- *
- * Named rather than positional: every field but the two textures and the
+ * What `decidePbrMaterialOptions` settled: the creation's C++ and the
+ * composition row. Named rather than positional: every field but the
  * manifest row is a C++ expression string, so a tuple lets an entry inserted
- * at the wrong index compile and emit the wrong option. The argument list is
- * written out once, at the call site, from these names.
+ * at the wrong index compile and emit the wrong option.
  */
-interface CompiledPbrMaterialOptions {
-    plugins: ts.Expression | undefined;
-    baseColor: Value;
+export interface DecidedPbrMaterialOptions {
     baseColorFactor: string;
     hasBaseColorTexture: boolean;
     sourceBaseColorFactor: string;
-    orm: Value;
-    /** The authored `normalTexture`; absent composes no normal-map arm. */
-    normalTexture?: Value;
     /** The normal texture's UBO scale, with a normal texture. */
     normalTextureScale?: string;
     metallicFactor: string;
@@ -139,20 +114,8 @@ export interface PbrSlotTextures {
 }
 
 /**
- * The 1x1 white rgba8unorm texel createPbrMaterial's fallback resolver
- * samples for an absent base colour or ORM texture, carried as the exact
- * quantized texel.
- */
-export const PBR_WHITE_FALLBACK_CPP =
-    "bbl::SolidTexture{" +
-    "bbl::Color4{1.0f, 1.0f, 1.0f, 1.0f}, " +
-    "std::array<std::uint8_t, 4>{255u, 255u, 255u, 255u}}";
-
-/**
- * `bbl::create_pbr_material`'s options struct for decided options, the
- * base colour and ORM creation textures given: a slot without one (its
- * texture attaches after creation) takes the neutral white the pinned
- * fragment samples.
+ * `bbl::create_pbr_material`'s options struct for decided options. Its
+ * textures attach after creation (`pbrMaterialSettings`).
  *
  * Designated rather than positional: the option list is long enough that a
  * member emitted at the wrong index would compile and shade wrong. C++20
@@ -161,17 +124,12 @@ export const PBR_WHITE_FALLBACK_CPP =
  */
 export function pbrMaterialOptionsCpp(
     options: DecidedPbrMaterialOptions,
-    baseColor: string | undefined,
-    orm: string | undefined,
 ): string {
-    const white = "bbl::SolidTexture{bbl::Color4{1.0f, 1.0f, 1.0f, 1.0f}}";
     return (
         `bbl::PbrMaterialOptions{` +
-        `.base_color = ${baseColor ?? white}, ` +
         `.base_color_factor = ${options.baseColorFactor}, ` +
         `.has_base_color_texture = ${options.hasBaseColorTexture}, ` +
         `.source_base_color_factor = ${options.sourceBaseColorFactor}, ` +
-        `.orm = ${orm ?? white}, ` +
         `.metallic_factor = ${options.metallicFactor}, ` +
         `.roughness_factor = ${options.roughnessFactor}, ` +
         `.direct_intensity = ${options.directIntensity}, ` +
@@ -282,12 +240,6 @@ export interface PbrMaterialOptionValues {
     usePhysicalLightFalloff: boolean;
 }
 
-/** What `decidePbrMaterialOptions` settled: the creation's C++ and the composition row. */
-export type DecidedPbrMaterialOptions = Omit<
-    CompiledPbrMaterialOptions,
-    "plugins" | "baseColor" | "orm" | "normalTexture"
->;
-
 /**
  * `createPbrMaterial`'s decision: the pin's defaults for absent options, the native option
  * literals, and the `scenePbrMaterials` row the pinned composer reads (the
@@ -301,15 +253,17 @@ export function decidePbrMaterialOptions(
     const uniform = (
         option: PbrNumberOption | undefined,
         fallback: number,
-    ): PbrNumberOption =>
-        option ?? { cpp: floatLiteral(fallback), value: fallback };
+        literal = floatLiteral,
+    ): PbrNumberOption => option ?? { cpp: literal(fallback), value: fallback };
     const metallicOption = uniform(
         values.metallicFactor,
         pinnedDefaultNumber("pbrMetallicFactor"),
+        doubleLiteral,
     );
     const roughnessOption = uniform(
         values.roughnessFactor,
         pinnedDefaultNumber("pbrRoughnessFactor"),
+        doubleLiteral,
     );
     const directOption = uniform(
         values.directIntensity,

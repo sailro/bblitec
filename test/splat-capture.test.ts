@@ -9,6 +9,7 @@ import {
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
 import { LoweringContext } from "../src/lowering/context.js";
+import { pinnedWorldTransformHeader } from "../src/lowering/pinned-world-transform.js";
 import { SplatLowerer } from "../src/lowering/splat-lowerer.js";
 import { jsonNumbers, jsonRecords, jsonString } from "./json.js";
 
@@ -22,16 +23,25 @@ for (const shDegree of [0, 1])
             const output = resolve(`artifacts/splat-draw-capture-${shDegree}`);
             const headers = join(output, "bblite/upstream");
             mkdirSync(headers, { recursive: true });
-            const lowerer = new SplatLowerer(new LoweringContext(), shDegree);
+            const context = new LoweringContext();
+            const lowerer = new SplatLowerer(context, shDegree);
             const sort = lowerer.lowerSort();
             writeFileSync(
                 join(headers, "splat_geometry.hpp"),
                 lowerer.lowerGeometry().header,
             );
             writeFileSync(join(headers, "splat_sort.hpp"), sort.header);
+            writeFileSync(
+                join(headers, "pinned_world_transform.hpp"),
+                pinnedWorldTransformHeader(context),
+            );
             writeFileSync(join(output, "sort.cpp"), sort.source);
             const capture = readFileSync(
                 "native/src/pal_render_capture.hpp",
+                "utf8",
+            ).replaceAll("\r\n", "\n");
+            const splats = readFileSync(
+                "native/src/pal_gpu_splats.hpp",
                 "utf8",
             ).replaceAll("\r\n", "\n");
             const writerStart = capture.indexOf("class JsonWriter {");
@@ -48,7 +58,24 @@ for (const shDegree of [0, 1])
 #include <fstream>
 #include <iomanip>
 #include <sstream>
+namespace bbl::upstream {
+std::array<float, 16> counted(float first) {
+    std::array<float, 16> matrix{};
+    for (std::size_t i = 0; i < 16; ++i) matrix[i] = first + float(i);
+    return matrix;
+}
+std::array<float, 16> build_camera_view_matrix(const CameraRecord&) { return counted(1); }
+std::array<float, 16> build_scene_projection(const CameraRecord&, double aspect) {
+    assert(aspect == 640.0 / 360.0);
+    return counted(20);
+}
+}
 namespace bbl::pal {
+std::array<float, 4> shader_camera_position(const Scene&, const Engine&, const CameraRecord&) {
+    return {7, 8, 9, 1};
+}
+${cppFunction(splats, "inline upstream::SplatUniforms pack_splat_uniforms(")}
+${cppFunction(splats, "inline upstream::SplatUniforms splat_uniforms(")}
 ${capture.slice(writerStart, writerEnd)}
 template <typename Uniforms>
 ${cppFunction(capture, "inline void write_uniform_block(")}
@@ -65,13 +92,10 @@ int main(int argc, char** argv) {
     second.vertex_count = 2; second.texture_width = 4; second.texture_height = 2;
     bbl::Scene scene;
     scene.splat_meshes = {{2}, {0}, {99}, {1}};
-    std::array<float, 16> view{}, projection{};
-    for (std::size_t i = 0; i < 16; ++i) { view[i] = float(i + 1); projection[i] = float(20 + i); }
-    const std::array<float, 4> eye{7, 8, 9, 1};
     std::ofstream stream(argv[1]);
     bbl::pal::JsonWriter json(stream);
     json.begin_array();
-    bbl::pal::write_splat_draw_list(json, scene, engine, view, projection, eye, 640, 360);
+    bbl::pal::write_splat_draw_list(json, scene, engine, bbl::CameraRecord{}, 640, 360);
     json.end_array();
 }
 `,

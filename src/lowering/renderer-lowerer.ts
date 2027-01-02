@@ -21,8 +21,7 @@ import {
     lowerThinInstanceBindingCreation,
     lowerThinInstanceBindingUpdate,
 } from "./thin-instance-binding-update.js";
-import { LightLowerer } from "./light-lowerer.js";
-import { nativeBlendFactor } from "./pinned-blend-table.js";
+import { blendStateCpp } from "../compiler/blend-state.js";
 import { doubleLiteral as dvalue, stringLiteral } from "../cpp-literals.js";
 import { RendererFidelityManifest } from "../fidelity.js";
 import type {
@@ -30,18 +29,13 @@ import type {
     GeometryOutputTaskManifest,
 } from "../compiler/types.js";
 import {
-    emitNativeInstanceStage,
     emitNativeNoDiscardFragment,
     emitNativeWgslProgram,
     specializeNoDiscardFragment,
     stripDeadBlendFragment,
-    type NativeInstanceStage,
     type NoDiscardSpecialization,
 } from "../shader-wgsl-emitter.js";
-import {
-    pinnedShaderDefineText,
-    shaderPipelineModule,
-} from "./pinned-shader-defines.js";
+import { shaderPipelineModule } from "./pinned-shader-prelude.js";
 import {
     lowerWgslShaderProgram,
     readsSkinningAttributes,
@@ -54,7 +48,6 @@ import type {
     ShaderSystemMatrix,
 } from "../shader-ir.js";
 import {
-    composeStandaloneWgsl,
     shaderSamplerDeclarations,
     shaderUniformSlots,
     shaderUniformValueLayout,
@@ -84,10 +77,7 @@ import {
     type PinnedBinding,
 } from "./pinned-numeric-lowerer.js";
 import { packagedWgsl } from "../pinned-wgsl-build.js";
-import {
-    meshProfileBeginCpp,
-    type MeshProfileTable,
-} from "./resource-profiles.js";
+import { type MeshProfileTable } from "./resource-profiles.js";
 import { lowerStandardMeshAlpha } from "./standard-mesh-alpha.js";
 import { lowerRenderBucket } from "./render-bucket.js";
 import {
@@ -246,16 +236,11 @@ const cameraModule = "src/camera/camera.ts";
 const cameraViewportModule = "src/camera/viewport.ts";
 const rgbdDecodeModule = "src/loader-env/rgbd-decode.ts";
 const surfaceModule = "src/engine/surface.ts";
-const sceneUniformsSourceModule = "src/shader/scene-uniforms.ts";
-const thinInstanceCullModule = "src/mesh/thin-instance-gpu-culling.ts";
 
 interface LoweredShader {
     output: string;
     data: string;
     positionFirst?: boolean;
-    /** A compute module names its family and its entry point. */
-    family?: "compute";
-    entryPoint?: string;
 }
 
 /** The `mesh.renderOrder ?? …` opaque and transparent arms of one module. */
@@ -732,8 +717,6 @@ const compiledSceneUniformsWgslCache = new Map<string, string>();
 interface LoweredShaderProgram {
     readonly program: ShaderIrProgram;
     readonly noDiscard: NoDiscardSpecialization | undefined;
-    /** The instance-stage split, once asked for; `split` is undefined where the program keeps its one vertex stage. */
-    instanceStage?: { readonly split: NativeInstanceStage | undefined };
 }
 
 export class RendererLowerer {
@@ -745,36 +728,6 @@ export class RendererLowerer {
 
     public constructor(private readonly context: LoweringContext) {}
 
-    /** The text of one of the pinned cull module's WGSL constants, through the constants it splices. */
-    private pinnedCullWgsl(name: string): string {
-        const file = this.context.sourceFile(thinInstanceCullModule);
-        const initializer = this.context.moduleScopeConstant(file, name);
-        if (!initializer)
-            return this.context.contractError(
-                file,
-                `Expected ${thinInstanceCullModule} to declare ${name}.`,
-            );
-        const value = this.context.unwrapExpression(initializer);
-        if (!ts.isTemplateExpression(value))
-            return this.context.stringValue(value, file);
-        return (
-            value.head.text +
-            value.templateSpans
-                .map((span) => {
-                    const spliced = this.context.unwrapExpression(
-                        span.expression,
-                    );
-                    return (
-                        (ts.isIdentifier(spliced)
-                            ? this.pinnedCullWgsl(spliced.text)
-                            : this.context.stringValue(spliced, file)) +
-                        span.literal.text
-                    );
-                })
-                .join("")
-        );
-    }
-
     /** A program's native stages and its discard-free specialization. */
     private loweredProgram(
         source: CompiledShaderProgram,
@@ -784,6 +737,7 @@ export class RendererLowerer {
             const program = stripDeadBlendFragment(
                 lowerWgslShaderProgram(source),
                 source.blend,
+                source.alphaToCoverage ?? false,
             );
             lowered = {
                 program,
@@ -797,41 +751,13 @@ export class RendererLowerer {
         return lowered;
     }
 
-    /**
-     * A thin-instance program's vertex stage split for the instance cull
-     * pass (`shader-instance-stage.ts`), composed with the pinned cull
-     * module; undefined for a program that keeps its one vertex stage.
-     */
-    private instanceStage(
-        source: CompiledShaderProgram,
-    ): NativeInstanceStage | undefined {
-        const lowered = this.loweredProgram(source);
-        if (!lowered.instanceStage) {
-            const stage = emitNativeInstanceStage(
-                lowered.program,
-                pinnedShaderDefineText(this.context, source.defines ?? []),
-                source.topology === undefined,
-                (colors) =>
-                    this.pinnedCullWgsl(
-                        colors ? "CULL_WGSL_COLOR" : "CULL_WGSL_NO_COLOR",
-                    ),
-            );
-            lowered.instanceStage = {
-                split: "refusal" in stage ? undefined : stage,
-            };
-        }
-        return lowered.instanceStage.split;
-    }
-
     public lowerRenderPlan(
         options: {
             standardVertexAlpha?: boolean;
             standardVertexColors?: boolean;
             meshProfiles?: MeshProfileTable;
             fog?: boolean;
-            environmentRotation?: boolean;
             gpuInstancing?: boolean;
-            punctualLights?: boolean;
             nodeVisibility?: boolean;
             /** The scene reaches `createGpuPicker`. */
             picking?: boolean;
@@ -853,13 +779,13 @@ export class RendererLowerer {
              * with, so the list would carry a draw both PALs must refuse.
              */
             nodeGeometryViews?: boolean;
+            /** The scene composed node materials. */
+            nodeMaterials?: boolean;
             orthographicCamera?: boolean;
             publicCameraMatrices?: boolean;
             shaderPrograms?: CompiledShaderProgram[];
             /** The scene reads a ShaderMaterial's declaration lists. */
             shaderDeclarationLists?: boolean;
-            /** The scene reaches `mesh:thin-instance-gpu-culling`: its cull runs the instance stages. */
-            thinInstanceGpuCulling?: boolean;
             /**
              * The engine's floating-origin mode.
              *
@@ -877,7 +803,6 @@ export class RendererLowerer {
             reachedShaderPrograms,
             options.shaderDeclarationLists === true,
             shaderDefaults,
-            options.thinInstanceGpuCulling === true,
         );
         // The camera matrix chain the source below emits comes from the
         // pinned writers themselves: the multiply and both projection
@@ -946,20 +871,6 @@ export class RendererLowerer {
               )
             : "";
         const cameraViewport = this.lowerCameraViewport();
-        // Under multi-light the pinned lights block owns every light past
-        // the primary slot, so the legacy capture block keeps its second
-        // analytic slot empty there exactly as the retired uploader did.
-        const secondAnalyticLightFill = options.punctualLights
-            ? ""
-            : `    if (scene.lights.size() > 1) {
-        write_pbr_light(
-            scene.lights[1],
-            result.light_direction_2,
-            result.light_color_2,
-            result.ground_color_2);
-    }
-`;
-
         return {
             modulePath: renderTaskModule,
             symbolName: "_buildBindings",
@@ -977,7 +888,6 @@ export class RendererLowerer {
                 drawListRules,
                 shaderVariantCount,
                 shaderTables,
-                secondAnalyticLightFill,
                 perspectiveWriter,
                 orthoWriter,
                 cameraViewport,
@@ -1234,8 +1144,6 @@ export class RendererLowerer {
         /** The table carries what a declaration-list read needs. */
         shaderDeclarationLists: boolean,
         shaderDefaults: PinnedShaderMaterialDefaults,
-        /** The scene's cull runs the instance stages. */
-        thinInstanceGpuCulling: boolean,
     ) {
         const systemLayout = shaderSystemLayouts(this.context);
         const shaderVariantTable = reachedShaderPrograms.map((program) => {
@@ -1245,7 +1153,9 @@ export class RendererLowerer {
                     : this.loweredProgram(program);
             const noDiscard = lowered?.noDiscard;
             const reflection = lowered?.program.reflection;
-            const samplerDeclarations = shaderSamplerDeclarations(program);
+            const samplerDeclarations =
+                reflection?.samplerDeclarations ??
+                shaderSamplerDeclarations(program);
             // Canonical custom-uniform value layout: declaration
             // order, sized by component count. The material record
             // stores this flat vector; per-stage gathers map it into
@@ -1338,25 +1248,30 @@ export class RendererLowerer {
                 depthBiasSlopeScale: program.depthBiasSlopeScale,
                 depthOnlyFragment: program.depthOnlyFragment,
                 noDiscard,
-                instanceStage:
-                    lowered && thinInstanceGpuCulling
-                        ? this.instanceStage(program)
-                        : undefined,
                 valueCount,
                 defaults,
                 liftedUniforms: program.liftedUniforms ?? 0,
                 attributes: program.attributes,
                 vertexSource: program.vertexSource,
                 fragmentSource: program.fragmentSource,
-                uniformSlots: shaderUniformSlots(program.uniforms).map(
-                    (slot) => ({
-                        ...slot,
-                        defaults:
-                            program.uniformDefaults.find(
-                                (entry) => entry.name === slot.name,
-                            )?.values ?? [],
-                    }),
+                uniformDefaults: program.uniforms.flatMap(
+                    (signature, index) => {
+                        const entry = program.uniformDefaults.find(({ name }) =>
+                            signature.startsWith(`${name}:`),
+                        );
+                        return entry ? [{ index, entry }] : [];
+                    },
                 ),
+                uniformSlots: shaderUniformSlots(
+                    program.uniforms,
+                    valueLayout,
+                ).map((slot) => ({
+                    ...slot,
+                    defaults:
+                        program.uniformDefaults.find(
+                            (entry) => entry.name === slot.name,
+                        )?.values ?? [],
+                })),
                 vertex: stageBlock("vertex"),
                 fragment: stageBlock("fragment"),
                 system: systemLayout([
@@ -1391,14 +1306,6 @@ export class RendererLowerer {
                         `{${blockOffset}u, ${valueOffset}u, ${count}u}`,
                 )
                 .join(", ")}}}`;
-        const instanceStageLiteral = ({
-            plan,
-            colors,
-            attributeLocations,
-            bindings,
-            computeEntryPoint,
-        }: NativeInstanceStage): string =>
-            `ShaderInstanceStageInfo{${plan.payloadCount}, ${colors}, ${attributeLocations.length}, {{${attributeLocations.join(", ")}}}, ${bindings.group}u, ${bindings.uniformBlock}u, ${bindings.records}u, ${bindings.firstSampler}u, ${bindings.firstStorage}u, "${computeEntryPoint}"}`;
         const sourcePool = new Map<string, number>();
         const internSource = (text: string): number => {
             const existing = sourcePool.get(text);
@@ -1439,7 +1346,7 @@ export class RendererLowerer {
         ${info.runtimeInstanceLayoutCheck},
         ${info.alphaBlending},
         ${info.additiveBlending},
-        ${info.blend ? `BlendFactors{${info.blend.map((factor) => `BlendFactor::${nativeBlendFactor(factor)}`).join(", ")}}` : "std::nullopt"},
+        ${info.blend ? blendStateCpp(info.blend) : "std::nullopt"},
         ${info.alphaTesting},
         ${info.backFaceCulling},
         ${info.depthWrite},
@@ -1466,6 +1373,7 @@ export class RendererLowerer {
 ${
     shaderDeclarationLists
         ? `        ${info.liftedUniforms}u,
+        {${info.uniformDefaults.map(({ index, entry }) => `{${index}u, ShaderUniformDefault{ShaderUniformDefault::Form::${entry.form ?? (entry.values.length === 1 ? "number" : "list")}, {${entry.values.map((value) => this.context.doubleLiteral(value)).join(", ")}}}}`).join(", ")}},
         {${info.attributes.map((name) => `"${name}"`).join(", ")}},
         shader_sources[${internSource(info.vertexSource)}u](),
         shader_sources[${internSource(info.fragmentSource)}u](),
@@ -1477,17 +1385,16 @@ ${
     info.depthBias === undefined &&
     info.depthBiasSlopeScale === undefined &&
     info.depthOnlyFragment === undefined &&
-    info.noDiscard === undefined &&
-    info.instanceStage === undefined
+    info.noDiscard === undefined
         ? ""
         : `        ${info.depthBias ?? shaderDefaults.depthBias}, ${floatLiteral(info.depthBiasSlopeScale ?? shaderDefaults.depthBiasSlopeScale)}, ${info.depthOnlyFragment ?? shaderDefaults.depthOnlyFragment},${
-              info.noDiscard === undefined && info.instanceStage === undefined
+              info.noDiscard === undefined
                   ? ""
                   : `
-        ${info.noDiscard !== undefined},
-        static_cast<std::uint8_t>(${info.noDiscard?.guards.length ?? 0}u),
+        true,
+        static_cast<std::uint8_t>(${info.noDiscard.guards.length}u),
         std::array<NoDiscardGuard, 8>{${
-            !info.noDiscard || info.noDiscard.guards.length === 0
+            info.noDiscard.guards.length === 0
                 ? ""
                 : `{${info.noDiscard.guards
                       .map(
@@ -1495,12 +1402,7 @@ ${
                               `NoDiscardGuard{static_cast<std::uint16_t>(${guard.byteOffset}u), static_cast<std::uint8_t>(NoDiscardGuardOp::${guard.op}), static_cast<std::uint8_t>(${guard.clause}u), ${floatLiteral(guard.value)}, static_cast<std::uint8_t>(NoDiscardGuardSource::${guard.source ?? "uniform"}), static_cast<std::uint8_t>(${guard.storageSlot ?? 0}u)}`,
                       )
                       .join(", ")}}`
-        }},${
-            info.instanceStage === undefined
-                ? ""
-                : `
-        ${instanceStageLiteral(info.instanceStage)},`
-        }`
+        }},`
           }\n`
 }\
     }`,
@@ -1569,6 +1471,8 @@ ${
             publicCameraMatrices?: boolean;
             /** The scene reaches `setMeshOpacity`. */
             meshOpacity?: boolean;
+            /** The scene composed node materials. */
+            nodeMaterials?: boolean;
             /** The scene reads a ShaderMaterial's declaration lists. */
             shaderDeclarationLists?: boolean;
         },
@@ -1584,6 +1488,7 @@ ${
         );
         return `#pragma once
 
+#include <bblite/render_plan_types.hpp>
 #include <bblite/runtime.hpp>
 ${options.standardVertexAlpha ? "#include <bblite/js_data.hpp>\n" : ""}\
 // preferred_sample_count() lives in the always-emitted pinned_surface.hpp
@@ -1592,6 +1497,7 @@ ${options.standardVertexAlpha ? "#include <bblite/js_data.hpp>\n" : ""}\
 #include <bblite/upstream/pinned_surface.hpp>
 // CameraMatrixScalar: the width the camera's world is kept at, which the
 // view transpose below reads it back in.
+#include <bblite/units/renderer_plan_types.hpp>
 #include <bblite/upstream/camera_math.hpp>
 #include <bblite/features/shader_external_textures.hpp>
 
@@ -1624,79 +1530,7 @@ ${passCameraViewportCpp(this.context)}
 // closes it, leaving the processing to the trailing task.
 inline constexpr float pinned_linear_tone_mapping = ${this.context.floatLiteral(linearToneMapping)};
 
-enum class RenderMaterialKind {
-    pbr,
-    standard,
-    shader,
-    node,
-};
-
-enum class RenderBucket {
-    opaque,
-    alpha_mask,
-    alpha_blend,
-};
-
-enum class RenderCullMode {
-    back,
-    none,
-};
-
-// The fixed-function arm a draw's pipeline is built at: the family, the
-// blend state, the cull mode and, for the pin's glTF primitive modes, the
-// topology. The winding is the pipeline kind's other axis.
-enum class RenderPipelineArm {
-    pbr_opaque_back,
-    pbr_opaque_none,
-    pbr_transparent_back,
-    pbr_transparent_none,
-    // The pin's own primitive state for a non-triangle mode: cull none for
-    // every one of them (points and lines have no faces to cull), so the
-    // blend state is the only other axis.
-    pbr_opaque_points,
-    pbr_opaque_lines,
-    pbr_opaque_line_strip,
-    pbr_transparent_points,
-    pbr_transparent_lines,
-    pbr_transparent_line_strip,
-    standard_opaque_back,
-    standard_opaque_none,
-    standard_transparent_back,
-    standard_transparent_none,
-    shader,
-    shader_a2c,
-    node_opaque_back,
-    node_opaque_none,
-    node_transparent_back,
-    node_transparent_none,
-};
-
-/**
- * How many arms the enum above names.
- *
- * A backend keys its pipeline cache by variant, kind and a handful of
- * per-pass flags, and the multiplier that separates the variant from the
- * kind has to be at least this. Emitted beside the enum so an arm added
- * here widens every key rather than silently colliding with one.
- */
-inline constexpr std::size_t render_pipeline_arm_count =
-    static_cast<std::size_t>(RenderPipelineArm::node_transparent_none) + 1;
-
-/** A draw's pipeline: its fixed-function arm and its front face, two independent axes. */
-struct RenderPipelineKind {
-    RenderPipelineArm arm = RenderPipelineArm::pbr_opaque_back;
-    bool clockwise_front_face = false;
-    friend constexpr auto operator<=>(const RenderPipelineKind&, const RenderPipelineKind&) = default;
-};
-
 ${renderPipelineClockwiseCpp(frontFaces)}
-
-enum class RenderStage {
-    skybox,
-    opaque,
-    transparent,
-    ground,
-};
 
 struct RenderItem {
     MeshHandle mesh{};
@@ -1708,6 +1542,7 @@ ${options.gpuInstancing ? "    ThinMaterialBindingOwner thin_binding{};\n" : ""}
     // The forward renderable the item was published from (SourceMaterialDraw::identity),
     // zero for an item no source output publishes.
     std::uint64_t source_identity = 0;
+${options.nodeMaterials ? "    // The environment a node renderable binds, zero for the scene's own.\n    std::uint64_t environment_identity = 0;\n" : ""}\
     // The material's \`build_generation\` the item was planned under: a
     // \`rebuildMaterial\` replaces the renderable, so the row uploads afresh.
     std::uint64_t material_build = 0;
@@ -1788,15 +1623,6 @@ struct RenderPlan {
     };
 };
 
-struct RenderFeatures {
-    bool standard_material = false;
-    bool no_color_material = false;
-    bool shader_material = false;
-    bool node_material = false;
-    // Reached depth-target uses, independent of a variant's uniform blocks.
-    std::vector<bool> shader_shadow_variants;
-};
-
 // Generated per-scene shader-variant metadata: pipeline state from the
 // pinned shader-pipeline mapping and the reflected per-stage uniform
 // blocks, with reflected offsets for system members and gathers from the
@@ -1822,101 +1648,6 @@ struct ShaderVariantStageBlock {
     std::uint32_t float_size = 0;
     // {block float offset, value float offset, float count}
     std::vector<std::array<std::uint32_t, 3>> gather;
-};
-
-// The pin's own material._topology, defaulted to "triangle-list": a
-// material states the primitive its pipeline is built at, and the line
-// family is the one reached material that names a second one.
-enum class ShaderTopology : std::uint8_t {
-    triangle_list,
-    line_list,
-};
-
-enum class ShaderSamplerSampleType : std::uint8_t {
-    float_sample,
-    unfilterable_float,
-    depth,
-};
-
-enum class ShaderSamplerViewDimension : std::uint8_t {
-    texture_2d,
-    texture_2d_array,
-};
-
-struct ShaderSamplerShape {
-    ShaderSamplerSampleType sample_type =
-        ShaderSamplerSampleType::float_sample;
-    ShaderSamplerViewDimension view_dimension =
-        ShaderSamplerViewDimension::texture_2d;
-    bool comparison = false;
-    const char* sample_type_name = "float";
-    const char* view_dimension_name = "2d";
-};
-
-struct ShaderStorageBufferInfo {
-    const char* name = "";
-    const char* type = "";
-    bool vertex = false;
-    bool fragment = false;
-};
-
-struct ShaderUniformInfo {
-    const char* name;
-    const char* type;
-    std::uint32_t offset;
-    std::uint32_t count;
-    std::vector<float> defaults;
-};
-
-enum class NoDiscardGuardOp : std::uint8_t {
-    gt = 0,
-    ge = 1,
-    lt = 2,
-    le = 3,
-    ne = 4,
-    eq = 5,
-};
-
-enum class NoDiscardGuardSource : std::uint8_t {
-    uniform = 0,
-    storage_scalar = 1,
-    storage_all = 2,
-};
-
-struct NoDiscardGuard {
-    std::uint16_t byte_offset = 0;
-    std::uint8_t op = 0;
-    std::uint8_t clause = 0;
-    float value = 0.0f;
-    std::uint8_t source = 0;
-    std::uint8_t storage_slot = 0;
-};
-
-// A thin-instance variant whose vertex stage splits (shader-instance-stage.ts):
-// the instance cull pass also evaluates, once per instance, what the vertex
-// stage derives from the instance alone, drops an instance that stage would
-// collapse to a point, and writes the values per-vertex work reads as payload
-// records; <name>.staged.vert reads them back as instance-rate attributes.
-struct ShaderInstanceStageInfo {
-    // How many vec4 records one instance carries; zero for a variant that
-    // keeps its one vertex stage.
-    std::uint8_t payload_count = 0;
-    // Whether <name>.inst.comp copies the instances' colour records.
-    bool colors = false;
-    // The locations <name>.staged.vert declares: the variant's own, then
-    // one per payload record.
-    std::uint8_t attribute_count = 0;
-    std::array<std::uint8_t, 16> attribute_locations{};
-    // Where the instance stage's own resources sit in <name>.inst.comp:
-    // the vertex stage's uniform block, the payload records, then declared
-    // sampler n's texture at first_sampler_binding + 2n with its sampler one
-    // after, and declared storage buffer m at first_storage_binding + m.
-    std::uint32_t resource_group = 0;
-    std::uint32_t uniform_binding = 0;
-    std::uint32_t records_binding = 0;
-    std::uint32_t first_sampler_binding = 0;
-    std::uint32_t first_storage_binding = 0;
-    const char* compute_entry = "";
 };
 
 struct ShaderVariantInfo {
@@ -1957,6 +1688,8 @@ ${
         ? `    // How many trailing uniform_slots are source numbers lifted into
     // uniforms; the material's uniformDecls holds the slots before them.
     std::uint32_t lifted_uniforms = 0;
+    // The declared uniforms' defaultValue, by uniform_slots index.
+    std::vector<std::pair<std::uint32_t, ShaderUniformDefault>> uniform_defaults;
     // The material's attributes option, in its order.
     std::vector<const char*> attributes;
     std::string_view vertex_source;
@@ -1973,7 +1706,6 @@ ${
     bool has_no_discard_variant = false;
     std::uint8_t no_discard_guard_count = 0;
     std::array<NoDiscardGuard, 8> no_discard_guards{};
-    ShaderInstanceStageInfo instance_stage{};
 };
 
 constexpr std::uint32_t shader_variant_count() {
@@ -2002,202 +1734,14 @@ inline void require_shader_instance_layout(const RenderItem& item, const Engine&
 void require_shader_external_textures(const Engine& engine, const RenderPlan& plan);
 #endif
 
-struct PbrUniforms {
-    std::array<float, 4> light_direction{};
-    std::array<float, 4> light_color{};
-    std::array<float, 4> ground_color{};
-    std::array<float, 4> light_direction_2{};
-    std::array<float, 4> light_color_2{};
-    std::array<float, 4> ground_color_2{};
-    std::array<float, 4> camera_position{};
-    std::array<float, 4> camera_forward_near{};
-    std::array<float, 4> view_right{};
-    std::array<float, 4> view_up{};
-    std::array<float, 4> view_forward{};
-    std::array<float, 4> base_color_factor{};
-    std::array<float, 4> emissive_factor{};
-    std::array<float, 4> material_factors{};
-    std::array<float, 4> environment_factors{};
-    std::array<float, 4> material_options{};
-    std::array<float, 4> normal_options{};
-    std::array<float, 4> image_processing_options{};
-    std::array<std::array<float, 4>, 9> spherical_harmonics{};
-};
-
-${options.meshProfiles ? "void begin_scene_mesh_profile(Engine& engine, std::uint32_t profile);\n" : ""}\
-RenderPlan build_render_plan(const Scene& scene, const Engine& engine);
-RenderFeatures build_render_features(
-    const Scene& scene,
-    const Engine& engine);
-RenderDrawLists build_render_draw_lists(
-    std::span<const RenderItem> items,
-    const Engine& engine);
-RenderDrawLists build_render_task_draw_lists(
-    const RenderPlan& plan,
-    const Engine& engine,
-    const FrameTaskRecord& task);
-struct CameraBasis {
-    Vec3 eye;
-    Vec3 forward;
-    Vec3 right;
-    Vec3 up;
-};
-CameraBasis camera_basis(const CameraRecord& camera);
-/** The transparent list's per-frame refresh: its visible candidates, sorted
- *  back to front under the pass camera (\`sortTransparentBindings\`), which
- *  a camera-less pass skips as the pin's own early return does. */
-void sort_transparent_draws(
-    RenderDrawList& transparent,
-    const Engine& engine,
-    const CameraRecord* camera);
-RenderItem bind_render_item(
-    RenderItem item,
-    const Engine& engine,
-    MaterialHandle material);
-RenderPipelineKind render_pipeline_kind(const RenderItem& item);
-// The aspect ratio is a JavaScript number in
-// src/camera/camera.ts getEffectiveAspectRatio, and the pinned
-// projection writer divides by it before its single float32 store.
-/** The render-target ratio a camera's viewport scales, which is the ratio
- *  every projection below is built at. A camera with no viewport takes the
- *  pin's own literal 1 and reads exactly as it did. */
-double effective_aspect_ratio(
-    const CameraRecord& camera,
-    double target_width,
-    double target_height);
 ${lowerShaderSystemDependencyConstants(this.context)}
 ${lowerShaderSystemMatrixRouting(this.context)}
 ${lowerShaderSystemCache(this.context)}
 ${lowerShaderBindingUpdate(this.context)}
 ${lowerThinInstanceBindingUpdate(this.context)}
-/** The pixel rectangle a scene pass sets its viewport and scissor to. */
-PixelViewport resolve_camera_viewport(
-    const CameraRecord& camera,
-    double target_width,
-    double target_height);
-/** The perspective projection alone, which the splat stage reads beside the
- *  view and the skybox builds its own view-projection from. */
-std::array<float, 16> build_projection(
-    const CameraRecord& camera,
-    double aspect);
-/** The projection the scene's own view-projection is built from -- the same
- *  arm, so a shader material declaring the projection system uniform reads
- *  the factor of that product rather than a second answer to it. */
-std::array<float, 16> build_scene_projection(
-    const CameraRecord& camera,
-    double aspect);
-std::array<float, 16> build_view_projection(
-    const CameraRecord& camera,
-    double aspect);
-// The pin's scene.view, from the camera's own world matrix. Declared because
-// the pinned PBR variants read it out of the scene block a PAL fills, where the
-// transcribed fragment never needed it.
-std::array<float, 16> build_view_matrix(
-    const std::array<CameraMatrixScalar, 16>& camera_world);
-std::array<float, 16> build_camera_view_matrix(const CameraRecord& camera);
 ${lowerShaderSystemWriter(this.context)}
 ${lowerShaderSystemBlockFinish(this.context)}js::F32Array get_camera_view_matrix(const CameraRecord& camera);
-js::F32Array get_camera_projection_matrix(const CameraRecord& camera, double aspectRatio);
-js::F32Array get_camera_view_projection_matrix(const CameraRecord& camera, double aspectRatio);
-// One mesh's local matrix, from the pin's own composeTrsLocalMatrix: the
-// always-emitted pinned_world_transform.hpp composition (trs_matrix) over
-// the mesh record, kept as a plain function so a fixture can stand in for
-// it.
-std::array<float, 16> mesh_local_matrix(const MeshRecord& mesh);
-// One mesh's \`worldMatrix\`: its own composition under its parent chain.
-//
-// world-matrix-state.ts resolves a node's world as parent.worldMatrix
-// times local, recursively. A mesh's parent is a mesh, a transform node or
-// the node world its loader recorded (\`parent_world\`, the imported root's
-// live edit on its left); a factory mesh with none is its own local matrix.
-std::array<float, 16> mesh_world_matrix(
-    const Engine& engine,
-    const MeshRecord& mesh);
-// The same world at the composition's own double width, for a consumer
-// that subtracts an eye before narrowing.
-std::array<double, 16> mesh_world_matrix_f64(
-    const Engine& engine,
-    const MeshRecord& mesh);
-// The corresponding world matrix for the parent kind setParent accepts.
-std::array<float, 16> transform_node_world(
-    const Engine& engine,
-    TransformNodeHandle node);
-
-${
-    options.mirroredMeshes
-        ? `// The mirrored-mesh watcher, run once per frame on an opted-in scene.
-//
-// std-mirrored-support.ts compares each mesh's live world determinant
-// against the sign its renderable was built at and enqueues a material
-// swap when the sign flips, because frontFace is baked into the pipeline
-// object. Returns whether any mesh flipped, which is this port's
-// equivalent of that queue: the caller rebuilds the render plan, which is
-// where a pipeline is chosen.
-bool refresh_mirrored_meshes(Scene& scene, Engine& engine);`
-        : ""
-}\
-${
-    options.floatingOrigin
-        ? `// A mesh's world matrix, eye-relative: the camera's world translation is
-// subtracted from the double composition before the single float store,
-// the precision-recovery trick of pack-mat4-with-offset.ts.
-std::array<float, 16> mesh_world_eye_relative(
-    const Engine& engine,
-    const MeshRecord& mesh,
-    Vec3d eye);`
-        : ""
-}\
-${options.gpuInstancing ? pinnedInstanceAttributesCpp(this.context) : ""}\
-${
-    options.picking
-        ? `// src/picking/gpu-picker.ts: the picker walks the scene's meshes and
-// takes the ones whose pickable flag is not false. One definition, because
-// both backends' pick passes ask it, and because the pin's own predicate has
-// arms this port has not reached yet -- a supplied pickFilter, and
-// picking-ignore.ts's PickIgnore set -- which belong beside this one rather
-// than in two hand-written guards.
-//
-// It reads the RECORD, not the render item: upstream re-walks scene.meshes on
-// every pickAsync, so a flag written after the last membership change still
-// reaches the next pick. A copy taken when the plan was built would freeze it.
-bool pick_candidate(const MeshRecord& mesh);
-`
-        : ""
-}// scene-node.ts visible: undefined or true draws, false skips. One
-// definition, because the draw-list seam and both backends' depth-only task
-// path ask it -- that path consumes no draw list, so it cannot inherit the
-// seam's answer. The seam re-runs on the visibility epoch (setMeshVisible's
-// bump), which is what makes an epoch write land the same frame while a
-// bare field write waits for the next rebuild.
-bool mesh_draws(const MeshRecord& mesh);
-bool render_item_material_draws(const RenderItem& item, const Engine& engine);
-bool render_item_draws_now(const RenderItem& item, const Engine& engine);
-// src/render/mesh-light-selection.ts lightAffectsMesh: a light applies to the meshes its
-// includedOnlyMeshIds names, or to every mesh its excludedMeshIds does
-// not. One definition, because both the Standard slot writer and the pinned
-// per-draw mesh block need the same per-mesh light set.
-bool light_affects_mesh(
-    const LightRecord& light,
-    MeshHandle mesh);
-// src/render/mesh-light-selection.ts writeMeshLightSelection's walk: how many
-// of the scene's lights affect a mesh, and the pin's type of the last one --
-// the single light when only one does. The PBR variant key and the group
-// widening's light paths walk it alike.
-struct MeshLightSelection {
-    std::uint32_t count = 0;
-    std::string_view single_type;
-};
-MeshLightSelection mesh_light_selection(
-    const Engine& engine,
-    const Scene& scene,
-    MeshHandle mesh);
-PbrUniforms build_pbr_uniforms(
-    const Scene& scene,
-    const Engine& engine,
-    const CameraRecord& camera,
-    const RenderItem& item);
-
-} // namespace bbl::upstream
+${options.gpuInstancing ? pinnedInstanceAttributesCpp(this.context) : ""}} // namespace bbl::upstream
 `;
     }
 
@@ -2212,7 +1756,6 @@ PbrUniforms build_pbr_uniforms(
             orthographicCamera?: boolean;
             publicCameraMatrices?: boolean;
             gpuInstancing?: boolean;
-            environmentRotation?: boolean;
             floatingOrigin?: boolean;
             picking?: boolean;
             mirroredMeshes?: boolean;
@@ -2226,6 +1769,8 @@ PbrUniforms build_pbr_uniforms(
             transformNodes?: boolean;
             /** The scene composed a node-material geometry-output view. */
             nodeGeometryViews?: boolean;
+            /** The scene composed node materials. */
+            nodeMaterials?: boolean;
         },
         inputs: {
             viewMatrixBody: string;
@@ -2237,7 +1782,6 @@ PbrUniforms build_pbr_uniforms(
             drawListRules: PinnedDrawListRules;
             shaderVariantCount: number;
             shaderTables: string;
-            secondAnalyticLightFill: string;
             perspectiveWriter: string;
             orthoWriter: string;
             cameraViewport: string;
@@ -2249,7 +1793,6 @@ PbrUniforms build_pbr_uniforms(
             drawListRules,
             shaderVariantCount,
             shaderTables,
-            secondAnalyticLightFill,
             perspectiveWriter,
             orthoWriter,
             cameraViewport,
@@ -2262,6 +1805,7 @@ PbrUniforms build_pbr_uniforms(
         )}
 #include <bblite/upstream/renderer_plan.hpp>
 #include <bblite/js_data.hpp>
+#include <bblite/units/renderer_plan.hpp>
 #include <bblite/upstream/pinned_matrix.hpp>
 #include <bblite/upstream/pinned_world_transform.hpp>
 #include <bblite/upstream/camera_math.hpp>
@@ -2289,6 +1833,7 @@ ${options.gpuInstancing ? "#include <bblite/upstream/pinned_mesh_features.hpp>\n
 ${options.publicCameraMatrices ? lowerCameraMatrixCaches(this.context, options.orthographicCamera === true) : ""}
 ${options.gpuInstancing ? `namespace bbl {\n${lowerThinInstanceBindingCreation(this.context)}\n}\n` : ""}
 namespace bbl::upstream {
+using namespace renderer_plan_detail;
 
 // src/camera/camera.ts getViewMatrix: the rotation is the transpose of
 // the world matrix's basis and the translation is that basis applied to
@@ -2346,81 +1891,6 @@ ${lowerRenderBucket(this.context, options)}
 
 namespace {
 
-RenderPipelineArm render_pipeline_arm(const RenderItem& item) {
-    const bool transparent =
-        item.bucket == RenderBucket::alpha_blend;
-    const bool double_sided =
-        item.cull_mode == RenderCullMode::none;
-    switch (item.material_kind) {
-        case RenderMaterialKind::pbr:
-            // buildPrimitiveState resolves the whole fixed-function
-            // state from the topology index alone, so for a non-triangle
-            // primitive the material's cull mode does not reach the
-            // pipeline: points and lines have no faces to cull.
-            switch (item.topology) {
-                case MeshTopology::points:
-                    return transparent
-                        ? RenderPipelineArm::pbr_transparent_points
-                        : RenderPipelineArm::pbr_opaque_points;
-                case MeshTopology::lines:
-                    return transparent
-                        ? RenderPipelineArm::pbr_transparent_lines
-                        : RenderPipelineArm::pbr_opaque_lines;
-                case MeshTopology::line_strip:
-                    return transparent
-                        ? RenderPipelineArm::pbr_transparent_line_strip
-                        : RenderPipelineArm::pbr_opaque_line_strip;
-                case MeshTopology::triangles:
-                    break;
-            }
-            if (transparent) {
-                return double_sided
-                    ? RenderPipelineArm::pbr_transparent_none
-                    : RenderPipelineArm::pbr_transparent_back;
-            }
-            return double_sided
-                ? RenderPipelineArm::pbr_opaque_none
-                : RenderPipelineArm::pbr_opaque_back;
-        case RenderMaterialKind::standard:
-            if (transparent) {
-                return double_sided
-                    ? RenderPipelineArm::standard_transparent_none
-                    : RenderPipelineArm::standard_transparent_back;
-            }
-            return double_sided
-                ? RenderPipelineArm::standard_opaque_none
-                : RenderPipelineArm::standard_opaque_back;
-        case RenderMaterialKind::shader:
-            return item.alpha_to_coverage
-                ? RenderPipelineArm::shader_a2c
-                : RenderPipelineArm::shader;
-        // A node graph's blend state is its own. parseNodeMaterialFromSnippet
-        // stores the graph-derived alpha-combine mode on the material, so the
-        // ordinary bucket axis selects the matching fixed-function arm.
-        case RenderMaterialKind::node:
-            if (transparent) {
-                return double_sided
-                    ? RenderPipelineArm::node_transparent_none
-                    : RenderPipelineArm::node_transparent_back;
-            }
-            return double_sided
-                ? RenderPipelineArm::node_opaque_none
-                : RenderPipelineArm::node_opaque_back;
-    }
-    return RenderPipelineArm::pbr_opaque_back;
-}
-
-} // namespace
-
-RenderPipelineKind render_pipeline_kind(const RenderItem& item) {
-    return RenderPipelineKind{
-        render_pipeline_arm(item),
-        render_pipeline_clockwise(item.material_kind, item.reverse_winding),
-    };
-}
-
-namespace {
-
 void append_draw(
     RenderDrawLists& result,
     std::uint32_t item_index,
@@ -2457,20 +1927,6 @@ ${options.shaderPrograms?.some(checksInstanceLayout) ? "    require_shader_insta
     list.commands.push_back(command);
 }
 
-// pin-adopted(opaque-order): buildBindings orders the opaque and direct
-// buckets by renderable.order and the pass draws the direct one after the
-// opaque bundle. Equal defaults preserve the source _renderables walk
-// through stable_sort; an explicit Mesh.renderOrder moves only the draws the
-// source asked it to move.
-void order_draw_lists(RenderDrawLists& lists) {
-    const auto before = [](const RenderDrawCommand& left, const RenderDrawCommand& right) {
-            if (left.item.direct != right.item.direct) return right.item.direct;
-            return left.item.order < right.item.order;
-        };
-    std::stable_sort(lists.opaque.commands.begin(), lists.opaque.commands.end(), before);
-    std::stable_sort(lists.opaque.binding_updates.begin(), lists.opaque.binding_updates.end(), before);
-}
-
 double default_render_order(const RenderItem& item) {
     if (
         item.bucket != RenderBucket::alpha_blend &&
@@ -2483,45 +1939,6 @@ double default_render_order(const RenderItem& item) {
 }
 
 } // namespace
-
-void include_material_features(
-    RenderFeatures& features,
-    const Engine& engine,
-    MaterialHandle handle,
-    bool shadow_pass = false) {
-    if (handle.value >= engine.materials.size()) return;
-    const MaterialRecord& material = ${recordAt("engine.materials", "handle")};
-    features.standard_material |= material.standard_material;
-    features.no_color_material |= material.no_color && !shadow_pass;
-    features.shader_material |= material.shader_material;
-    features.node_material |= material.node_material;
-    if (shadow_pass && material.shader_material) {
-        features.shader_shadow_variants.at(material.shader_variant) = true;
-    }
-}
-
-RenderFeatures build_render_features(
-    const Scene& scene,
-    const Engine& engine) {
-    RenderFeatures result;
-    result.shader_shadow_variants.resize(shader_variant_count());
-    for (const MeshHandle handle : scene.meshes) {
-        if (handle.value < engine.meshes.size()) {
-            include_material_features(
-                result,
-                engine,
-                ${recordAt("engine.meshes", "handle")}.material);
-        }
-    }
-    for (const FrameTaskRecord& task : engine.frame_tasks) {
-        for (const RenderTaskMesh& entry : task.render_meshes) {
-            include_material_features(
-                result, engine, render_task_mesh_material(engine, entry),
-                task.render.shadow_generator.value != invalid_handle);
-        }
-    }
-    return result;
-}
 
 const ShaderVariantInfo& shader_variant_info(std::uint32_t variant) {
 ${shaderTables}
@@ -2653,35 +2070,6 @@ ${shaderVariantCount || options.gpuInstancing ? "    publish_render_task_shader_
     return result;
 }
 
-// The view basis every camera-facing computation starts from: the eye the
-// pinned ArcRotate formula puts the camera at, and the orthonormal frame
-// looking at its target. Written once because a camera feature that
-// changes it -- an orthographic volume, a different up axis -- has to
-// change it everywhere at once.
-// The eye is read out of the pinned camera world matrix (src/camera/camera.ts
-// getCameraPosition reads column 3), and the frame out of the pinned view
-// matrix: whatever the handedness, its rows are the world directions of
-// the view space every shader sees (+X right, +Y up, +Z forward), so these
-// are the same float32 values every pinned consumer sees.
-CameraBasis camera_basis(const CameraRecord& camera) {
-    const std::array<CameraMatrixScalar, 16> world =
-        camera_world_matrix(camera);
-    const std::array<float, 16> view = build_view_matrix(world);
-    const auto row = [&](std::size_t index) {
-        return Vec3{view[index], view[4 + index], view[8 + index]};
-    };
-    return CameraBasis{
-        Vec3{
-            static_cast<float>(world[12]),
-            static_cast<float>(world[13]),
-            static_cast<float>(world[14]),
-        },
-        row(2),
-        row(0),
-        row(1),
-    };
-}
-
 void sort_transparent_draws(
     RenderDrawList& transparent,
     const Engine& engine,
@@ -2746,7 +2134,6 @@ void sort_transparent_draws(
         });
 }
 
-${options.meshProfiles ? meshProfileBeginCpp : ""}\
 
 RenderPlan build_render_plan(const Scene& scene, const Engine& engine) {
     RenderPlan result;
@@ -2787,6 +2174,7 @@ ${options.meshOpacity ? "        item.mesh_feature_extra = pinned_mesh_feature_e
             if (result.items.size() == previous_size) continue;
             auto& item = result.items.back();
             item.source_identity = output->identity;
+${options.nodeMaterials ? "            item.environment_identity = output->environment ? output->environment->identity : 0;\n" : ""}\
 ${options.gpuInstancing ? "            item.thin_binding = output->thin_binding;" : ""}
 ${
     options.publicCameraMatrices
@@ -2925,32 +2313,6 @@ ${
 }
 }
 
-// Internal matrix consumers read the same cached storage as the public getter.
-std::array<float, 16> transform_node_world(
-    const Engine& engine,
-    TransformNodeHandle node) {
-    if (node.value >= engine.transform_nodes.size()) {
-        return std::array<float, 16>{
-            1.0f, 0.0f, 0.0f, 0.0f,
-            0.0f, 1.0f, 0.0f, 0.0f,
-            0.0f, 0.0f, 1.0f, 0.0f,
-            0.0f, 0.0f, 0.0f, 1.0f};
-    }
-    const auto view = transform_node_world_view(engine, node);
-    std::array<float, 16> result{};
-    std::copy_n(view.begin(), 16, result.begin());
-    return result;
-}
-
-// The root a record composes under when no mesh or transform node parents
-// it: the node world a loader recorded, with the imported root's live edit
-// on its left, or nothing at all for a factory mesh.
-std::optional<std::array<float, 16>> mesh_root_world(const MeshRecord& mesh) {
-    if (outer_transform_is_identity(mesh)) return mesh.parent_world;
-    const std::array<float, 16> outer = outer_transform_matrix(mesh);
-    return mesh.parent_world ? matrix_product(outer, *mesh.parent_world) : outer;
-}
-
 std::array<float, 16> mesh_world_matrix(
     const Engine& engine,
     const MeshRecord& mesh) {
@@ -2986,339 +2348,13 @@ std::array<float, 16> mesh_world_matrix(
     return root ? matrix_product(*root, local) : local;
 }
 
-${
-    options.mirroredMeshes
-        ? `bool refresh_mirrored_meshes(Scene& scene, Engine& engine) {
-    bool flipped = false;
-    for (const MeshHandle handle : scene.meshes) {
-        if (handle.value >= engine.meshes.size()) continue;
-        MeshRecord& mesh = ${recordAt("engine.meshes", "handle")};
-        // The pin compares the live determinant to its authored sign. A
-        // loader reconciled its indices and front face against the world it
-        // loaded, and recorded the baseline that world's handedness XORs
-        // back to that state, so an imported mesh keeps its winding and a
-        // procedural one still flips.
-        const bool transform_mirrored =
-            pinned_mat4_determinant3(mesh_world_matrix(engine, mesh)) < 0.0;
-        const bool clockwise_front_face =
-            mesh.authored_clockwise_front_face != transform_mirrored;
-        if (
-            mesh.mirrored_seen &&
-            mesh.clockwise_front_face == clockwise_front_face) {
-            continue;
-        }
-        // The winding itself is not the watcher's: the pin's mesh-feature
-        // hook sets it from the live determinant every time a renderable
-        // composes, so a mesh mirrored BEFORE its renderable was built
-        // carries it from the first frame. What the watcher adds is the
-        // rebuild, and only a mesh it has already seen can have flipped.
-        const bool seen = mesh.mirrored_seen;
-        mesh.clockwise_front_face = clockwise_front_face;
-        mesh.mirrored_seen = true;
-        if (seen) flipped = true;
-    }
-    return flipped;
-}
-`
-        : ""
-}std::array<float, 16> mesh_local_matrix(const MeshRecord& mesh) {
-    return trs_matrix(mesh);
-}
-
-// The same world at the composition's own double width: the record's TRS in
-// double under its loaded parent world, the imported root's outer transform
-// on the left through the pinned writer's F64 arm. A mesh under a mesh or a
-// transform node reads the stored f32 chain. Shadow fitting and
-// floating-origin packing share it, and both subtract an eye from the result
-// before narrowing.
-std::array<double, 16> mesh_world_matrix_f64(
-    const Engine& engine,
-    const MeshRecord& mesh) {
-    std::array<double, 16> world{};
-    if (
-        mesh.parent.value < engine.meshes.size() ||
-        mesh.transform_parent.value < engine.transform_nodes.size() ||
-        mesh.provider_world) {
-        const std::array<float, 16> parented = mesh_world_matrix(engine, mesh);
-        std::copy(parented.begin(), parented.end(), world.begin());
-        return world;
-    }
-    const std::array<double, 16> local = trs_local_matrix(mesh);
-    if (!mesh.parent_world) return outer_transform_product(mesh, local);
-    std::array<double, 16> root{};
-    std::copy(mesh.parent_world->begin(), mesh.parent_world->end(), root.begin());
-    root = outer_transform_product(mesh, root);
-    mat4_multiply_into_f64(world, 0, root, 0, local, 0);
-    return world;
-}
-
-${
-    options.floatingOrigin
-        ? `// The eye-relative world of one mesh, declared above.
-//
-// packMat4IntoF32WithOffset over the double composition: the offset is the
-// active camera's world translation, taken off the same matrix the view
-// transpose reads, and large - large = small runs at full double width
-// before the single float store rounds the small remainder.
-std::array<float, 16> mesh_world_eye_relative(
-    const Engine& engine,
-    const MeshRecord& mesh,
-    Vec3d eye) {
-    std::array<double, 16> world = mesh_world_matrix_f64(engine, mesh);
-    world[12] -= eye.x;
-    world[13] -= eye.y;
-    world[14] -= eye.z;
-    return narrow_mat4(world);
-}
-
-`
-        : ""
-}\
-${
-    options.picking
-        ? `// src/picking/gpu-picker.ts: mesh.pickable !== false, where an
-// unwritten flag is pickable -- which the record's flag projects.
-bool pick_candidate(const MeshRecord& mesh) {
-    return mesh.pickable;
-}
-
-`
-        : ""
-}// scene-node.ts visible, written by scene code and materialized per mesh by
-// the KHR_node_visibility loader and the animation pointer, exactly as the
-    // pinned setSubtreeVisible materializes it per node. Instance count belongs
-    // to draw encoding; zero-count bindings still synchronize before visibility.
-    bool mesh_draws(const MeshRecord& mesh) {
-        return mesh.visible;
-    }
-
-bool render_item_material_draws(const RenderItem& item, const Engine& engine) {
-    return !item.material_guard || item.material_guard(${recordAt("engine.meshes", "item.mesh")}.material, item.material, item.material_override);
-}
-
-bool render_item_draws_now(const RenderItem& item, const Engine& engine) {
-    if (!item.material_guard || item.material_override) return true;
-    // Ordinary opaque commands replay the source bundle. Direct and transparent
-    // bindings evaluate their captured-material guard on every source draw.
-    const auto& mesh = ${recordAt("engine.meshes", "item.mesh")};
-    return (item.bucket != RenderBucket::alpha_blend && !item.transmissive &&
-        !(mesh.thin_instances && mesh.thin_instances->gpu_culling_enabled)) || render_item_material_draws(item, engine);
-}
-
-// src/render/mesh-light-selection.ts lightAffectsMesh.
-bool light_affects_mesh(
-    const LightRecord& light,
-    MeshHandle mesh) {
-    if (light.included_meshes.empty()) {
-        return std::find(
-                   light.excluded_meshes.begin(),
-                   light.excluded_meshes.end(),
-                   mesh) == light.excluded_meshes.end();
-    }
-    return std::find(
-               light.included_meshes.begin(),
-               light.included_meshes.end(),
-               mesh) != light.included_meshes.end();
-}
-
-// src/render/mesh-light-selection.ts writeMeshLightSelection's walk.
-MeshLightSelection mesh_light_selection(
-    const Engine& engine,
-    const Scene& scene,
-    MeshHandle mesh) {
-    MeshLightSelection selection;
-    for (const LightHandle handle : scene.lights) {
-        const LightRecord* light = handle_find(engine.lights, handle);
-        if (!light || !light_affects_mesh(*light, mesh)) continue;
-        ++selection.count;
-        selection.single_type = pinned_light_type(light->kind);
-    }
-    return selection;
-}
-
-PbrUniforms build_pbr_uniforms(
-    const Scene& scene,
-    const Engine& engine,
-    const CameraRecord& camera,
-    const RenderItem& item) {
-    PbrUniforms result;
-    result.light_direction[1] = 1.0f;
-    // Analytic light kinds encode in light_direction.w: 0 hemispheric,
-    // 1 point, 2 directional (src/material/pbr/fragments/
-    // singlelight-directional-wgsl.ts drives the directional block).
-    const auto write_pbr_light =
-        [&engine](
-            const LightHandle handle,
-            std::array<float, 4>& light_direction,
-            std::array<float, 4>& light_color,
-            std::array<float, 4>& ground_color) {
-        if (handle.value >= engine.lights.size()) {
-            return;
-        }
-        const LightRecord& light = ${recordAt("engine.lights", "handle")};
-        const auto light_world = light_world_matrix(light);
-        std::array<float, 3> world_direction{};
-${new LightLowerer(this.context).lowerDirectionBody("world_direction", "0", "light_world", "light.direction")}
-        const Vec3 direction{world_direction[0], world_direction[1], world_direction[2]};
-        // The kind tag this struct encodes -- 0 hemispheric, 1 point,
-        // 2 directional -- is the retired transcribed fragment's own, and it
-        // has no spot: that fragment is gone and every PBR draw now binds the
-        // pin's own lights block, which the capture dumps beside this one
-        // with the cone in it. So a spot writes its direction and colour,
-        // which this layout CAN say, and tags itself -1, which is no kind at
-        // all rather than a neighbour's.
-        light_direction =
-            light.kind == LightKind::point
-                ? std::array<float, 4>{
-                      light_world[12],
-                      light_world[13],
-                      light_world[14],
-                      1.0f,
-                  }
-                : std::array<float, 4>{
-                      direction.x,
-                      direction.y,
-                      direction.z,
-                      light.kind == LightKind::directional
-                          ? 2.0f
-                          : light.kind == LightKind::spot
-                              ? -1.0f
-                              : 0.0f,
-                  };
-        light_color = {
-            static_cast<float>(light.diffuse_color.r),
-            static_cast<float>(light.diffuse_color.g),
-            static_cast<float>(light.diffuse_color.b),
-            static_cast<float>(light.intensity),
-        };
-        ground_color = {
-            light.ground_color.r,
-            light.ground_color.g,
-            light.ground_color.b,
-            light.kind == LightKind::point ? light.range : 0.0f,
-        };
-    };
-    if (!scene.lights.empty()) {
-        write_pbr_light(
-            scene.lights.front(),
-            result.light_direction,
-            result.light_color,
-            result.ground_color);
-    }
-${secondAnalyticLightFill}    const CameraBasis basis = camera_basis(camera);
-    const Vec3& eye = basis.eye;
-    const Vec3& forward = basis.forward;
-    const Vec3& right = basis.right;
-    const Vec3& up = basis.up;
-    result.camera_position = {
-        eye.x,
-        eye.y,
-        eye.z,
-        static_cast<float>(camera.far_plane),
-    };
-    result.camera_forward_near = {
-        forward.x,
-        forward.y,
-        forward.z,
-        static_cast<float>(camera.near_plane),
-    };
-    result.view_right = {right.x, right.y, right.z, 0.0f};
-    result.view_up = {up.x, up.y, up.z, 0.0f};
-    result.view_forward = {forward.x, forward.y, forward.z, 0.0f};
-    result.base_color_factor = {1.0f, 1.0f, 1.0f, 1.0f};
-    result.material_factors = {
-        1.0f,
-        1.0f,
-        0.0f,
-        scene.environment.has_irradiance ? 1.0f : 0.0f,
-    };
-    result.environment_factors = {
-        scene.environment.exposure,
-        scene.environment.contrast,
-        scene.environment.lod_generation_scale,
-        scene.environment.tone_mapping_enabled ? 1.0f : 0.0f,
-    };
-    result.image_processing_options[0] =
-        scene.transmission_enabled ? 1.0f : 0.0f;
-${
-    options.environmentRotation
-        ? `    result.image_processing_options[1] =
-        scene.environment.rotation_y;
-`
-        : ""
-}\
-    if (item.material.value < engine.materials.size()) {
-        const MaterialRecord& material = ${recordAt("engine.materials", "item.material")};
-        result.base_color_factor = {
-            material.base_color_factor.r,
-            material.base_color_factor.g,
-            material.base_color_factor.b,
-            material.base_color_factor.a,
-        };
-        result.emissive_factor = {
-            material.emissive_factor.r,
-            material.emissive_factor.g,
-            material.emissive_factor.b,
-            material.specular_aa ? 1.0f : 0.0f,
-        };
-        result.material_factors[0] = material.metallic_factor;
-        result.material_factors[1] = material.roughness_factor;
-        result.material_factors[2] = material.has_occlusion_texture
-            ? material.occlusion_strength
-            : 0.0f;
-        result.material_factors[3] =
-            scene.environment.has_irradiance
-                ? material.environment_intensity
-                : 0.0f;
-        result.light_color[3] *= material.direct_intensity;
-        // The pinned extra-light terms multiply material.directIntensity
-        // explicitly (src/material/pbr/fragments/multilight-wgsl.ts), so
-        // the second analytic slot folds it into its intensity scalar
-        // exactly like the primary slot.
-        result.light_color_2[3] *= material.direct_intensity;
-        result.material_options[2] = material.unlit ? 1.0f : 0.0f;
-        result.material_options[3] = material.double_sided ? 1.0f : 0.0f;
-        result.normal_options[1] =
-            material.normal_texture.bytes.empty() ? 0.0f : 1.0f;
-        const float dielectric_ratio =
-            (material.index_of_refraction - 1.0f) /
-            (material.index_of_refraction + 1.0f);
-        result.normal_options[2] =
-            material.has_ior
-                ? dielectric_ratio * dielectric_ratio
-                : material.reflectance;
-        result.normal_options[3] = material.normal_texture_scale;
-        if (
-            item.geometry < engine.geometries.size() &&
-            !engine.geometries[item.geometry].has_tangents &&
-            !material.normal_texture.bytes.empty()) {
-            result.normal_options[0] = 1.0f;
-        }
-        result.material_options[0] =
-            material.alpha_mode == MaterialAlphaMode::blend
-                ? 2.0f
-                : material.alpha_mode == MaterialAlphaMode::mask
-                    ? 1.0f
-                    : 0.0f;
-        result.material_options[1] = material.alpha_cutoff;
-    }
-    for (std::size_t index = 0; index < scene.environment.spherical_harmonics.size(); ++index) {
-        result.spherical_harmonics[index] = {
-            scene.environment.spherical_harmonics[index].r,
-            scene.environment.spherical_harmonics[index].g,
-            scene.environment.spherical_harmonics[index].b,
-            0.0f,
-        };
-    }
-    return result;
-}
-
 } // namespace bbl::upstream
 
 namespace bbl {
 ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.context) : "void initialize_shader_packet_camera_cache(const Scene&, const MaterialRecord&) {}"}
 } // namespace bbl
-`;
+#include <bblite/detail/renderer_plan_impl.inl>
+${options.floatingOrigin ? "#include <bblite/detail/renderer_plan_eye_relative_impl.inl>\n" : ""}`;
     }
 
     public lowerShaders(
@@ -3332,8 +2368,6 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
             gpuDeformation?: boolean;
             morphStorage?: boolean;
             gpuInstancing?: boolean;
-            /** The scene reaches `mesh:thin-instance-gpu-culling`: its cull runs the instance stages. */
-            thinInstanceGpuCulling?: boolean;
         } = {
             transmission: true,
             shaderPrograms: [],
@@ -3399,10 +2433,6 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
                 },
             );
         }
-        const sceneUniformsWgsl =
-            options.shaderPrograms.length > 0
-                ? this.compiledSceneUniformsWgsl()
-                : "";
         for (const source of options.shaderPrograms) {
             if (source.drawReachable === false) continue;
             const name = source.name;
@@ -3432,76 +2462,23 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
                     attribute?.kind === "builtin" &&
                     attribute.value === "position",
             );
-            // The prelude's `defines` lines come from the pin's own
-            // builder; everything else in it this port re-addresses.
-            const defineText = pinnedShaderDefineText(
-                this.context,
-                source.defines ?? [],
-            );
-            const instanceStage = options.thinInstanceGpuCulling
-                ? this.instanceStage(source)
-                : undefined;
             result.push(
-                {
-                    output: `upstream/shaders/${name}.vert.wgsl`,
-                    data:
-                        `// ${this.context.provenance(shaderPipelineModule, "buildShaderPrelude")}\n` +
-                        composeStandaloneWgsl(
-                            source,
-                            sceneUniformsWgsl,
-                            "vertex",
-                            defineText,
-                        ),
-                },
-                {
-                    output: `upstream/shaders/${name}.frag.wgsl`,
-                    data:
-                        `// ${this.context.provenance(shaderPipelineModule, "buildShaderPrelude")}\n` +
-                        composeStandaloneWgsl(
-                            source,
-                            sceneUniformsWgsl,
-                            "fragment",
-                            defineText,
-                        ),
-                },
                 {
                     output: `upstream/shaders/${name}.vert.native.wgsl`,
                     positionFirst,
-                    data: emitNativeWgslProgram(program, "vertex", defineText),
+                    data: emitNativeWgslProgram(program, "vertex"),
                 },
                 {
                     output: `upstream/shaders/${name}.frag.native.wgsl`,
                     positionFirst,
-                    data: emitNativeWgslProgram(
-                        program,
-                        "fragment",
-                        defineText,
-                    ),
+                    data: emitNativeWgslProgram(program, "fragment"),
                 },
                 ...(noDiscard
                     ? [
                           {
                               output: `upstream/shaders/${name}.nodiscard.frag.native.wgsl`,
                               positionFirst,
-                              data: emitNativeNoDiscardFragment(
-                                  noDiscard,
-                                  defineText,
-                              ),
-                          },
-                      ]
-                    : []),
-                ...(instanceStage
-                    ? [
-                          {
-                              output: `upstream/shaders/${name}.staged.vert.native.wgsl`,
-                              positionFirst,
-                              data: instanceStage.vertex,
-                          },
-                          {
-                              output: `upstream/shaders/${name}.inst.comp.native.wgsl`,
-                              family: "compute" as const,
-                              entryPoint: instanceStage.computeEntryPoint,
-                              data: `// ${this.context.provenance(thinInstanceCullModule, "prepareTiCull")}\n${instanceStage.compute}`,
+                              data: emitNativeNoDiscardFragment(noDiscard),
                           },
                       ]
                     : []),
@@ -3522,8 +2499,6 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
      *   `loadDdsCube` uploads.
      * - Both PALs copy scene colour before the first transmissive draw, the
      *   grab `executePassWithTransmission` performs.
-     * - The custom-shader composer re-addresses the pin's prelude bindings
-     *   and splices the scene-uniform block the pin imports.
      */
     private assertPinnedRestatedContracts(options: {
         shaderPrograms: CompiledShaderProgram[];
@@ -3630,38 +2605,6 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
                 transmissionPass.declaration,
                 "Expected executePassWithTransmission to grab scene colour before a transmissive draw.",
             );
-        }
-        if (options.shaderPrograms.length === 0) return;
-        const { declaration: preludeDecl } = this.context.functionDeclaration(
-            shaderPipelineModule,
-            "buildShaderPrelude",
-        );
-        const preludeText = preludeDecl.getText(preludeDecl.getSourceFile());
-        for (const marker of [
-            packagedWgsl`@group(1) @binding(0) var<uniform> shaderSystem`,
-            packagedWgsl`@group(1) @binding(1) var<uniform> shaderUniforms`,
-            // The template's own placeholders, kept as above.
-            packagedWgsl`@location(\${i}) \${attr}: \${vbSupport?._wgslType(material, attr) ?? _attributeInfo(attr)._type}`,
-        ]) {
-            if (!preludeText.includes(marker)) {
-                throw new Error(
-                    `Pinned custom shader composition changed: ${marker}.`,
-                );
-            }
-        }
-        const sceneUniformsFile = this.context.sourceFile(
-            sceneUniformsSourceModule,
-        );
-        const hasSceneUniformsImport = sceneUniformsFile.statements.some(
-            (statement) =>
-                ts.isImportDeclaration(statement) &&
-                statement.importClause?.name?.text === "sceneUniformsWgsl" &&
-                ts.isStringLiteral(statement.moduleSpecifier) &&
-                statement.moduleSpecifier.text ===
-                    "../../shaders/scene-uniforms.wgsl?raw",
-        );
-        if (!hasSceneUniformsImport) {
-            throw new Error("Pinned scene uniform WGSL import changed.");
         }
     }
 
@@ -3875,17 +2818,10 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
 
     /**
      * The pinned per-mesh light predicate, whole. The emitted
-     * `light_affects_mesh` is a representation translation — the pin keys
-     * Sets of string mesh ids where the records key index vectors — so it
-     * cannot be lowered by the numeric translator, and each arm's fold is
-     * justified against the body asserted here: the object-identity sets
+     * `light_affects_mesh` is its id half: the object-identity sets
      * (`excludedMeshes`, `includedOnlyMeshes`) are written by no lowered
      * API -- a light write outside the supported members refuses -- so
-     * `isExcluded` folds to false and their arm away; a native mesh index
-     * is always a present id, so the pin's `!!meshId` conjunct folds to
-     * true and its `!meshId` disjunct folds to false, leaving exactly the
-     * two membership tests the emission carries, in the pinned precedence
-     * (included wins when it is non-empty). The id is the mesh's own.
+     * `isExcluded` folds to false and their arm away.
      */
     private assertPinnedAffectsMesh(): void {
         this.context.assertFunctionContract(

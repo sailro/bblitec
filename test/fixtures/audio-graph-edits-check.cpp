@@ -44,6 +44,12 @@ void check_targeted_disconnect() {
     const auto other = audio_create_context();
     assert(thrown([&] { audio_disconnect(source, audio_create_gain(other)); }) ==
            "InvalidAccessError");
+    const auto foreign = audio_create_gain(other);
+    assert(thrown([&] { audio_connect(source, foreign); }) == "InvalidAccessError");
+    assert(thrown([&] {
+               audio_connect_param(source, audio_node_param(foreign, AudioParamName::Gain));
+           }) == "InvalidAccessError");
+    assert(thrown([&] { audio_node_start(source, 0.0); }) == "InvalidStateError");
 
     // The modulator's input edge goes; its parameter edge keeps `left` reached.
     audio_disconnect(modulator, left, 0.0, 0.0);
@@ -101,6 +107,14 @@ void check_loop_points_and_duration() {
     audio_node_start(whole, 0.0, 0.0, bbl::js::Nullable<double>{});
     auto pcm = render(context, 4096);
     assert(peak(samples(*pcm), pcm->length() - 512, pcm->length()) > 0.2f);
+    // A playing source keeps the loop it started with, so an edit of it is refused; the values it
+    // holds already are no edit.
+    audio_set_loop(whole, true);
+    audio_set_loop_end(whole, 0.0);
+    assert(thrown([&] { audio_set_loop(whole, false); }) == "runtime_error");
+    assert(thrown([&] { audio_set_loop_start(whole, 0.001); }) == "runtime_error");
+    assert(thrown([&] { audio_set_loop_end(whole, 0.005); }) == "runtime_error");
+    assert(audio_loop(whole) && audio_loop_start(whole) == 0.0 && audio_loop_end(whole) == 0.0);
 
     // Points spanning the whole buffer are the whole-buffer loop.
     const auto spanning = constant_source(context, 0.25f, 480);
@@ -125,6 +139,10 @@ void check_loop_points_and_duration() {
     audio_set_loop_start(once, 0.001);
     audio_set_loop_end(once, 0.005);
     audio_node_start(once, 0.0, 0.0, bbl::js::Nullable<double>{0.005});
+    // The points of a source that does not loop have no effect while it plays.
+    audio_set_loop_end(once, 0.006);
+    assert(audio_loop_end(once) == 0.006);
+    assert(thrown([&] { audio_set_loop(once, true); }) == "runtime_error");
     audio_close_context(context);
 }
 

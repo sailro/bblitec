@@ -22,7 +22,13 @@ import {
     readLocal,
 } from "./created-functions.js";
 import { IR_INTRINSICS } from "./intrinsics.js";
-import { getterField, ITERATOR_FIELD, unview, isCopy } from "./model.js";
+import {
+    fieldNameOf,
+    getterField,
+    ITERATOR_FIELD,
+    unview,
+    isCopy,
+} from "./model.js";
 import type {
     IrCallee,
     IrExpression,
@@ -32,7 +38,7 @@ import type {
 } from "./model.js";
 import { memo } from "./memo.js";
 import { endedChain } from "./optional-links.js";
-import { solveStorageFlow } from "./storage-flow.js";
+import type { ProgramFlow } from "./storage-flow.js";
 import {
     engineHandleKind,
     isLayout,
@@ -129,6 +135,7 @@ const mayCallCollection = (value: IrExpression): boolean =>
 export function callLiteralMembers(
     program: IrProgram,
     checker: ts.TypeChecker,
+    flow: ProgramFlow,
 ): void {
     const getters = plainGetters(program, checker);
     const iterable = program.layouts.some(
@@ -140,7 +147,7 @@ export function callLiteralMembers(
         !someExpression(program, mayCallCollection)
     )
         return;
-    const { nodes } = solveStorageFlow(program, checker);
+    const { nodes } = flow();
     const layoutsAt = (object: IrExpression): readonly IrLayout[] =>
         (nodes.get(object)?.values ?? []).filter(isLayout);
     const getterAt = (layout: IrLayout, name: string) =>
@@ -161,7 +168,11 @@ export function callLiteralMembers(
             )
         );
     };
-    /** The loops' and the spreads' values that are such literals, each with its iterator's type. */
+    /**
+     * The loops' and the spreads' values that are such literals, each with
+     * its iterator's type: one that iterates itself, as a generator does. The
+     * run time takes another's steps (`bbl::ir::Iteration`).
+     */
     const loopedOver = new Map<IrExpression, ts.Type>();
     const loopOver = (value: IrExpression): void => {
         if (!iterable || !allHave(value, ITERATOR_FIELD)) return;
@@ -169,7 +180,13 @@ export function callLiteralMembers(
             .map(iteratorOf)[0]
             ?.type.getCallSignatures()[0]
             ?.getReturnType();
-        if (type) loopedOver.set(value, type);
+        if (
+            type &&
+            checker
+                .getPropertiesOfType(type)
+                .some(({ name }) => fieldNameOf(name) === ITERATOR_FIELD)
+        )
+            loopedOver.set(value, type);
     };
 
     // The reads of each name; a store, a delete, a call through the property

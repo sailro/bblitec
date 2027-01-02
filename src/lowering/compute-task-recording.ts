@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import type { LoweringContext } from "./context.js";
 import { unwrapExpression } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
@@ -317,9 +318,8 @@ export function computeTaskDispatchRecordingCpp(
                 }
             }
             if (ts.isVariableStatement(node)) {
-                const entry = node.declarationList.declarations[0];
+                const entry = soleDeclaration(node);
                 if (
-                    node.declarationList.declarations.length !== 1 ||
                     !entry ||
                     !ts.isIdentifier(entry.name) ||
                     !entry.initializer
@@ -430,20 +430,7 @@ export function computeTaskDispatchRecordingCpp(
             return undefined;
         },
     });
-    return `template<class Values> auto compute_cached_at(const Values& values, std::size_t index) {
-    return index < values.size() ? values[index] : typename Values::value_type{};
-}
-${
-    production
-        ? `template<class Values> auto compute_cached_at(const std::optional<Values>& values,std::size_t index) { return values ? compute_cached_at(*values,index) : typename Values::value_type{}; }
-inline std::optional<ComputeOffsets> compute_zero_offsets(const std::optional<std::vector<std::vector<double>>>& values,std::size_t index) { if(!values || index>=values->size()) return {}; return ComputeOffsets((*values)[index].begin(),(*values)[index].end()); }
-`
-        : ""
-}
-template<class Value,class Fallback> Value compute_optional_or(Value value,Fallback fallback) {
-    return value ? value : Value(fallback());
-}
-// ${context.provenance(path, "offsetsEqual")}
+    return `// ${context.provenance(path, "offsetsEqual")}
 template<class Offsets> bool compute_offsets_equal(const std::optional<Offsets>& a,const Offsets& b) {
 ${equals}
 }

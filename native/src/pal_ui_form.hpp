@@ -8,6 +8,7 @@
 #include "pal_ui_search_cancel.hpp"
 #include <RmlUi/Core/Elements/ElementFormControl.h>
 #include <RmlUi/Core/Elements/ElementFormControlSelect.h>
+#include <RmlUi/Core/Elements/ElementFormControlTextArea.h>
 #include <RmlUi/Core/ElementText.h>
 #include <RmlUi/Core/ElementUtilities.h>
 #include <RmlUi/Core/Factory.h>
@@ -121,6 +122,40 @@ inline constexpr float ui_select_inset_start = 4.f, ui_select_inset_end = 16.f,
 // The arrow is centered 9px left of the border box's right edge, on its
 // rounded-down vertical middle.
 inline constexpr float ui_select_arrow_from_right = 9.f;
+
+/** The side of the resize grip, in CSS pixels. */
+inline constexpr float ui_resize_grip_side = 16.f;
+
+/** A textarea and its resize grip, a part over the text in the corner of its padding box. */
+class UiTextAreaElement final : public Rml::ElementFormControlTextArea {
+    Rml::Element* grip = nullptr;
+
+    void place_grip() {
+        const float side =
+            ui_resize_grip_side * Rml::ElementUtilities::GetDensityIndependentPixelRatio(this);
+        grip->SetBox(Rml::Box(Rml::Vector2f(side)));
+        const auto& box = GetBox();
+        // It does not scroll with the text.
+        grip->SetOffset(box.GetPosition(Rml::BoxArea::Padding) +
+                            box.GetSize(Rml::BoxArea::Padding) - Rml::Vector2f(side),
+                        this, true);
+    }
+
+public:
+    explicit UiTextAreaElement(const Rml::String& tag) : ElementFormControlTextArea(tag) {
+        grip = AppendChild(Rml::Factory::InstanceElement(this, "*", "bbl-resize-grip", {}), false);
+    }
+
+protected:
+    void OnResize() override {
+        place_grip();
+        ElementFormControlTextArea::OnResize();
+    }
+    void OnLayout() override {
+        place_grip();
+        ElementFormControlTextArea::OnLayout();
+    }
+};
 
 class UiSelectElement final : public Rml::ElementFormControlSelect {
     float baseline = 0.f;
@@ -315,7 +350,8 @@ private:
     std::vector<Raised> chain_;
 };
 
-class UiControlArrowDecorator final : public Rml::Decorator {
+class UiControlArrowDecorator final : public UiElementDataDecorator<UiControlArrowDecorator> {
+    friend UiElementDataDecorator<UiControlArrowDecorator>;
     bool solid;
     struct Data {
         /** The solid arrow's triangle. */
@@ -348,12 +384,6 @@ class UiControlArrowDecorator final : public Rml::Decorator {
 
 public:
     explicit UiControlArrowDecorator(bool solid) : solid(solid) {}
-    Rml::DecoratorDataHandle GenerateElementData(Rml::Element*, Rml::BoxArea) const override {
-        return reinterpret_cast<Rml::DecoratorDataHandle>(new Data{});
-    }
-    void ReleaseElementData(Rml::DecoratorDataHandle handle) const override {
-        delete reinterpret_cast<Data*>(handle);
-    }
     void RenderElement(Rml::Element* element, Rml::DecoratorDataHandle handle) const override {
         auto& data = *reinterpret_cast<Data*>(handle);
         const auto size = element->GetBox().GetSize(Rml::BoxArea::Content);
@@ -413,7 +443,8 @@ public:
  * its light or dark image, the pressed one while the button is active, drawn over the button's
  * square content box at the pixel grid.
  */
-class UiSearchCancelDecorator final : public Rml::Decorator {
+class UiSearchCancelDecorator final : public UiElementDataDecorator<UiSearchCancelDecorator> {
+    friend UiElementDataDecorator<UiSearchCancelDecorator>;
     const UiControlSchemeProperties& properties;
     struct Data {
         UiPixelQuad quad;
@@ -428,12 +459,6 @@ class UiSearchCancelDecorator final : public Rml::Decorator {
 public:
     explicit UiSearchCancelDecorator(const UiControlSchemeProperties& properties)
         : properties(properties) {}
-    Rml::DecoratorDataHandle GenerateElementData(Rml::Element*, Rml::BoxArea) const override {
-        return reinterpret_cast<Rml::DecoratorDataHandle>(new Data{});
-    }
-    void ReleaseElementData(Rml::DecoratorDataHandle handle) const override {
-        delete reinterpret_cast<Data*>(handle);
-    }
     void RenderElement(Rml::Element* element, Rml::DecoratorDataHandle handle) const override {
         auto& data = *reinterpret_cast<Data*>(handle);
         const auto size = element->GetBox().GetSize(Rml::BoxArea::Content);
@@ -450,6 +475,80 @@ public:
                             side);
             data.side = side;
             data.image = &image;
+        }
+        const auto origin = element->GetAbsoluteOffset(Rml::BoxArea::Content);
+        data.quad.render({std::round(origin.x), std::round(origin.y)});
+    }
+};
+
+/**
+ * Chromium's resize grip (ScrollableAreaPainter::DrawPlatformResizerImage): two diagonal lines of
+ * black at 60 %, each with a white one a pixel below and right of it, while its field's `resize` allows a side.
+ */
+class UiResizeGripDecorator final : public UiElementDataDecorator<UiResizeGripDecorator> {
+    friend UiElementDataDecorator<UiResizeGripDecorator>;
+    const UiControlSchemeProperties& properties;
+    struct Data {
+        UiPixelQuad quad;
+        float density = 0;
+    };
+
+    /** A line one pixel wide, from (`right`, `top`) down to the left, to `left`. */
+    struct Line {
+        float right, top, left;
+    };
+
+    static std::vector<Rml::byte> stroke(int side, float density, Rml::ColourbPremultiplied color,
+                                         std::array<Line, 2> lines) {
+        const auto any = [&lines](auto covers) {
+            return std::max(covers(lines[0]), covers(lines[1]));
+        };
+        if (density > 1.f)
+            return ui_coverage_pixels(side, side, density, color, [&](float x, float y) {
+                return any([x, y](const Line& line) {
+                    const float along = line.right - x + y - line.top;
+                    return std::abs(x + y - line.right - line.top) <=
+                               Rml::Math::SquareRoot(2.f) * .5f &&
+                           along >= 0.f && along <= 2.f * (line.right - line.left);
+                });
+            });
+        // Skia's hairline, which a stroke of one pixel is: in each column a whole pixel, and a
+        // quarter of the ones above and below.
+        return ui_covered_pixels(side, side, color, [&](int x, int y) {
+            return any([x, y, density](const Line& line) {
+                if (x < std::lround(line.left * density) || x >= std::lround(line.right * density))
+                    return 0.f;
+                const auto off =
+                    std::abs(x + y + 1 - std::lround((line.right + line.top) * density));
+                return off == 0 ? 1.f : off == 1 ? .25f : 0.f;
+            });
+        });
+    }
+
+    static std::vector<Rml::byte> pixels(int side, float density) {
+        auto dark = stroke(side, density, {0, 0, 0, 153}, {{{14, 7, 7}, {14, 11, 11}}});
+        const auto light =
+            stroke(side, density, {153, 153, 153, 153}, {{{14, 8, 8}, {14, 12, 12}}});
+        for (std::size_t at = 0; at < dark.size(); ++at) {
+            const int below = dark[at] * (255 - light[at / 4 * 4 + 3]);
+            dark[at] = static_cast<Rml::byte>(light[at] + (below + 127) / 255);
+        }
+        return dark;
+    }
+
+public:
+    explicit UiResizeGripDecorator(const UiControlSchemeProperties& properties)
+        : properties(properties) {}
+    void RenderElement(Rml::Element* element, Rml::DecoratorDataHandle handle) const override {
+        if (!ui_resize_axes(*element->GetParentNode(), properties))
+            return;
+        auto& data = *reinterpret_cast<Data*>(handle);
+        const float density = Rml::ElementUtilities::GetDensityIndependentPixelRatio(element);
+        if (!data.quad || data.density != density) {
+            const int side = static_cast<int>(std::ceil(ui_resize_grip_side * density));
+            data.quad.build(element->GetContext()->GetRenderManager(), pixels(side, density), side,
+                            side);
+            data.density = density;
         }
         const auto origin = element->GetAbsoluteOffset(Rml::BoxArea::Content);
         data.quad.render({std::round(origin.x), std::round(origin.y)});

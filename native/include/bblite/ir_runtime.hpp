@@ -22,6 +22,7 @@
 #include <bblite/js_json.hpp>
 #include <bblite/js_promise.hpp>
 #include <bblite/js_realm_state.hpp>
+#include <bblite/js_symbol.hpp>
 #include <bblite/shared_tables.hpp>
 #include <bblite/uncaught_error.hpp>
 
@@ -62,6 +63,10 @@ namespace bbl::pal {
 /** A JavaScript realm's thread (`pal_worker.hpp`, a build with workers): what `request_animation_frame` subscribes. */
 class WorkerRealm;
 } // namespace bbl::pal
+
+namespace bbl {
+struct AssetHandle;
+} // namespace bbl
 
 namespace bbl::ir {
 
@@ -234,22 +239,16 @@ public:
     [[nodiscard]] const Class* class_of() const { return held_->class_of(); }
     /** The address naming the object it is, whatever box holds it. */
     [[nodiscard]] const void* address() const { return held_->address(); }
-    [[nodiscard]] std::size_t hash() const { return held_->hash(); }
+    /** Two boxes of one object hash alike, as they compare (`EngineObjectReads::named`). */
+    [[nodiscard]] std::size_t hash() const;
     friend bool operator==(const EngineObject& left, const EngineObject& right);
     // Its copies share one handle: a handle owning traced edges (a scene's
     // state) is one managed node, traced once whatever holds a copy.
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(held_); }
     /** Its key in a weak collection where its lifetime is followed (`native_weak_key`). */
-    [[nodiscard]] std::optional<js::WeakKey> lifetime_key() const { return held_->lifetime_key(); }
+    [[nodiscard]] std::optional<js::WeakKey> lifetime_key() const;
     /** Its key in a weak collection: by its value where nothing follows its lifetime. */
-    [[nodiscard]] js::WeakKey weak_key() const {
-        if (auto key = lifetime_key())
-            return *std::move(key);
-        return js::WeakKey::from_value(
-            &typeid(EngineObject), held_->hash(), held_, [](const void* left, const void* right) {
-                return static_cast<const Base*>(left)->equals(*static_cast<const Base*>(right));
-            });
-    }
+    [[nodiscard]] js::WeakKey weak_key() const;
 
 private:
     struct Base {
@@ -259,6 +258,7 @@ private:
         void gc_bind_node(js::gc::Node* node) noexcept { allocation = node; }
         [[nodiscard]] js::gc::Node* gc_bound_node() const noexcept { return allocation; }
         virtual ~Base() = default;
+        virtual void gc_trace(const js::TraceVisitor& visitor) const = 0;
         [[nodiscard]] virtual bool equals(const Base& other) const = 0;
         [[nodiscard]] virtual std::size_t hash() const = 0;
         [[nodiscard]] virtual std::optional<js::WeakKey> lifetime_key() const = 0;
@@ -318,7 +318,8 @@ private:
                 return std::hash<T>{}(handle);
             // An object hashes the identity its equality compares, not its bytes, which may have
             // padding, nor its type, one bucket for them all.
-            else if constexpr (js::is_ref_v<T> || requires { handle.identity(); })
+            else if constexpr (js::is_ref_v<T> || js::detail::is_variant_v<T> ||
+                               requires { handle.identity(); })
                 return js::ValueHash<T>{}(handle);
             else if constexpr (std::has_unique_object_representations_v<T>)
                 return std::hash<std::string_view>{}(std::string_view(
@@ -326,7 +327,11 @@ private:
             else
                 return typeid(T).hash_code();
         }
-        void gc_trace(const js::TraceVisitor& visitor) const { visitor(handle); }
+        void gc_trace(const js::TraceVisitor& visitor) const override {
+            visitor(handle);
+            if constexpr (detail::is_native_typed<T>)
+                visitor(view);
+        }
         void member(std::string_view key, std::optional<Value>& read) const override {
             read = detail::native_member(handle, key);
         }
@@ -430,10 +435,13 @@ struct EngineObjectReads {
     std::optional<bool> (*has)(const EngineObject& object, std::string_view key) = nullptr;
     std::optional<std::vector<std::string>> (*keys)(const EngineObject& object) = nullptr;
     bool (*set)(const EngineObject& object, std::string_view key, const Value& value) = nullptr;
-    bool (*equal)(const EngineObject& left, const EngineObject& right) = nullptr;
+    /** The own box of the object another box names: an event target's element. */
+    std::optional<EngineObject> (*named)(const EngineObject& object) = nullptr;
     std::optional<bool> (*worker_has)(const EngineObject& object, std::string_view key) = nullptr;
     bool (*worker_set)(const EngineObject& object, std::string_view key,
                        const Value& value) = nullptr;
+    /** The document's URL, which an element's URL attributes resolve against. */
+    std::string (*document_url)() = nullptr;
 };
 
 /** Registers a realm-scoped cleanup callback invoked before GC on `RealmScope` teardown. */
@@ -446,9 +454,42 @@ inline void on_realm_exit(void (*cleanup)()) {
     return js::realm_scratch<EngineObjectReads>();
 }
 
+namespace detail {
+/** What `read` answers for the object's own box, whichever kind of box names it. */
+template <typename Read>
+[[nodiscard]] decltype(auto) with_own_box(const EngineObject& object, Read&& read) {
+    if (const auto named = engine_object_reads().named)
+        if (const auto own = named(object))
+            return read(*own);
+    return read(object);
+}
+} // namespace detail
+
 [[nodiscard]] inline bool operator==(const EngineObject& left, const EngineObject& right) {
     return left.held_->equals(*right.held_) ||
-           (engine_object_reads().equal && engine_object_reads().equal(left, right));
+           detail::with_own_box(left, [&](const EngineObject& own) {
+               return detail::with_own_box(right, [&](const EngineObject& other) {
+                   return own.held_->equals(*other.held_);
+               });
+           });
+}
+inline std::size_t EngineObject::hash() const {
+    return detail::with_own_box(*this, [](const EngineObject& own) { return own.held_->hash(); });
+}
+inline std::optional<js::WeakKey> EngineObject::lifetime_key() const {
+    if (auto key = held_->lifetime_key())
+        return key;
+    return detail::with_own_box(*this,
+                                [](const EngineObject& own) { return own.held_->lifetime_key(); });
+}
+inline js::WeakKey EngineObject::weak_key() const {
+    if (auto key = lifetime_key())
+        return *std::move(key);
+    const auto own = detail::with_own_box(*this, [](const EngineObject& box) { return box.held_; });
+    return js::WeakKey::from_value(
+        &typeid(EngineObject), own->hash(), own, [](const void* left, const void* right) {
+            return static_cast<const Base*>(left)->equals(*static_cast<const Base*>(right));
+        });
 }
 
 namespace detail {
@@ -460,16 +501,20 @@ namespace detail {
 }
 } // namespace detail
 
-/** An array's elements, and whether `Object.freeze` froze it. */
+/** Who may write an array: anyone, no one once `Object.freeze` froze it, or the operations of the scene it is a list of. */
+enum class ArrayWrites : std::uint8_t { open, frozen, scene_meshes, scene_lights };
+
+/** An array's elements, and who may write it. */
 struct ArrayElements : js::TwinnedMembers<Value> {
     using js::TwinnedMembers<Value>::TwinnedMembers;
-    bool frozen = false;
+    ArrayWrites writes = ArrayWrites::open;
 };
 } // namespace bbl::ir
 
 namespace bbl::js {
 template <> struct ArrayStorage<ir::Value> {
     using type = ir::ArrayElements;
+    [[nodiscard]] static ir::Value empty(Slot slot);
 };
 } // namespace bbl::js
 
@@ -489,6 +534,7 @@ public:
         Function = 8,
         BigInt = 9,
         EngineObject = 10,
+        Symbol = 11,
     };
 
     Value() noexcept : empty_{}, tag_(Tag::Undefined) {}
@@ -505,6 +551,7 @@ public:
           tag_(Tag::Object) {}
     explicit Value(Array<Value> value) : array_(std::move(value)), tag_(Tag::Array) {}
     explicit Value(EngineObject value) : engine_(std::move(value)), tag_(Tag::EngineObject) {}
+    explicit Value(js::Symbol value) : symbol_(std::move(value)), tag_(Tag::Symbol) {}
     explicit Value(Function value)
         : function_(present(std::move(value), "A function value without its function.")),
           tag_(Tag::Function) {}
@@ -590,6 +637,8 @@ public:
             return tag_ == Tag::BigInt ? &bigint_ : nullptr;
         } else if constexpr (std::is_same_v<T, EngineObject>) {
             return tag_ == Tag::EngineObject ? &engine_ : nullptr;
+        } else if constexpr (std::is_same_v<T, js::Symbol>) {
+            return tag_ == Tag::Symbol ? &symbol_ : nullptr;
         } else {
             static_assert(!sizeof(T*), "Unsupported bbl::ir::Value::get_if<T> alternative.");
         }
@@ -618,6 +667,8 @@ public:
             return tag_ == Tag::BigInt;
         else if constexpr (std::is_same_v<T, EngineObject>)
             return tag_ == Tag::EngineObject;
+        else if constexpr (std::is_same_v<T, js::Symbol>)
+            return tag_ == Tag::Symbol;
         else
             static_assert(!sizeof(T*), "Unsupported bbl::ir::Value::is<T> alternative.");
     }
@@ -649,6 +700,8 @@ public:
             return std::forward<Visitor>(visitor)(bigint_);
         case Tag::EngineObject:
             return std::forward<Visitor>(visitor)(engine_);
+        case Tag::Symbol:
+            return std::forward<Visitor>(visitor)(symbol_);
         }
         std::abort();
     }
@@ -698,6 +751,8 @@ public:
             return left.bigint_ == right.bigint_;
         case Tag::EngineObject:
             return left.engine_ == right.engine_;
+        case Tag::Symbol:
+            return left.symbol_ == right.symbol_;
         }
         return false;
     }
@@ -744,6 +799,9 @@ private:
         case Tag::EngineObject:
             new (&engine_) EngineObject(other.engine_);
             return;
+        case Tag::Symbol:
+            new (&symbol_) js::Symbol(other.symbol_);
+            return;
         default:
             return;
         }
@@ -787,6 +845,11 @@ private:
             other.engine_.~EngineObject();
             other.tag_ = Tag::Undefined;
             return;
+        case Tag::Symbol:
+            new (&symbol_) js::Symbol(std::move(other.symbol_));
+            other.symbol_.~Symbol();
+            other.tag_ = Tag::Undefined;
+            return;
         default:
             return;
         }
@@ -815,6 +878,9 @@ private:
             return;
         case Tag::EngineObject:
             engine_.~EngineObject();
+            return;
+        case Tag::Symbol:
+            symbol_.~Symbol();
             return;
         default:
             return;
@@ -882,6 +948,7 @@ private:
         Function function_;
         BigInt bigint_;
         EngineObject engine_;
+        js::Symbol symbol_;
     };
     Tag tag_;
 };
@@ -983,7 +1050,9 @@ template <class T> [[nodiscard]] T read_now(const T& value) { return value; }
 /**
  * A class: its instances' prototype chain, as the methods and accessors
  * each class defines; its construction (none for a class `new` cannot
- * create) and the static methods its value answers. Its lists are the
+ * create) and the static members of its value: a method without a thunk
+ * is one only its uses by name reach. `unrepresented` names what JavaScript
+ * gives its instances and this runtime does not. Its lists are the
  * arrays its braced definition holds, as long-lived as the class: a class
  * is constant-initialized, never built at startup.
  */
@@ -996,6 +1065,8 @@ struct Class {
     std::initializer_list<Accessor> accessors;
     ConstructThunk construct;
     std::initializer_list<Method> statics;
+    std::initializer_list<std::string_view> unrepresented =
+        std::initializer_list<std::string_view>();
     /** Cached root shape for `Shape::root(this)`, populated lock-free after first use. */
     mutable std::atomic<const Shape*> root_shape{nullptr};
 };
@@ -1006,6 +1077,24 @@ struct Class {
         for (const auto& accessor : cls->accessors)
             if (accessor.name == key)
                 return &accessor;
+    return nullptr;
+}
+
+/** The static member `key` of a class: its own or the nearest base's. */
+[[nodiscard]] inline const Method* find_static(const Class* cls, std::string_view key) {
+    for (; cls; cls = cls->base)
+        for (const auto& member : cls->statics)
+            if (member.name == key)
+                return &member;
+    return nullptr;
+}
+
+/** The library class whose instances have a member `key` that is not represented; null where none. */
+[[nodiscard]] inline const Class* find_unrepresented(const Class* cls, std::string_view key) {
+    for (; cls; cls = cls->base)
+        for (const auto name : cls->unrepresented)
+            if (name == key)
+                return cls;
     return nullptr;
 }
 
@@ -1736,6 +1825,8 @@ struct KeyHash {
                 return std::hash<std::size_t>{}(held.identity());
             else if constexpr (std::is_same_v<Held, EngineObject>)
                 return held.hash();
+            else if constexpr (std::is_same_v<Held, js::Symbol>)
+                return std::hash<js::Symbol>{}(held);
             else
                 return 4u + static_cast<std::size_t>(key.tag());
         });
@@ -1930,7 +2021,10 @@ struct IteratorState {
 struct DataViewState {
     js::DataView view;
     Value buffer;
-    void gc_trace(const js::TraceVisitor& visitor) const { visitor(buffer); }
+    void gc_trace(const js::TraceVisitor& visitor) const {
+        visitor(view);
+        visitor(buffer);
+    }
 };
 #endif
 
@@ -1938,7 +2032,10 @@ struct DataViewState {
 struct TypedArrayState {
     TypedNumbers numbers;
     mutable Value buffer;
-    void gc_trace(const js::TraceVisitor& visitor) const { visitor(buffer); }
+    void gc_trace(const js::TraceVisitor& visitor) const {
+        visitor(numbers);
+        visitor(buffer);
+    }
 };
 
 struct PrivateName;
@@ -1989,14 +2086,25 @@ struct ProxyState {
     }
 };
 
-using Internal = std::variant<std::monostate, Collection, TypedArrayState, js::ArrayBuffer,
-                              IteratorState, js::Promise<Value>, RegExpState, DateState,
-                              SearchParamsState, GeneratorState, AsyncGeneratorState, ProxyState
+/**
+ * A WeakRef: its target, kept while something else keeps it. The target is the one entry of a
+ * weak map, under its own key.
+ */
+struct WeakRefState {
+    js::WeakKey key;
+    js::WeakMap<Value> target;
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(target); }
+};
+
+using Internal =
+    std::variant<std::monostate, Collection, TypedArrayState, js::ArrayBuffer, IteratorState,
+                 js::Promise<Value>, RegExpState, DateState, SearchParamsState, GeneratorState,
+                 AsyncGeneratorState, ProxyState, WeakRefState
 #if BBLITE_WEB_OBJECTS
-                              ,
-                              HostObject
+                 ,
+                 HostObject
 #endif
-                              >;
+                 >;
 
 namespace detail {
 /** A typed array's elements, where `internal` holds a typed array. */
@@ -2186,6 +2294,14 @@ struct Object {
     }
 };
 
+namespace detail {
+/** A function's key in a weak collection: by its identity where other values hold the same function. */
+[[nodiscard]] inline js::WeakKey function_key(const Function& function) {
+    return function.shares_identity() ? js::WeakKey::from_identity(function.identity())
+                                      : js::WeakKey(function.weak_identity());
+}
+} // namespace detail
+
 inline std::optional<js::WeakKey> Collection::weak_key_of(const Value& key) {
     if (const auto* object = key.get_if<ObjectRef>()) {
         if (*object) {
@@ -2194,14 +2310,17 @@ inline std::optional<js::WeakKey> Collection::weak_key_of(const Value& key) {
                     [](const auto& typed) { return js::WeakKey(typed.shared_identity()); },
                     *numbers);
             }
+            // One buffer has an object for each view that was asked for it.
+            if (const auto* buffer = std::get_if<js::ArrayBuffer>(&(*object)->internal);
+                buffer && buffer->retains_storage())
+                return js::WeakKey(buffer->shared_identity());
         }
         return js::WeakKey(*object);
     }
     if (const auto* array = key.get_if<Array<Value>>())
         return js::WeakKey(array->retained_storage());
     if (const auto* function = key.get_if<Function>())
-        return function->shares_identity() ? js::WeakKey::from_identity(function->identity())
-                                           : js::WeakKey(function->weak_identity());
+        return detail::function_key(*function);
     if (const auto* engine = key.get_if<EngineObject>())
         return engine->lifetime_key();
     return std::nullopt;
@@ -2244,6 +2363,13 @@ private:
 /** A new instance of `cls`, before its constructor adds its properties. */
 [[nodiscard]] inline Value make_instance(const Class& cls) {
     return Value(js::make_ref<Object>(Shape::root(&cls)));
+}
+
+/** `made`, a new instance, once its class's constructor ran over it. */
+template <typename Made, typename Construct, typename... Given>
+[[nodiscard]] Made constructed(Made made, Construct construct, Given&&... given) {
+    construct(made, std::forward<Given>(given)...);
+    return made;
 }
 
 /** The class an object was created as, or null for a literal or another value. */
@@ -2451,48 +2577,70 @@ inline const Class error_class{"Error", nullptr, {}, {}, nullptr, {}};
 inline const Class type_error_class{"TypeError", &error_class, {}, {}, nullptr, {}};
 inline const Class range_error_class{"RangeError", &error_class, {}, {}, nullptr, {}};
 inline const Class aggregate_error_class{"AggregateError", &error_class, {}, {}, nullptr, {}};
+inline const Class dom_exception_class{"DOMException", &error_class, {}, {}, nullptr, {}};
 
-/**
- * An Error holding its `name` as its own property, as a DOMException
- * (`new DOMException(message, name)`) does: own `message` and `name`,
- * neither enumerable.
- */
-[[nodiscard]] inline Value make_named_error(std::string message, std::string name) {
-    static const Shape& shape =
-        Shape::root(&error_class).with("message", false).with("name", false);
+namespace detail {
+/** An error of `shape`, whose own `message` and `name`, neither enumerable, are its slots. */
+[[nodiscard]] inline Value make_named_error(const Shape& shape, std::string message,
+                                            std::string name) {
     ObjectSlots slots;
     slots.emplace_back(std::move(message));
     slots.emplace_back(std::move(name));
     return Value(js::make_ref<Object>(shape, std::move(slots)));
 }
+} // namespace detail
 
-/**
- * `new Error(message)` and its subclasses: own `message` and `name`, neither enumerable. A
- * native error of a name no class here is (a DOMException's `AbortError`) holds its name as
- * its own property (`make_named_error`).
- */
-[[nodiscard]] inline Value make_error(std::string_view name, std::string message) {
-    const auto make_with_message = [&](const Shape& shape) {
-        ObjectSlots slots;
-        slots.emplace_back(std::move(message));
-        return Value(js::make_ref<Object>(shape, std::move(slots)));
-    };
+/** `new DOMException(message, name)`. */
+[[nodiscard]] inline Value make_dom_exception(std::string message, std::string name) {
+    static const Shape& shape =
+        Shape::root(&dom_exception_class).with("message", false).with("name", false);
+    return detail::make_named_error(shape, std::move(message), std::move(name));
+}
+
+/** The shape of an error of `name` with its own `message`, not enumerable; null for a name no class here is. */
+[[nodiscard]] inline const Shape* error_shape(std::string_view name) {
+    if (name == "Error") {
+        static const Shape& shape = Shape::root(&error_class).with("message", false);
+        return &shape;
+    }
     if (name == "TypeError") {
         static const Shape& shape = Shape::root(&type_error_class).with("message", false);
-        return make_with_message(shape);
+        return &shape;
     }
     if (name == "RangeError") {
         static const Shape& shape = Shape::root(&range_error_class).with("message", false);
-        return make_with_message(shape);
+        return &shape;
     }
     if (name == "AggregateError") {
         static const Shape& shape = Shape::root(&aggregate_error_class).with("message", false);
-        return make_with_message(shape);
+        return &shape;
     }
-    if (name != "Error")
-        return make_named_error(std::move(message), std::string(name));
-    static const Shape& shape = Shape::root(&error_class).with("message", false);
-    return make_with_message(shape);
+    return nullptr;
+}
+
+/**
+ * `new Error(message)` and its subclasses; a native error of a name no class here is (a
+ * `SyntaxError`) holds its name as its own property.
+ */
+[[nodiscard]] inline Value make_error(std::string_view name, std::string message) {
+    const Shape* shape = error_shape(name);
+    if (!shape) {
+        static const Shape& named =
+            Shape::root(&error_class).with("message", false).with("name", false);
+        return detail::make_named_error(named, std::move(message), std::string(name));
+    }
+    ObjectSlots slots;
+    slots.emplace_back(std::move(message));
+    return Value(js::make_ref<Object>(*shape, std::move(slots)));
+}
+
+/** `make_error` of a message there may be none of: the error then has none of its own. */
+template <std::same_as<std::optional<std::string>> Message>
+[[nodiscard]] Value make_error(std::string_view name, Message message) {
+    const Shape* shape = error_shape(name);
+    if (message || !shape)
+        return make_error(name, std::move(message).value_or(""));
+    return Value(js::make_ref<Object>(Shape::root(shape->owner())));
 }
 
 namespace detail {
@@ -2538,6 +2686,8 @@ namespace detail {
             return "object";
         else if constexpr (std::is_same_v<Held, Array<Value>>)
             return "array";
+        else if constexpr (std::is_same_v<Held, js::Symbol>)
+            return "symbol";
         else
             return "function";
     });
@@ -2671,10 +2821,11 @@ present_optional_argument(const std::optional<T>& value) {
 namespace detail {
 /**
  * Whether an absent `T` stands for `null`, not `undefined`, where its place
- * says no more: a struct's reference as its struct says, and an optional
- * within another, whose own absence is `undefined`.
+ * says no more: an engine handle as it says, a struct's reference as its
+ * struct says, and an optional within another, whose own absence is
+ * `undefined`.
  */
-template <typename T> inline constexpr bool null_when_absent = false;
+template <typename T> inline constexpr bool null_when_absent = requires { T::absent_null; };
 template <typename T> inline constexpr bool null_when_absent<std::optional<T>> = true;
 template <typename T>
 inline constexpr bool null_when_absent<js::Ref<T>> = [] {
@@ -2699,6 +2850,14 @@ inline constexpr bool is_native_container =
 template <typename K, typename V> inline constexpr bool is_native_container<js::Map<K, V>> = true;
 template <typename V> inline constexpr bool is_native_container<js::WeakMap<V>> = true;
 template <typename T> inline constexpr bool is_native_container<js::Set<T>> = true;
+/**
+ * Whether a union of engine handles has an asset among them, which is then its root node: boxed and
+ * unboxed as the union (`box_engine_union`), it is not the container a bare `AssetHandle` is.
+ */
+template <typename T> inline constexpr bool names_asset_root = false;
+template <typename... Handles>
+inline constexpr bool names_asset_root<std::variant<Handles...>> =
+    (std::is_same_v<Handles, AssetHandle> || ...);
 /** A native function the program defines a dynamic form of: `boxed_function(value)`, and its `function_tag`. */
 template <typename T>
 concept NativeFunction = requires(const T& value) { boxed_function(value); };
@@ -2734,7 +2893,7 @@ template <typename T> [[nodiscard]] Value box_native(const T& value, bool null =
         if (!value)
             return null ? Value(Null{}) : Value();
         return box_native(*value, detail::null_when_absent<typename T::value_type>);
-    } else if constexpr (js::detail::is_variant_v<T>)
+    } else if constexpr (js::detail::is_variant_v<T> && !detail::names_asset_root<T>)
         return std::visit([](const auto& held) { return box_native(held); }, value);
     else if constexpr (js::detail::is_pair_v<T>)
         return Value(js::Array<Value>{box_native(value.first), box_native(value.second)});
@@ -2770,7 +2929,7 @@ template <typename T> [[nodiscard]] std::optional<T> native_if(const Value& valu
                     function->template tagged_environment<T>(function_tag(std::type_identity<T>{})))
                 return *held;
         return std::nullopt;
-    } else if constexpr (js::detail::is_variant_v<T>) {
+    } else if constexpr (js::detail::is_variant_v<T> && !detail::names_asset_root<T>) {
         return [&]<typename... Each>(std::type_identity<std::variant<Each...>>) {
             std::optional<T> found;
             static_cast<void>(([&] {
@@ -2784,9 +2943,12 @@ template <typename T> [[nodiscard]] std::optional<T> native_if(const Value& valu
         if constexpr (js::is_ref_v<T>)
             if (is_nullish(value))
                 return T();
-        if constexpr (!js::is_ref_v<T> && !detail::is_native_container<T>)
+        if constexpr (!js::is_ref_v<T> && !detail::is_native_container<T>) {
+            if constexpr (detail::null_when_absent<T>)
+                if (value.is<Null>())
+                    return T{};
             return engine_handle_if<T>(value);
-        else if (const auto* object = value.get_if<EngineObject>())
+        } else if (const auto* object = value.get_if<EngineObject>())
             if (const auto* held = object->template get_if<T>())
                 return *held;
         return std::nullopt;
@@ -2833,17 +2995,27 @@ template <typename T> [[noreturn]] BBLITE_NOINLINE void throw_absent(const char*
 } // namespace detail
 
 /**
- * A value narrowing proved present: its value, which a native container's
- * operation may change in place; refused where it is absent (`throw_absent`).
+ * A value its program says is present: its value, which a native container's
+ * operation may change in place. An absent object is the reference to none,
+ * which its use refuses; another is refused here (`throw_absent`).
  */
 template <typename Optional>
 [[nodiscard]] decltype(auto) present_optional(Optional&& value, const char* site) {
-    if (!value) [[unlikely]]
-        detail::throw_absent<typename std::remove_cvref_t<Optional>::value_type>(site);
+    using T = typename std::remove_cvref_t<Optional>::value_type;
+    if (!value) [[unlikely]] {
+        if constexpr (js::is_ref_v<T>) {
+            if constexpr (std::is_lvalue_reference_v<Optional>) {
+                static T none;
+                return static_cast<decltype(*value)>(none);
+            } else
+                return T();
+        } else
+            detail::throw_absent<T>(site);
+    }
     if constexpr (std::is_lvalue_reference_v<Optional>)
-        return *value;
+        return static_cast<decltype(*value)>(*value);
     else
-        return typename std::remove_cvref_t<Optional>::value_type(std::move(*value));
+        return T(std::move(*value));
 }
 
 /** `value` absent as the outer optional is, else what the inner one holds, in place; refused where that is absent. */
@@ -2867,7 +3039,7 @@ template <typename T>
     return std::move(*value);
 }
 
-/** Whether a primitive that may be absent is truthy: present, and its value truthy. */
+/** Whether a value that may be absent is truthy: present, and its value truthy. */
 template <typename T> [[nodiscard]] bool truthy_optional(const std::optional<T>& value) {
     if (!value)
         return false;
@@ -2877,6 +3049,8 @@ template <typename T> [[nodiscard]] bool truthy_optional(const std::optional<T>&
         return *value != 0.0 && *value == *value;
     else if constexpr (std::is_same_v<T, std::string>)
         return !value->empty();
+    else if constexpr (std::is_constructible_v<bool, const T&>)
+        return static_cast<bool>(*value);
     else
         return truthy(box(*value));
 }
@@ -2929,20 +3103,31 @@ inline constexpr bool is_handle_union<std::variant<Handles...>> = true;
 /**
  * An engine object held in a dynamic place: its handle boxed (`EngineObject`);
  * a union of handles (`SceneNodeHandle`) boxes the one it holds, which is the
- * object. A handle slot nothing filled (`mesh.material` of a mesh the loader
- * gave none) holds the handle type's default, `bbl::invalid_handle` (the
- * largest id), which names no engine object: undefined.
+ * object. A handle slot nothing filled holds the handle type's default,
+ * `bbl::invalid_handle` (the largest id), which names no engine object:
+ * undefined, or null as the handle says (`null_when_absent`).
  */
 template <typename T> [[nodiscard]] Value box_engine(T handle);
+template <typename T> [[nodiscard]] bool truthy_engine(const T& handle);
 
 namespace detail {
-/** The handle a union holds, boxed: each alternative tested in turn. */
+/**
+ * The handle a union holds, boxed: each alternative tested in turn. A scene
+ * node that is an asset is its root, which is not the container a bare
+ * `AssetHandle` boxes: it is boxed as the node it is.
+ */
 template <typename... Handles>
 [[nodiscard]] Value box_engine_union(const std::variant<Handles...>& handle) {
     Value boxed;
-    static_cast<void>(((std::holds_alternative<Handles>(handle) &&
-                        (boxed = box_engine(*std::get_if<Handles>(&handle)), true)) ||
-                       ...));
+    const auto box = [&]<typename Handle>(const Handle& held) {
+        if constexpr (std::is_same_v<Handle, AssetHandle>)
+            boxed = truthy_engine(held) ? Value(EngineObject(handle)) : Value();
+        else
+            boxed = box_engine(held);
+        return true;
+    };
+    static_cast<void>(
+        ((std::holds_alternative<Handles>(handle) && box(*std::get_if<Handles>(&handle))) || ...));
     return boxed;
 }
 } // namespace detail
@@ -2977,7 +3162,7 @@ template <typename T> [[nodiscard]] Value box_engine(T handle) {
         return detail::box_engine_union(handle);
     } else {
         if (!truthy_engine(handle))
-            return Value();
+            return detail::null_when_absent<T> ? Value(Null{}) : Value();
         return Value(EngineObject(std::move(handle)));
     }
 }
@@ -3116,10 +3301,13 @@ template <typename T> [[nodiscard]] inline bool is_engine(const Value& value) {
     return engine_handle_if<T>(value).has_value();
 }
 
-/** `engine_handle_if`'s handle; a TypeError for another value. */
+/** `engine_handle_if`'s handle, or its default for the null it stands for (`box_engine`'s inverse); a TypeError for another value. */
 template <typename T> [[nodiscard]] T unbox_engine(const Value& value, const char* kind) {
     if (auto handle = engine_handle_if<T>(value))
         return *std::move(handle);
+    if constexpr (detail::null_when_absent<T>)
+        if (value.is<Null>())
+            return T{};
     throw js::NamedError("TypeError", type_of(value) + " is not " + kind);
 }
 
@@ -3146,6 +3334,11 @@ template <typename T, typename U>
     if (value)
         return box_engine<T>(T(*value));
     return null ? Value(js::Null{}) : Value();
+}
+
+/** The text a lookup found, else `none`. */
+[[nodiscard]] inline Value found_text(js::Nullable<std::string> found, Value none = Value()) {
+    return found.has_value() ? Value(std::move(*found)) : none;
 }
 
 /** A value as an optional engine handle: none for the absent value it stands for. */
@@ -3219,7 +3412,8 @@ template <typename T, typename U>
 namespace detail {
 /**
  * OrdinaryToPrimitive of the methods the program gives `value`, an object:
- * its first of `names` returning a primitive; none where it has none such.
+ * its first of `names` returning a primitive; none where it has none such, or
+ * where `Object.prototype.toString` answers before it.
  */
 [[nodiscard]] std::optional<Value> own_primitive(const Value& value,
                                                  std::array<std::string_view, 2> names);
@@ -3242,6 +3436,8 @@ namespace detail {
             return js::number_from_string(held);
         else if constexpr (std::is_same_v<Held, BigInt>)
             throw js::NamedError("TypeError", "Cannot convert a BigInt value to a number");
+        else if constexpr (std::is_same_v<Held, js::Symbol>)
+            throw js::NamedError("TypeError", "Cannot convert a Symbol value to a number");
         else {
             // A Date's number is its time value (`valueOf`).
             if constexpr (std::is_same_v<Held, ObjectRef>)
@@ -3282,14 +3478,18 @@ inline std::optional<Value> own_primitive(const Value& value,
                 find_method(reference ? (*reference)->shape->owner() : native->class_of(), name))
             given = method->thunk(value, Args{});
         else if (native) {
-            if (const auto member = native->member(name); member && member->is<Function>())
+            const auto member = native->member(name);
+            if (member && member->is<Function>())
                 given = call(*member, value, Args{});
+            else if (!member && name == "toString")
+                return std::nullopt;
         } else if (const auto slot = own_slot(**reference, name)) {
             // The method may replace itself.
             const Value member = (*reference)->slots[*slot];
             if (member.is<Function>())
                 given = call(member, value, Args{});
-        }
+        } else if (name == "toString")
+            return std::nullopt; // `Object.prototype.toString`, which gives a string.
         if (given && !given->is<ObjectRef>() && !given->is<EngineObject>() &&
             !given->is<Array<Value>>() && !given->is<Function>())
             return given;
@@ -3310,6 +3510,9 @@ inline std::optional<Value> own_primitive(const Value& value,
 [[nodiscard]] inline std::string nullable_dom_string(const Value& value) {
     return is_nullish(value) ? std::string() : to_string(value);
 }
+
+/** `Object.prototype.toString.call(value)`. */
+[[nodiscard]] inline std::string object_to_string(const Value& value);
 
 /** ToString. */
 [[nodiscard]] inline std::string to_string(const Value& value) {
@@ -3341,19 +3544,31 @@ inline std::optional<Value> own_primitive(const Value& value,
             if (std::holds_alternative<DateState>(held->internal))
                 throw Unsupported("A Date's string form is in local time, which this runtime "
                                   "does not represent.");
-            const auto given = detail::own_primitive(value, {"toString", "valueOf"});
-            return given ? to_string(*given) : "[object Object]";
+            if (const auto given = detail::own_primitive(value, {"toString", "valueOf"}))
+                return to_string(*given);
+            return std::holds_alternative<ProxyState>(held->internal) ? "[object Object]"
+                                                                      : object_to_string(value);
         } else if constexpr (std::is_same_v<Held, EngineObject>) {
             if (held.is_array())
                 return to_string(*held.plain());
-            const auto given = detail::own_primitive(value, {"toString", "valueOf"});
-            return given ? to_string(*given) : "[object Object]";
+            if (const auto given = detail::own_primitive(value, {"toString", "valueOf"}))
+                return to_string(*given);
+            return held.kind() == detail::NativeKind::handle ? "[object Object]"
+                                                             : object_to_string(value);
         } else if constexpr (std::is_same_v<Held, Array<Value>>)
             return array_join(held);
+        else if constexpr (std::is_same_v<Held, js::Symbol>)
+            throw js::NamedError("TypeError", "Cannot convert a Symbol value to a string");
         else
             throw Unsupported("A function's string form is its source text, which this runtime "
                               "does not keep.");
     });
+}
+
+/** `String(value)`: ToString, but a symbol's text. */
+[[nodiscard]] inline std::string string_call(const Value& value) {
+    const auto* symbol = value.get_if<js::Symbol>();
+    return symbol ? symbol->to_string() : to_string(value);
 }
 
 [[nodiscard]] inline std::string to_string(double value) { return js::number_to_string(value); }
@@ -3861,17 +4076,32 @@ template <typename... Args> using ProgramCallback = ProgramCallable<void(Args...
 
 namespace detail {
 inline thread_local std::uint64_t next_event_dispatch_generation = 0;
-inline thread_local std::vector<std::uint64_t> active_event_dispatch_generations;
+/** What the methods of an event object do to the native event it stands for. */
+struct EventOperations {
+    void (*prevent_default)(const void* event);
+    void (*stop_propagation)(const void* event);
+    void (*stop_immediate_propagation)(const void* event);
+    Value (*path)(const void* event, const Value& object);
+};
+/** A dispatch under way, and the event object made for it (`event_object`), if any. */
+struct ActiveEventDispatch {
+    std::uint64_t generation;
+    Value object{};
+    const void* event = nullptr;
+    const EventOperations* operations = nullptr;
+};
+inline thread_local std::vector<ActiveEventDispatch> active_event_dispatches;
+/** The innermost dispatch's generation; 0 outside any. */
+[[nodiscard]] inline std::uint64_t current_event_dispatch() {
+    return active_event_dispatches.empty() ? 0 : active_event_dispatches.back().generation;
+}
 
 [[nodiscard]] inline bool event_dispatch_is_active(std::uint64_t generation) {
     if (generation == 0)
         return true;
-    for (auto it = active_event_dispatch_generations.rbegin();
-         it != active_event_dispatch_generations.rend(); ++it) {
-        if (*it == generation)
-            return true;
-    }
-    return false;
+    return std::ranges::any_of(active_event_dispatches, [&](const ActiveEventDispatch& dispatch) {
+        return dispatch.generation == generation;
+    });
 }
 
 #if BBLITE_WEB_OBJECTS
@@ -3894,15 +4124,17 @@ template <typename Event, typename Convert>
 struct EventDispatchScope {
     std::uint64_t generation;
     EventDispatchScope() : generation(++next_event_dispatch_generation) {
-        active_event_dispatch_generations.push_back(generation);
+        active_event_dispatches.push_back({generation});
     }
     ~EventDispatchScope() {
-        if (!active_event_dispatch_generations.empty() &&
-            active_event_dispatch_generations.back() == generation) {
-            active_event_dispatch_generations.pop_back();
-        } else {
-            std::erase(active_event_dispatch_generations, generation);
-        }
+        const auto ended =
+            std::ranges::find(active_event_dispatches.rbegin(), active_event_dispatches.rend(),
+                              generation, &ActiveEventDispatch::generation);
+        if (ended == active_event_dispatches.rend())
+            return;
+        // Released once the list no longer holds it.
+        const Value object = std::move(ended->object);
+        active_event_dispatches.erase(std::next(ended).base());
     }
 };
 inline bool (*abort_signal_hook)(const Value& signal, std::function<void()> on_abort) = nullptr;
@@ -3942,12 +4174,15 @@ template <typename Event, typename Convert> struct NativeEventReadingListener {
     }
 };
 
-/** A native closure predicate reading its event. */
+/** A native closure predicate reading its event, with active dispatch scope. */
 template <typename Event, typename Convert> struct NativeEventPredicate {
     js::Callback<bool(Value)> callback;
     std::remove_cv_t<Convert> convert;
 
-    bool operator()(Event& event) const { return callback(convert(event)); }
+    bool operator()(Event& event) const {
+        const detail::EventDispatchScope scope;
+        return callback(convert(event));
+    }
 
     void gc_trace(const js::TraceVisitor& visitor) const {
         visitor(callback);
@@ -4016,6 +4251,11 @@ struct CallWithoutArguments {
     return js::Callback<double()>(ProgramCallable<double()>{std::move(function)});
 }
 
+/** A program function of one number the engine calls for a number (an easing). */
+[[nodiscard]] inline js::Callback<double(double)> easing_callback(Value function) {
+    return js::Callback<double(double)>(ProgramCallable<double(double)>{std::move(function)});
+}
+
 /** A predicate the engine calls later with no argument (a camera deferral's). */
 [[nodiscard]] inline js::Callback<bool()> predicate_callback(Value function) {
     return js::Callback<bool()>(ProgramCallable<bool()>{std::move(function)});
@@ -4024,8 +4264,9 @@ struct CallWithoutArguments {
 /** A predicate the engine calls with its event (a camera deferral's `shouldHandlePointerDown`). */
 template <typename Event, typename Convert>
 [[nodiscard]] js::Callback<bool(const Event&)> event_predicate(Value function, Convert convert) {
-    return js::Callback<bool(const Event&)>(
-        ProgramCallable<bool(const Event&), Convert>{std::move(function), std::move(convert)});
+    return js::Callback<bool(const Event&)>(NativeEventPredicate<const Event, Convert>{
+        js::Callback<bool(Value)>(ProgramCallable<bool(Value)>{std::move(function)}),
+        std::move(convert)});
 }
 
 /**
@@ -4090,11 +4331,9 @@ native_event_callback(js::Callback<void(Value)> callback, Convert convert) {
  */
 template <typename Event>
 [[nodiscard]] Value event_method(const Event& event, void (*method)(const Event&)) {
-    const std::uint64_t generation = detail::active_event_dispatch_generations.empty()
-                                         ? 0
-                                         : detail::active_event_dispatch_generations.back();
     return Value(Function(js::make_closure(
-        std::tuple<const Event*, void (*)(const Event&), std::uint64_t>{&event, method, generation},
+        std::tuple<const Event*, void (*)(const Event&), std::uint64_t>{
+            &event, method, detail::current_event_dispatch()},
         [](auto& environment, Value, Args) -> Value {
             if (detail::event_dispatch_is_active(std::get<2>(environment)))
                 std::get<1>(environment)(*std::get<0>(environment));
@@ -4104,12 +4343,9 @@ template <typename Event>
 
 template <typename Event>
 [[nodiscard]] Value event_value_method(const Event& event, Value (*method)(const Event&)) {
-    const std::uint64_t generation = detail::active_event_dispatch_generations.empty()
-                                         ? 0
-                                         : detail::active_event_dispatch_generations.back();
     return Value(Function(js::make_closure(
-        std::tuple<const Event*, Value (*)(const Event&), std::uint64_t>{&event, method,
-                                                                         generation},
+        std::tuple<const Event*, Value (*)(const Event&), std::uint64_t>{
+            &event, method, detail::current_event_dispatch()},
         [](auto& environment, Value, Args) -> Value {
             if (detail::event_dispatch_is_active(std::get<2>(environment)))
                 return std::get<1>(environment)(*std::get<0>(environment));
@@ -4117,14 +4353,105 @@ template <typename Event>
         })));
 }
 
+template <typename Event> [[nodiscard]] Value event_composed_path_value(const Event& event);
+[[nodiscard]] inline Value get(const Value& object, std::string_view key);
+[[nodiscard]] inline const Value& window_object();
+[[nodiscard]] Value caught(const std::exception_ptr& error);
+
 namespace detail {
 [[nodiscard]] inline Value from_json(const js::JsonValue& json);
+
+/** The dispatch under way of the event object a method is called on; null once it has ended. */
+[[nodiscard]] inline const ActiveEventDispatch* dispatch_of(const Value& self);
+template <auto Operation> Value event_operation(const Value& self, Args) {
+    if (const auto* dispatch = dispatch_of(self))
+        (dispatch->operations->*Operation)(dispatch->event);
+    return Value();
+}
+inline Value event_operation_path(const Value& self, Args) {
+    const auto* dispatch = dispatch_of(self);
+    return dispatch ? dispatch->operations->path(dispatch->event, self) : Value(Array<Value>{});
+}
+/** The class of the event objects made for a dispatch (`event_object`): Event's methods. */
+inline const Class dispatched_event_class{
+    "Event",
+    nullptr,
+    {{"preventDefault", &event_operation<&EventOperations::prevent_default>},
+     {"stopPropagation", &event_operation<&EventOperations::stop_propagation>},
+     {"stopImmediatePropagation", &event_operation<&EventOperations::stop_immediate_propagation>},
+     {"composedPath", &event_operation_path}},
+    {},
+    nullptr,
+    {}};
+inline const ActiveEventDispatch* dispatch_of(const Value& self) {
+    if (class_of(self) != &dispatched_event_class)
+        throw js::NamedError("TypeError", "Illegal invocation");
+    const auto dispatch =
+        std::ranges::find(active_event_dispatches.rbegin(), active_event_dispatches.rend(), self,
+                          &ActiveEventDispatch::object);
+    return dispatch == active_event_dispatches.rend() ? nullptr : &*dispatch;
+}
+
+/** The shape of an event object made here: its own members, over Event's methods. */
+[[nodiscard]] inline const Shape& event_shape(std::initializer_list<std::string_view> own) {
+    const Shape* shape = &Shape::root(&dispatched_event_class);
+    for (const auto key : own)
+        shape = &shape->with(key);
+    return *shape;
+}
+
+/** `composedPath` of an event whose dispatch crosses its target alone. */
+struct TargetPath {
+    template <typename Event>
+    [[nodiscard]] static Array<Value> of(const Event&, const Value& object) {
+        return Array<Value>{get(object, "target")};
+    }
+};
+/** `composedPath` of an event that has its DOM state. */
+struct DomPath {
+    template <typename Event> [[nodiscard]] static Value of(const Event& event, const Value&) {
+        return event_composed_path_value(event);
+    }
+};
+/** `composedPath` of an event of the window. */
+struct WindowPath {
+    template <typename Event> [[nodiscard]] static Array<Value> of(const Event&, const Value&) {
+        return Array<Value>{window_object()};
+    }
+};
+
+template <typename Path, typename Event>
+inline constexpr EventOperations event_operations{
+    [](const void* event) { static_cast<const Event*>(event)->prevent_default(); },
+    [](const void* event) { static_cast<const Event*>(event)->stop_propagation(); },
+    [](const void* event) { static_cast<const Event*>(event)->stop_immediate_propagation(); },
+    [](const void* event, const Value& object) {
+        return Value(Path::of(*static_cast<const Event*>(event), object));
+    }};
+
+/**
+ * The event object of the innermost dispatch, of `shape` (`event_shape`) and its members
+ * `own`: Event's methods act on `event` until the dispatch ends; `Path` is its
+ * `composedPath`.
+ */
+template <typename Path = TargetPath, typename Event, typename... Own>
+[[nodiscard]] Value event_object(const Shape& shape, const Event& event, Own&&... own) {
+    if (active_event_dispatches.empty())
+        throw std::logic_error("An event object is made during its event's dispatch.");
+    Value object = make_object(shape, {std::forward<Own>(own)...});
+    auto& dispatch = active_event_dispatches.back();
+    dispatch.object = object;
+    dispatch.event = &event;
+    dispatch.operations = &event_operations<Path, Event>;
+    return object;
+}
 } // namespace detail
 
 /** A custom event (`CustomEvent`) as the program reads it: its type and its detail. */
 template <typename Event> [[nodiscard]] Value custom_event_value(const Event& event) {
-    static const Shape& shape = Shape::literal({"type", "detail"});
-    return make_object(shape, {Value(event.dom->type), detail::from_json(event.detail())});
+    static const Shape& shape = detail::event_shape({"type", "detail"});
+    return detail::event_object<detail::DomPath>(shape, event, Value(event.dom->type),
+                                                 detail::from_json(event.detail()));
 }
 
 /** `listener` as a custom event's callback, called with the event (`custom_event_value`). */
@@ -4145,21 +4472,21 @@ native_custom_event_listener(js::Callback<void(Value)> callback) {
 
 /**
  * A window error (`ErrorEvent`) or rejection (`PromiseRejectionEvent`) as
- * the program reads it: its type, and an Error of its message as its error
- * (with the message and an unknown location) or as its reason.
+ * the program reads it: its type, and the value thrown as its error (with
+ * its message and an unknown location) or as its reason.
  */
 template <typename Event>
 [[nodiscard]] Value application_error_value(const Event& event, bool rejection) {
     if (rejection) {
-        static const Shape& shape = Shape::literal({"type", "reason"});
-        return make_object(
-            shape, {Value(std::string("unhandledrejection")), make_error("Error", event.message)});
+        static const Shape& shape = detail::event_shape({"type", "reason"});
+        return detail::event_object<detail::WindowPath>(
+            shape, event, Value(std::string("unhandledrejection")), caught(event.error));
     }
     static const Shape& shape =
-        Shape::literal({"type", "message", "error", "filename", "lineno", "colno"});
-    return make_object(shape, {Value(std::string("error")), Value(event.message),
-                               make_error("Error", event.message), Value(std::string()), Value(0.0),
-                               Value(0.0)});
+        detail::event_shape({"type", "message", "error", "filename", "lineno", "colno"});
+    return detail::event_object<detail::WindowPath>(shape, event, Value(std::string("error")),
+                                                    Value(event.message), caught(event.error),
+                                                    Value(std::string()), Value(0.0), Value(0.0));
 }
 
 /** `listener` as the window's error or rejection callback, called with the event (`application_error_value`). */
@@ -4220,7 +4547,13 @@ native_application_error_listener(js::Callback<void(Value)> callback, bool rejec
  */
 enum class Strictness : bool { sloppy, strict };
 
-/** `Object.prototype.toString.call(value)` (`[object ...]`). */
+inline const Class arguments_class{"Arguments", nullptr, {}, {}, nullptr, {}};
+/** Whether `object` is a function's `arguments` (`make_arguments`). */
+[[nodiscard]] inline bool is_arguments(const Object& object) {
+    return object.shape->owner() == &arguments_class;
+}
+
+/** `Object.prototype.toString.call(value)` (`[object ...]`), of a value it has a tag for. */
 [[nodiscard]] inline std::string object_to_string(const Value& value) {
     if (value.is<Undefined>())
         return "[object Undefined]";
@@ -4232,13 +4565,42 @@ enum class Strictness : bool { sloppy, strict };
         return "[object Number]";
     if (value.is<std::string>())
         return "[object String]";
-    if (value.is<Array<Value>>())
+    if (value.is<js::Symbol>())
+        return "[object Symbol]";
+    if (value.is<BigInt>())
+        return "[object BigInt]";
+    if (is_array(value))
         return "[object Array]";
     if (value.is<Function>())
         return "[object Function]";
     if (is_error(value))
         return "[object Error]";
-    return "[object Object]";
+    if (const auto* native = value.get_if<EngineObject>()) {
+        if (const Value* view = native->typed_view())
+            return object_to_string(*view);
+        switch (native->kind()) {
+        case detail::NativeKind::map:
+            return "[object Map]";
+        case detail::NativeKind::set:
+            return "[object Set]";
+        case detail::NativeKind::handle:
+            throw Unsupported("An engine object's Object.prototype.toString is not represented.");
+        default:
+            return "[object Object]";
+        }
+    }
+    // A built-in's instance, which holds an internal slot, is tagged by its class; a program's
+    // class that extends one inherits the tag.
+    const Object& object = **value.get_if<ObjectRef>();
+    if (object.internal.index() == 0)
+        return is_arguments(object) ? "[object Arguments]" : "[object Object]";
+    const Class* cls = object.shape->owner();
+    if (!cls || std::holds_alternative<ProxyState>(object.internal) ||
+        std::holds_alternative<IteratorState>(object.internal))
+        throw Unsupported("This object's Object.prototype.toString is not represented.");
+    while (cls->base)
+        cls = cls->base;
+    return "[object " + std::string(cls->name) + "]";
 }
 
 /** Whether `key` is `value`'s own property (`has_own`, with the keys). */
@@ -4251,9 +4613,16 @@ inline void failed_write(Strictness strictness, const std::string& message) {
         throw js::NamedError("TypeError", message);
 }
 
-/** Whether `Object.freeze` froze the array. */
+/** Whether an array about to be written is one `Object.freeze` froze; a TypeError for a scene's list, whose operations alone write it. */
 [[nodiscard]] inline bool frozen(const Array<Value>& values) {
-    return values.retained_storage()->frozen;
+    const ArrayWrites writes = values.retained_storage()->writes;
+    if (writes > ArrayWrites::frozen) [[unlikely]]
+        throw js::NamedError(
+            "TypeError",
+            std::string("Cannot write ") +
+                (writes == ArrayWrites::scene_meshes ? "scene.meshes" : "scene.lights") +
+                ": addToScene and removeFromScene alone change it");
+    return writes == ArrayWrites::frozen;
 }
 } // namespace detail
 
@@ -4278,9 +4647,14 @@ namespace detail {
     return index;
 }
 
-[[noreturn]] inline void unrepresented_member(const char* receiver, std::string_view key) {
-    throw Unsupported("A read of '" + std::string(key) + "' on " + receiver +
+[[noreturn]] inline void unrepresented_member(std::string_view receiver, std::string_view key) {
+    throw Unsupported("A read of '" + std::string(key) + "' on " + std::string(receiver) +
                       " is not represented.");
+}
+/** Refuses a read of a member JavaScript gives a library class's instance and this runtime does not. */
+inline void refuse_unrepresented(const Class* cls, std::string_view key) {
+    if (const Class* library = find_unrepresented(cls, key))
+        unrepresented_member("a " + std::string(library->name), key);
 }
 
 /**
@@ -4312,9 +4686,13 @@ inline constexpr std::array<std::string_view, 38> array_prototype_members{
     "toSorted",  "toSpliced",  "unshift",        "values",
     "with",      "constructor"};
 
-/** Whether a property's key is a well-known symbol's, spelled as the compiler spells it. */
+/** What a function has besides the properties a program gives it: its own, and `Function.prototype`'s. */
+inline constexpr std::array<std::string_view, 8> function_members{
+    "name", "length", "call", "apply", "bind", "toString", "prototype", "constructor"};
+
+/** Whether a property's key is a symbol's: one the program made, or a well-known one as the compiler spells it. */
 [[nodiscard]] inline bool is_symbol_key(std::string_view key) {
-    return key == "@@iterator" || key == "@@asyncIterator";
+    return js::Symbol::is_key(key) || key == "@@iterator" || key == "@@asyncIterator";
 }
 
 /** What reading an element slot gives: a hole reads undefined. */
@@ -4322,17 +4700,23 @@ inline constexpr std::array<std::string_view, 38> array_prototype_members{
 
 /**
  * A member of `Object.prototype` read as a value (`o.toString`): its
- * function, one per name. `toString`, `hasOwnProperty` and `valueOf` run;
- * calling another refuses.
+ * function, one per name. `toString`, `hasOwnProperty`, `propertyIsEnumerable`
+ * and `valueOf` run; calling another refuses.
  */
 [[nodiscard]] inline Value object_prototype_member(std::string_view key);
 
+/** `String.prototype[Symbol.iterator]`. */
+[[nodiscard]] inline Value string_iterator_function();
+
 /** A key none of an array's own properties holds: `Array.prototype`'s function, or as `prototype_read`. */
 [[nodiscard]] inline Value array_prototype_read(std::string_view key);
+/** The method `key` names of a native map's or set's class; null where it has none. */
+[[nodiscard]] inline const Method* collection_method(NativeKind kind, std::string_view key);
 
 /**
- * A read its own members do not answer: the engine's of an engine handle; for a native array, its
- * prototype's; for a native object, which knows its members, `Object.prototype`'s, or undefined.
+ * A read its own members do not answer: the engine's of an engine handle; for a native array, map
+ * or set, its prototype's; for a native object, which knows its members, `Object.prototype`'s, or
+ * undefined.
  */
 [[nodiscard]] inline Value inherited_member(const EngineObject& object, std::string_view key) {
     if (const auto read = engine_object_reads().get)
@@ -4340,6 +4724,12 @@ inline constexpr std::array<std::string_view, 38> array_prototype_members{
             return *std::move(answered);
     if (object.is_array())
         return array_prototype_read(key);
+    if (object.is_collection()) {
+        if (const auto* method = collection_method(object.kind(), key))
+            return method_value(*method);
+        if (js::object_prototype_has_property(key))
+            return object_prototype_member(key);
+    }
     if (const auto has = object.has_member(key))
         return *has ? object_prototype_member(key) : Value();
     dynamic_engine_object("property read of '" + std::string(key) + "'");
@@ -4433,45 +4823,36 @@ inline void write_class_accessor(const Value& object, const Accessor& accessor,
 }
 
 namespace detail {
-/** A property an object's internal slot answers: a typed array's elements and length, a Map's size. */
-[[nodiscard]] inline std::optional<Value> internal_get(const Object& target, std::string_view key);
-/** A write an object's internal slot takes (a typed array's element); false where it takes none. */
-inline bool internal_set(Object& target, std::string_view key, const Value& value);
+/** A property the internal slot of `object` answers: a typed array's elements and length, a Map's size. */
+[[nodiscard]] inline std::optional<Value> internal_get(const Value& object, std::string_view key);
+/** A write the internal slot of `object` takes (a typed array's element); false where it takes none. */
+inline bool internal_set(const Value& object, std::string_view key, const Value& value);
 /** A typed array's element count. */
 [[nodiscard]] inline std::size_t typed_length(const TypedNumbers& numbers);
 /** The class a function value is, if it is one. */
 [[nodiscard]] inline const Class* class_of(const Function& function);
+/** Whether `key` is an own property a function has of itself: its name, its length, a class's prototype and static members. */
+[[nodiscard]] inline bool function_owns(const Function& function, std::string_view key);
 
-/**
- * The properties a program gives its function values (`fn.x = 1`,
- * `Object.assign(fn, ...)`): an object per function, by the function's
- * identity, which a realm never reuses. A function given none has none.
- */
-inline std::map<std::size_t, Value>& function_properties() {
-    struct FunctionPropertyTable {
-        std::map<std::size_t, Value> table;
-    };
-    return js::realm_scratch<FunctionPropertyTable>().table;
-}
-[[nodiscard]] inline const Value* function_own_properties(const Function& function) {
-    const auto found = function_properties().find(function.identity());
-    return found == function_properties().end() ? nullptr : &found->second;
-}
 } // namespace detail
 
 /** A new object literal of no properties, to add them to. */
 [[nodiscard]] inline Value make_literal();
 
 namespace detail {
-/** Named properties follow the array storage across aliases and growth.
- * A weak key lets a property refer back to the array without rooting it. */
-[[nodiscard]] inline Value array_properties(const Array<Value>& values, bool create = false) {
+/**
+ * The named properties a program gives an array or a function: an object of
+ * their own, none until one is written or `create` asks for it. Its weak key
+ * follows the array's storage or the function across copies, and lets a
+ * property refer back to its owner without rooting it.
+ */
+[[nodiscard]] inline Value named_properties(const js::WeakKey& owner, bool create) {
     struct Table {
         std::optional<js::WeakMap<Value>> properties;
     };
     auto& table = js::realm_scratch<Table>().properties;
     if (table) {
-        const auto own = table->get(values.retained_storage());
+        const auto own = table->get(owner);
         if (own.has_value())
             return *own;
     }
@@ -4480,8 +4861,14 @@ namespace detail {
     if (!table)
         table.emplace();
     Value own = make_literal();
-    table->set(values.retained_storage(), own);
+    table->set(owner, own);
     return own;
+}
+[[nodiscard]] inline Value array_properties(const Array<Value>& values, bool create = false) {
+    return named_properties(values.retained_storage(), create);
+}
+[[nodiscard]] inline Value function_properties(const Function& function, bool create = false) {
+    return named_properties(function_key(function), create);
 }
 } // namespace detail
 
@@ -4517,7 +4904,7 @@ namespace detail {
             }
         }
         if (target.internal.index() != 0)
-            if (auto answered = detail::internal_get(target, key)) {
+            if (auto answered = detail::internal_get(object, key)) {
                 if (key == shared::accessor_keys::typed::kLength && !target.dictionary &&
                     detail::typed_numbers_of(target.internal))
                     cache.record({target.shape, nullptr, 0, 0, PropertyCache::Kind::typed_length});
@@ -4548,13 +4935,14 @@ namespace detail {
                 cache.record({target.shape, method, 0, 0, PropertyCache::Kind::class_method});
             return method_value(*method);
         }
-        // An error's name, unless its own, is its library error class's prototype's.
-        if (key == "name")
+        // An error's name and message, unless its own, are its library error class's prototype's.
+        if (key == "name" || key == "message")
             if (const Class* library = detail::library_error_class(target.shape->owner()))
-                return Value(std::string(library->name));
+                return Value(key == "name" ? std::string(library->name) : std::string());
         // An instance's constructor is its class.
-        if (key == "constructor" && target.shape->owner())
+        if (key == "constructor" && target.shape->owner() && !is_arguments(target))
             return class_value(*target.shape->owner());
+        detail::refuse_unrepresented(target.shape->owner(), key);
         if (js::object_prototype_has_property(key))
             return detail::object_prototype_member(key);
         if (target.internal.index() == 0 && !target.shape->is_dictionary())
@@ -4590,6 +4978,8 @@ namespace detail {
             const auto unit = js::string_index(*text, static_cast<double>(*index));
             return unit.has_value() ? Value(*unit) : Value();
         }
+        if (key == "@@iterator")
+            return detail::string_iterator_function();
         return detail::prototype_read("a string",
                                       {"at",
                                        "charAt",
@@ -4629,26 +5019,30 @@ namespace detail {
     }
     if (const auto* function = object.get_if<Function>()) {
         // Its own properties, which the program gave it, first.
-        if (const Value* own = detail::function_own_properties(*function))
-            if ((*own->get_if<ObjectRef>())->shape->find(key)) {
-                PropertyCache own_cache;
-                return get(*own, key, own_cache);
-            }
+        const Value own = detail::function_properties(*function);
+        if (const auto* properties = own.get_if<ObjectRef>())
+            if (const auto slot = (*properties)->shape->find(key))
+                return own_value(object, **properties, *slot);
         // A class's value answers its static methods.
-        if (const Class* cls = detail::class_of(*function))
-            for (const auto& method : cls->statics)
-                if (method.name == key)
-                    return method_value(method);
-        return detail::prototype_read(
-            "a function",
-            {"name", "length", "call", "apply", "bind", "toString", "prototype", "constructor"},
-            key);
+        if (const auto* method = find_static(detail::class_of(*function), key)) {
+            if (!method->thunk)
+                detail::unrepresented_member("a class", key);
+            return method_value(*method);
+        }
+        return detail::prototype_read("a function", detail::function_members, key);
     }
     if (object.is<BigInt>())
         return detail::prototype_read(
             "a bigint", {"toString", "toLocaleString", "valueOf", "constructor"}, key);
     if (object.is<bool>())
         return detail::prototype_read("a boolean", {"toString", "valueOf", "constructor"}, key);
+    if (const auto* symbol = object.get_if<js::Symbol>()) {
+        if (key == "description") {
+            const auto description = symbol->description();
+            return description.has_value() ? Value(*description) : Value();
+        }
+        return detail::prototype_read("a symbol", {"toString", "valueOf", "constructor"}, key);
+    }
     return detail::prototype_read("a number",
                                   {"toExponential", "toFixed", "toLocaleString", "toPrecision",
                                    "toString", "valueOf", "constructor"},
@@ -4785,18 +5179,28 @@ own_property_slot(const Object& target, std::string_view key,
 }
 
 namespace detail {
+/** `object.key = value` of a native object: false where neither it nor the engine takes the write. */
+[[nodiscard]] inline bool write_engine_member(const EngineObject& object, std::string_view key,
+                                              const Value& value) {
+    if (object.set_member(key, value))
+        return true;
+    const auto& reads = engine_object_reads();
+    return (reads.set && reads.set(object, key, value)) ||
+           (reads.worker_set && reads.worker_set(object, key, value));
+}
+
 /** Adds a data property: a capped transition of a shared shape, or in place in a dictionary. */
 inline void add_property(Object& target, std::string_view key, const Value& value, bool accessor,
-                         PropertyCache* cache) {
+                         PropertyCache* cache, bool enumerable = true) {
     if (target.dictionary) {
-        target.push_dictionary_property({std::string(key), true, accessor});
-    } else if (const Shape* next = target.shape->try_with(key, true, accessor)) {
+        target.push_dictionary_property({std::string(key), enumerable, accessor});
+    } else if (const Shape* next = target.shape->try_with(key, enumerable, accessor)) {
         if (cache)
             cache->record({target.shape, next, 0, static_cast<std::uint32_t>(target.slots.size()),
                            PropertyCache::Kind::transition});
         target.shape = next;
     } else {
-        target.push_dictionary_property({std::string(key), true, accessor});
+        target.push_dictionary_property({std::string(key), enumerable, accessor});
     }
     target.slots.push_back(value);
 }
@@ -4819,7 +5223,7 @@ inline void set(const Value& object, std::string_view key, const Value& value, P
             }
             return;
         }
-        if (target.internal.index() != 0 && detail::internal_set(target, key, value))
+        if (target.internal.index() != 0 && detail::internal_set(object, key, value))
             return;
         if (const auto* accessor = find_accessor(target.shape->owner(), key)) {
             detail::write_class_accessor(object, *accessor, value);
@@ -4852,15 +5256,9 @@ inline void set(const Value& object, std::string_view key, const Value& value, P
     if (const auto* engine_object = object.get_if<EngineObject>()) {
         if (const Value* view = engine_object->typed_view())
             return set(*view, key, value, cache, strictness);
-        if (engine_object->set_member(key, value))
-            return;
-        if (const auto write = engine_object_reads().set)
-            if (write(*engine_object, key, value))
-                return;
-        if (const auto write = engine_object_reads().worker_set)
-            if (write(*engine_object, key, value))
-                return;
-        detail::dynamic_engine_object("property write of '" + std::string(key) + "'");
+        if (!detail::write_engine_member(*engine_object, key, value))
+            detail::dynamic_engine_object("property write of '" + std::string(key) + "'");
+        return;
     }
     if (is_nullish(object))
         detail::nullish_property(object, key, "set");
@@ -4898,11 +5296,17 @@ inline void set(const Value& object, std::string_view key, const Value& value, P
     }
     // A function is an object: its properties are its own object's.
     if (const auto* function = object.get_if<Function>()) {
-        auto [own, created] = detail::function_properties().try_emplace(function->identity());
-        if (created)
-            own->second = make_literal();
+        const Value own = detail::function_properties(*function, true);
+        const Object& properties = **own.get_if<ObjectRef>();
+        const auto slot = properties.shape->find(key);
+        if (slot && properties.shape->properties()[*slot].accessor)
+            return detail::write_accessor(object, key, properties.slots[*slot], value, strictness);
+        if (const auto* member = find_static(detail::class_of(*function), key);
+            member && !member->thunk)
+            throw Unsupported("A write of '" + std::string(key) +
+                              "' on a class is not represented.");
         PropertyCache own_cache;
-        set(own->second, key, value, own_cache, strictness);
+        set(own, key, value, own_cache, strictness);
         return;
     }
     detail::failed_write(strictness, "Cannot create property '" + std::string(key) + "' on " +
@@ -4938,8 +5342,32 @@ inline void set_field(const Value& object, const Shape& shape, std::uint32_t slo
     set(object, key, value, miss_cache, strictness);
 }
 
-/** A property key: its string. */
-[[nodiscard]] inline std::string property_key(const Value& key) { return to_string(key); }
+/** `Symbol(description)`: a new symbol. */
+[[nodiscard]] inline Value make_symbol(const Value& description) {
+    return Value(js::Symbol::create(description.is<Undefined>()
+                                        ? js::Nullable<std::string>()
+                                        : js::Nullable<std::string>(to_string(description))));
+}
+
+/** The symbol `value` is, a TypeError where it is none. */
+[[nodiscard]] inline const js::Symbol& symbol_of(const Value& value) {
+    const auto* symbol = value.get_if<js::Symbol>();
+    if (!symbol)
+        throw js::NamedError("TypeError", type_name(value) + " is not a symbol");
+    return *symbol;
+}
+
+/** `Symbol.keyFor(symbol)`. */
+[[nodiscard]] inline Value symbol_key_for(const Value& symbol) {
+    const auto key = symbol_of(symbol).registry_key();
+    return key.has_value() ? Value(*key) : Value();
+}
+
+/** A property key: its string, or the text a symbol's properties are held under. */
+[[nodiscard]] inline std::string property_key(const Value& key) {
+    const auto* symbol = key.get_if<js::Symbol>();
+    return symbol ? symbol->key() : to_string(key);
+}
 
 namespace detail {
 // A numeric property name of a typed array never creates an ordinary
@@ -5175,14 +5603,26 @@ auto native_pop_optional(Values&& values)
     using T = typename std::remove_cvref_t<Values>::value_type;
     if (values.empty())
         return std::nullopt;
+    const bool held = js::slot_holds(values, values.size() - 1);
     T last = std::move(values.back());
     values.pop_back();
+    if (!held)
+        return std::nullopt;
     if constexpr (NullIsHole) {
         if (!last)
             return std::nullopt;
     }
     return last;
 }
+
+namespace detail {
+/** The element a removal takes out of a native array: an empty slot's as `js::array_item` reads it, NaN as a number. */
+template <typename T> [[nodiscard]] T taken_item(js::Array<T>& values, std::size_t index) {
+    if constexpr (!std::is_same_v<T, double>)
+        static_cast<void>(js::array_item(values, index));
+    return std::move(values[index]);
+}
+} // namespace detail
 
 /** `values.pop()` of a native array: none (undefined, NaN as a number) when empty. */
 template <typename Values>
@@ -5194,7 +5634,7 @@ auto native_pop(Values&& values) -> typename std::remove_cvref_t<Values>::value_
         else
             return T();
     }
-    T last = std::move(values.back());
+    T last = detail::taken_item(values, values.size() - 1);
     values.pop_back();
     return last;
 }
@@ -5206,8 +5646,11 @@ auto native_shift_optional(Values&& values)
     using T = typename std::remove_cvref_t<Values>::value_type;
     if (values.empty())
         return std::nullopt;
+    const bool held = js::slot_holds(values, 0);
     T first = std::move(values.front());
-    values.erase(values.begin());
+    values.erase(values.elements().begin());
+    if (!held)
+        return std::nullopt;
     if constexpr (NullIsHole) {
         if (!first)
             return std::nullopt;
@@ -5225,8 +5668,8 @@ auto native_shift(Values&& values) -> typename std::remove_cvref_t<Values>::valu
         else
             return T();
     }
-    T first = std::move(values.front());
-    values.erase(values.begin());
+    T first = detail::taken_item(values, 0);
+    values.erase(values.elements().begin());
     return first;
 }
 
@@ -5235,10 +5678,18 @@ template <typename T, typename... Items>
 double native_unshift(js::Array<T>& values, Items&&... items) {
     if constexpr (sizeof...(Items) > 0) {
         std::array<T, sizeof...(Items)> inserted{T(std::forward<Items>(items))...};
-        values.insert(values.begin(), std::make_move_iterator(inserted.begin()),
+        values.insert(values.elements().begin(), std::make_move_iterator(inserted.begin()),
                       std::make_move_iterator(inserted.end()));
     }
     return static_cast<double>(values.size());
+}
+
+/** `values.copyWithin(target, start, end)` of a native array: the array. */
+template <typename T>
+js::Array<T> native_copy_within(js::Array<T> values, double target, double start = 0.0,
+                                double end = std::numeric_limits<double>::infinity()) {
+    js::array_copy_within(values, target, start, end);
+    return values;
 }
 
 /** `values.reverse()` of a native array: reverses in place and returns the array. */
@@ -5263,9 +5714,10 @@ js::Array<T> native_splice(js::Array<T> values, double start, std::optional<doub
 template <typename T>
 js::Array<T> native_splice_spread(js::Array<T> values, double start, std::optional<double> count,
                                   const js::Array<T>& spread) {
-    return js::array_splice_insertions(values, start,
-                                       count.value_or(std::numeric_limits<double>::infinity()),
-                                       std::vector<T>(spread.begin(), spread.end()));
+    js::Array<T> items;
+    items.append_range(spread);
+    return js::array_splice_insertions(
+        values, start, count.value_or(std::numeric_limits<double>::infinity()), items);
 }
 
 /** `values.fill(value, start, end)` of a native array: the array. */
@@ -5288,6 +5740,12 @@ Out native_slice(const js::Array<T>& values, Project&& project,
         values.size(), start.value_or(0.0), end.value_or(std::numeric_limits<double>::infinity()));
     Out sliced;
     sliced.reserve(last - first);
+    if (values.has_empty_slots()) [[unlikely]] {
+        js::array_append_projected(
+            sliced, js::array_slice(values, static_cast<double>(first), static_cast<double>(last)),
+            project, js::Holes::kept);
+        return sliced;
+    }
     for (std::size_t index = first; index < last; ++index)
         sliced.push_back(project(values[index]));
     return sliced;
@@ -5301,66 +5759,30 @@ js::Array<T> native_slice(const js::Array<T>& values, std::optional<double> star
                            end.value_or(std::numeric_limits<double>::infinity()));
 }
 
-// The callback methods of a native array: `callback(element, index)` over
-// the length the call starts with, each element copied before the call (a
-// callback may grow the array).
+// The callback methods of a native array (`js::array_visit`).
 template <typename T, typename F> void native_for_each(js::Array<T> values, F&& callback) {
-    const auto size = values.size();
-    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        const T element = read_now(values[index]);
-        callback(element, static_cast<double>(index));
-    }
+    js::array_for_each(std::move(values), callback);
 }
 template <typename T, typename F> bool native_some(js::Array<T> values, F&& callback) {
-    const auto size = values.size();
-    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        const T element = read_now(values[index]);
-        if (callback(element, static_cast<double>(index)))
-            return true;
-    }
-    return false;
+    return js::array_some(std::move(values), callback);
 }
 template <typename T, typename F> bool native_every(js::Array<T> values, F&& callback) {
-    const auto size = values.size();
-    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        const T element = read_now(values[index]);
-        if (!callback(element, static_cast<double>(index)))
-            return false;
-    }
-    return true;
+    return js::array_every(std::move(values), callback);
 }
 template <typename T, typename F> double native_find_index(js::Array<T> values, F&& callback) {
-    const auto size = values.size();
-    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        const T element = read_now(values[index]);
-        if (callback(element, static_cast<double>(index)))
-            return static_cast<double>(index);
-    }
-    return -1.0;
+    return js::array_find_index(std::move(values), callback);
 }
 template <typename T, typename F> T native_find(js::Array<T> values, F&& callback) {
-    const auto size = values.size();
-    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        T element = values[index];
-        if (callback(element, static_cast<double>(index)))
-            return element;
-    }
-    return T();
+    return js::array_find<T>(std::move(values), callback);
 }
 template <bool NullIsHole = false, typename T, typename F>
 std::optional<T> native_find_optional(js::Array<T> values, F&& callback) {
-    const auto size = values.size();
-    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        T element = values[index];
-        if (callback(element, static_cast<double>(index))) {
-            if constexpr (NullIsHole) {
-                if (!element)
-                    return std::nullopt;
-            }
-            return element;
-        }
+    auto found = js::array_find<std::optional<T>>(std::move(values), callback);
+    if constexpr (NullIsHole) {
+        if (found && !*found)
+            return std::nullopt;
     }
-    return std::nullopt;
+    return found;
 }
 template <typename T, typename F> Value native_find_value(js::Array<T> values, F&& callback) {
     const auto found = native_find_optional(std::move(values), std::forward<F>(callback));
@@ -5369,41 +5791,12 @@ template <typename T, typename F> Value native_find_value(js::Array<T> values, F
 /** `values.filter(callback)` as an `Out`, another native array, of what `project` makes of each element kept. */
 template <typename Out, typename T, typename Project, typename F>
 Out native_filter(js::Array<T> values, Project&& project, F&& callback) {
-    Out kept;
-    const auto size = values.size();
-    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        T element = values[index];
-        if (callback(element, static_cast<double>(index)))
-            kept.push_back(project(std::move(element)));
-    }
-    return kept;
+    return js::array_filter<Out>(std::move(values), project, callback);
 }
 template <typename T, typename F> js::Array<T> native_filter(js::Array<T> values, F&& callback) {
     return native_filter<js::Array<T>>(std::move(values), std::identity{}, callback);
 }
 namespace detail {
-/**
- * A stable merge sort asking only whether `b` goes before `a`: a
- * comparator need not be consistent (std::stable_sort's would be undefined).
- */
-template <typename T, typename Before> void merge_sort(std::vector<T>& values, Before before) {
-    std::vector<T> merged(values.size());
-    for (std::size_t width = 1; width < values.size(); width *= 2) {
-        for (std::size_t low = 0; low < values.size(); low += 2 * width) {
-            const std::size_t middle = std::min(low + width, values.size());
-            const std::size_t high = std::min(low + 2 * width, values.size());
-            std::size_t left = low, right = middle, out = low;
-            while (left < middle && right < high)
-                merged[out++] =
-                    before(values[right], values[left]) ? values[right++] : values[left++];
-            while (left < middle)
-                merged[out++] = values[left++];
-            while (right < high)
-                merged[out++] = values[right++];
-        }
-        std::swap(values, merged);
-    }
-}
 /** Whether a sort puts an element last, never comparing it: an undefined one. */
 template <bool AbsentIsUndefined, typename T> bool sorts_last([[maybe_unused]] const T& element) {
     if constexpr (js::is_alternative_v<Undefined, T>)
@@ -5417,6 +5810,31 @@ template <bool AbsentIsUndefined, typename T> bool sorts_last([[maybe_unused]] c
 template <bool AbsentIsUndefined, typename T, typename Before>
 bool goes_before(const T& b, const T& a, Before&& before) {
     return !sorts_last<AbsentIsUndefined>(b) && (sorts_last<AbsentIsUndefined>(a) || before());
+}
+/**
+ * The elements a sort orders, copied: with empty slots, those leave their
+ * places first, the undefined ones after the elements, then the holes.
+ */
+template <typename T> std::vector<T> sorted_items(js::Array<T>& values) {
+    const auto& elements = values.elements();
+    if (!values.has_empty_slots()) [[likely]]
+        return std::vector<T>(elements.begin(), elements.end());
+    std::vector<T> items;
+    std::size_t undefined = 0;
+    const std::size_t size = values.size();
+    for (std::size_t index = 0; index < size; ++index) {
+        const js::Slot slot = values.slot(index);
+        if (slot == js::Slot::element)
+            items.push_back(values[index]);
+        undefined += slot == js::Slot::undefined ? 1u : 0u;
+    }
+    values.clear();
+    values.insert(values.end(), items.begin(), items.end());
+    if constexpr (std::default_initializable<T>) {
+        values.grow_empty(items.size() + undefined, js::Slot::undefined);
+        values.grow_empty(size);
+    }
+    return items;
 }
 /** The text a sort without a comparator orders an element by; an absent one's is null's, undefined going last anyway. */
 template <typename T> std::string sorted_text(const T& element) {
@@ -5439,8 +5857,8 @@ template <typename T> std::string sorted_text(const T& element) {
  */
 template <bool UndefinedLast = false, typename T, typename F>
 js::Array<T> native_sort(js::Array<T> values, F&& compare) {
-    std::vector<T> items(values.begin(), values.end());
-    detail::merge_sort(items, [&](const T& b, const T& a) {
+    auto items = detail::sorted_items(values);
+    js::merge_sort(items, [&](const T& b, const T& a) {
         return detail::goes_before<UndefinedLast>(b, a, [&] { return compare(b, a) < 0; });
     });
     for (std::size_t index = 0; index < items.size() && index < values.size(); ++index)
@@ -5452,15 +5870,15 @@ js::Array<T> native_sort(js::Array<T> values, F&& compare) {
 template <bool UndefinedLast = false, typename T>
 js::Array<T> native_sort_text(js::Array<T> values) {
     if constexpr (std::is_convertible_v<const T&, std::string_view>) {
-        std::vector<T> items(values.begin(), values.end());
-        detail::merge_sort(items, [](const T& b, const T& a) { return string_less(b, a); });
-        std::ranges::move(items, values.begin());
+        auto items = detail::sorted_items(values);
+        js::merge_sort(items, [](const T& b, const T& a) { return string_less(b, a); });
+        std::ranges::move(items, values.elements().begin());
     } else {
         std::vector<std::pair<std::string, T>> items;
         items.reserve(values.size());
-        for (const auto& value : values)
+        for (const auto& value : detail::sorted_items(values))
             items.emplace_back(detail::sorted_text(value), value);
-        detail::merge_sort(items, [](const auto& b, const auto& a) {
+        js::merge_sort(items, [](const auto& b, const auto& a) {
             return detail::goes_before<UndefinedLast>(
                 b.second, a.second, [&] { return string_less(b.first, a.first); });
         });
@@ -5470,17 +5888,11 @@ js::Array<T> native_sort_text(js::Array<T> values) {
     return values;
 }
 
-/** A dynamic array's `map` whose results native code holds, which are none for a hole. */
-template <typename F> auto native_map(const Value& array, F&& callback);
+/** A dynamic array's `map` whose results native code holds. */
+template <typename F> auto native_map(const Value array, F&& callback);
 
 template <typename T, typename F> auto native_map(js::Array<T> values, F&& callback) {
-    js::Array<std::remove_cvref_t<std::invoke_result_t<F&, const T&, double>>> mapped;
-    const auto size = values.size();
-    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        const T element = read_now(values[index]);
-        mapped.push_back(callback(element, static_cast<double>(index)));
-    }
-    return mapped;
+    return js::array_map(std::move(values), callback);
 }
 
 /** `Array.from({ length }, callback)`: the callback's result for each index. */
@@ -5499,8 +5911,12 @@ template <typename T, typename Range>
     js::Array<T> out;
     if constexpr (requires { range.size(); })
         out.reserve(range.size());
-    for (const auto& item : range)
-        out.push_back(static_cast<T>(item));
+    if constexpr (detail::is_native_array<Range>)
+        js::array_append_projected(out, range,
+                                   [](const auto& item) { return static_cast<T>(item); });
+    else
+        for (const auto& item : range)
+            out.push_back(static_cast<T>(item));
     return out;
 }
 
@@ -5511,7 +5927,8 @@ template <typename T, typename S, typename Project>
     out.reserve(range.size());
     for (std::size_t index = 0; index < range.size(); ++index) {
         const S item = read_now(range[index]);
-        out.push_back(project(item, static_cast<double>(index)));
+        out.push_back(js::call_for_element(project, js::slot_holds(range, index) ? &item : nullptr,
+                                           static_cast<double>(index)));
     }
     return out;
 }
@@ -5539,46 +5956,35 @@ template <typename T, typename Range, typename Project>
 template <typename Out, typename T, typename F, typename Append>
 Out native_flat_map(js::Array<T> values, F&& callback, Append&& append) {
     Out out;
-    const auto size = values.size();
-    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        const T element = read_now(values[index]);
-        append(out, callback(element, static_cast<double>(index)));
-    }
+    js::array_visit(values, [&](const T* element, double index) {
+        append(out, js::call_for_element(callback, element, index));
+        return false;
+    });
     return out;
 }
 
 template <typename T, typename F> auto native_flat_map(js::Array<T> values, F&& callback) {
-    using Out = std::remove_cvref_t<std::invoke_result_t<F&, const T&, double>>;
-    return native_flat_map<Out>(std::move(values), callback,
-                                [](Out& out, const Out& chunk) { js::array_append(out, chunk); });
+    using Out = js::ElementResult<F, T>;
+    return native_flat_map<Out>(std::move(values), callback, [](Out& out, const Out& chunk) {
+        js::array_append(out, chunk, js::Holes::skipped);
+    });
 }
 
 /** `values.reduce(callback, initial)` over a native array. */
 template <typename T, typename Acc, typename F>
 Acc native_reduce(js::Array<T> values, F&& callback, Acc acc) {
-    const auto size = values.size();
-    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        const T element = read_now(values[index]);
-        acc = callback(acc, element, static_cast<double>(index));
-    }
-    return acc;
+    return js::array_reduce(std::move(values), callback, std::move(acc));
 }
 
 /** `values.reduceRight(callback, initial)` over a native array. */
 template <typename T, typename Acc, typename F>
 Acc native_reduce_right(js::Array<T> values, F&& callback, Acc acc) {
-    for (std::size_t index = values.size(); index-- > 0;) {
-        if (index >= values.size())
-            continue;
-        const T element = read_now(values[index]);
-        acc = callback(acc, element, static_cast<double>(index));
-    }
-    return acc;
+    return js::array_reduce_right(std::move(values), callback, std::move(acc));
 }
 
 /** A native primitive or engine-handle array's `values[index]` as a value: undefined out of range. */
 template <typename T> [[nodiscard]] Value native_element(const js::Array<T>& values, double index) {
-    if (!js::array_has_index(values, index))
+    if (!js::array_holds(values, index))
         return Value();
     if constexpr (HeldUnboxed<T> || std::is_same_v<T, Value>)
         return box(T(values[js::array_index(index)]));
@@ -5598,10 +6004,19 @@ template <typename T>
     return value;
 }
 
-/** A native array's `values[index]` its program says is present: none (`native_element_optional`) is refused (`throw_absent`). */
+/** Whether `values[index]` gives a value its program says is present: an object's hole gives a reference to none, which its use refuses. */
+template <typename T>
+[[nodiscard]] bool native_element_given(const js::Array<T>& values, double index) {
+    if constexpr (js::is_ref_v<T>)
+        return js::array_has_index(values, index);
+    else
+        return js::array_holds(values, index);
+}
+
+/** A native array's `values[index]` its program says is present: none (`native_element_given`) is refused (`throw_absent`). */
 template <bool NullIsHole = false, typename T>
 [[nodiscard]] T native_element_present(const js::Array<T>& values, double index, const char* site) {
-    if (!js::array_has_index(values, index)) [[unlikely]]
+    if (!native_element_given(values, index)) [[unlikely]]
         detail::throw_absent<T>(site);
     if constexpr (NullIsHole)
         if (!values[js::accepted_index(index)]) [[unlikely]]
@@ -5613,7 +6028,7 @@ template <bool NullIsHole = false, typename T>
 template <bool NullIsHole = false, typename T>
 [[nodiscard]] const js::Ref<T>& native_element_present_in(const js::Array<js::Ref<T>>& values,
                                                           double index, const char* site) {
-    if (!js::array_has_index(values, index)) [[unlikely]]
+    if (!native_element_given(values, index)) [[unlikely]]
         detail::throw_absent<T>(site);
     const js::Ref<T>& entry = values[js::accepted_index(index)];
     if constexpr (NullIsHole)
@@ -5633,7 +6048,7 @@ template <typename T>
 /** A native array's `values[index]` held as an optional: none out of range (or at a null hole when `NullIsHole`). */
 template <bool NullIsHole = false, typename T>
 [[nodiscard]] std::optional<T> native_element_optional(const js::Array<T>& values, double index) {
-    if (!js::array_has_index(values, index))
+    if (!js::array_holds(values, index))
         return std::nullopt;
     T entry(values[js::array_index(index)]);
     if constexpr (NullIsHole) {
@@ -5641,6 +6056,25 @@ template <bool NullIsHole = false, typename T>
             return std::nullopt;
     }
     return entry;
+}
+
+/** Which of its absent values a native array's `values[index]` is asked to be. */
+enum class ElementAbsence : std::uint8_t { null, undefined, either };
+
+/** Whether `values[index]` is absent so, its elements holding null alone where they are none, read in place. */
+template <ElementAbsence Asked, typename T>
+[[nodiscard]] bool native_element_absent(const js::Array<T>& values, double index) {
+    if (!js::array_holds(values, index))
+        return Asked != ElementAbsence::null;
+    if constexpr (Asked == ElementAbsence::undefined) {
+        return false;
+    } else {
+        const T& element = values[js::array_index(index)];
+        if constexpr (requires { std::holds_alternative<Null>(element); })
+            return std::holds_alternative<Null>(element);
+        else
+            return !element;
+    }
 }
 
 namespace detail {
@@ -5763,14 +6197,6 @@ template <typename V>
     return native_map_find(record, key);
 }
 
-/** A native dictionary's `object[key]` its type says is present: refused where absent. */
-template <typename V>
-[[nodiscard]] V record_get(const js::Dictionary<std::string, V>& record, const std::string& key) {
-    if (!record.has(key))
-        throw Unsupported("A native dictionary's key '" + key + "' is absent.");
-    return native_map_get(record, key);
-}
-
 /** A native dictionary's `object[key] = value`: an own property, never the prototype's setter. */
 template <typename V>
 void record_set(js::Dictionary<std::string, V> record, const std::string& key, V value) {
@@ -5848,7 +6274,7 @@ template <typename T> constexpr NativeKind native_kind() {
 }
 template <typename T> std::optional<Value> native_item(const T& object, double index) {
     if constexpr (is_native_array<T>)
-        return js::array_has_index(object, index)
+        return js::array_holds(object, index)
                    ? box_native<typename T::value_type>(object[js::array_index(index)])
                    : Value();
     else if constexpr (is_native_typed<T>)
@@ -5893,10 +6319,9 @@ template <typename T> std::optional<Value> native_member(const T& object, std::s
         return std::nullopt;
     } else if constexpr (is_native_dictionary<T>) {
         const std::string name(key);
-        if (!object.has(name)) {
-            require_own_key(name);
-            return Value();
-        }
+        if (!object.has(name))
+            return js::object_prototype_has_property(name) ? object_prototype_member(name)
+                                                           : Value();
         return box_native(DictionaryValue<T>(native_map_get(object, name)));
     } else {
         if constexpr (requires { object.size(); })
@@ -6015,10 +6440,10 @@ void native_map_for_each(const js::Map<K, V>& map, Fn&& fn) {
         fn(entry.second, entry.first);
 }
 
-/** A native number array's `values[index]` as `number_or_nan` reads it. */
+/** A native number array's `values[index]` as `number_or_nan` reads it: NaN for an empty slot too. */
 [[nodiscard]] inline double native_number_or_nan(const js::Array<double>& values, double index) {
-    return js::array_has_index(values, index) ? values[js::accepted_index(index)]
-                                              : std::numeric_limits<double>::quiet_NaN();
+    return js::array_holds(values, index) ? values[js::accepted_index(index)]
+                                          : std::numeric_limits<double>::quiet_NaN();
 }
 
 /**
@@ -6049,6 +6474,10 @@ template <typename T>
     if (const auto* values = object.get_if<Array<Value>>();
         values && js::array_has_index(*values, index))
         return number_or_nan((*values)[js::accepted_index(index)]);
+    if (const auto* boxed = object.get_if<EngineObject>())
+        if (const auto* numbers = boxed->get_if<js::Array<double>>();
+            numbers && js::array_has_index(*numbers, index))
+            return (*numbers)[js::accepted_index(index)];
     return number_or_nan(element(object, index));
 }
 
@@ -6198,13 +6627,18 @@ namespace detail {
 /** What the handler's trap `name` answers of the target and `arguments`; none where it has none. */
 template <typename... Arguments>
 [[nodiscard]] std::optional<Value> call_trap(const std::pair<Value, Value>& proxied,
-                                             std::string_view name, Arguments&&... arguments) {
+                                             std::string_view name, std::string_view key,
+                                             Arguments&&... arguments) {
     const auto& [target, handler] = proxied;
     PropertyCache cache;
     const Value trap = get(handler, name, cache);
     if (!trap.is<Function>())
         return std::nullopt;
-    return call(trap, handler, Args{target, std::forward<Arguments>(arguments)...});
+    if (js::Symbol::is_key(key))
+        throw Unsupported("A Proxy's `" + std::string(name) + "` trap given a symbol key.");
+    const Value given =
+        key == "@@iterator" ? Value(js::Symbol::iterator()) : Value(std::string(key));
+    return call(trap, handler, Args{target, given, std::forward<Arguments>(arguments)...});
 }
 } // namespace detail
 
@@ -6212,34 +6646,42 @@ template <typename... Arguments>
 [[nodiscard]] inline bool has_property(const Value& object, const Value& key) {
     const std::string name = property_key(key);
     if (const auto* proxied = detail::proxied(object)) {
-        const auto answered = detail::call_trap(*proxied, "has", Value(name));
+        const auto answered = detail::call_trap(*proxied, "has", name);
         return answered ? truthy(*answered) : has_property(proxied->first, key);
     }
-    if (const auto* reference = object.get_if<ObjectRef>()) {
+    const auto* reference = object.get_if<ObjectRef>();
+    const auto* function = object.get_if<Function>();
+    const auto* engine_object = object.get_if<EngineObject>();
+    const bool array = object.is<Array<Value>>() || (engine_object && engine_object->is_array());
+    if ((reference || function || array) && has_own(object, name))
+        return true;
+    if (reference) {
         const Object& target = **reference;
-        if (const auto* numbers = detail::typed_numbers_of(target.internal))
-            if (const auto index = detail::index_key(name))
-                return *index < detail::typed_length(*numbers);
-        if (target.internal.index() != 0 && detail::internal_get(target, name))
+        // An index a typed array does not hold names nothing, its prototype's members included.
+        if (detail::typed_numbers_of(target.internal) && detail::index_key(name))
+            return false;
+        if (target.internal.index() != 0 && detail::internal_get(object, name))
             return true;
-        if (name == "name" && detail::library_error_class(target.shape->owner()))
+        if ((name == "name" || name == "message") &&
+            detail::library_error_class(target.shape->owner()))
             return true;
-        return target.shape->find(name).has_value() || find_method(target.shape->owner(), name) ||
+        return find_method(target.shape->owner(), name) ||
                find_accessor(target.shape->owner(), name) ||
+               find_unrepresented(target.shape->owner(), name) ||
                js::object_prototype_has_property(name);
     }
-    if (object.is<Array<Value>>()) {
-        if (has_own(object, name))
-            return true;
+    if (array) {
         const auto& members = detail::array_prototype_members;
         return std::find(members.begin(), members.end(), name) != members.end() ||
+               name == "@@iterator" || js::object_prototype_has_property(name);
+    }
+    if (function) {
+        const auto& members = detail::function_members;
+        return find_static(detail::class_of(*function), name) ||
+               std::find(members.begin(), members.end(), name) != members.end() ||
                js::object_prototype_has_property(name);
     }
-    if (const auto* function = object.get_if<Function>())
-        if (const Value* own = detail::function_own_properties(*function))
-            if ((*own->get_if<ObjectRef>())->shape->find(name))
-                return true;
-    if (const auto* engine_object = object.get_if<EngineObject>()) {
+    if (engine_object) {
         if (const Value* view = engine_object->typed_view())
             return has_property(*view, key);
         if (const auto answered = engine_object->has_member(name))
@@ -6250,6 +6692,9 @@ template <typename... Arguments>
         if (const auto has = engine_object_reads().worker_has)
             if (const auto answered = has(*engine_object, name))
                 return *answered;
+        if (engine_object->is_collection() &&
+            detail::collection_method(engine_object->kind(), name))
+            return true;
         detail::dynamic_engine_object("`in` test");
     }
     throw js::NamedError("TypeError", "Cannot use 'in' operator to search for '" + name + "' in " +
@@ -6257,21 +6702,40 @@ template <typename... Arguments>
 }
 
 /**
- * `new Error(message, options)`: an options object having `cause` gives
- * the error an own non-enumerable `cause`, read once; another options
- * value gives none.
+ * What an error constructor's `options` gives `error`: an object having
+ * `cause` an own non-enumerable `cause`, read once; another value none.
  */
-[[nodiscard]] inline Value make_error(std::string_view name, std::string message,
+inline void define_error_cause(const Value& error, const Value& options) {
+    if (!is_object_like(options) || !has_property(options, Value(std::string("cause"))))
+        return;
+    PropertyCache cache;
+    const Value cause = get(options, "cause", cache);
+    detail::add_property(**error.get_if<ObjectRef>(), "cause", cause, false, nullptr, false);
+}
+
+/** `new Error(message, options)`. */
+[[nodiscard]] inline Value make_error(std::string_view name, std::optional<std::string> message,
                                       const Value& options) {
     Value error = make_error(name, std::move(message));
-    if (!is_object_like(options) || !has_property(options, Value(std::string("cause"))))
-        return error;
-    PropertyCache cache;
-    Value cause = get(options, "cause", cache);
-    Object& target = **error.get_if<ObjectRef>();
-    target.shape = &target.shape->with("cause", false);
-    target.slots.push_back(std::move(cause));
+    define_error_cause(error, options);
     return error;
+}
+
+/** The text of an error constructor's string argument: none for undefined, else its ToString. */
+[[nodiscard]] inline std::optional<std::string> error_text(const Value& argument) {
+    return argument.is<Undefined>() ? std::nullopt : std::optional(to_string(argument));
+}
+
+/** `make_error` of a message held as a value. */
+[[nodiscard]] inline Value make_error_of(std::string_view name, const Value& message,
+                                         const Value& options = Value()) {
+    return make_error(name, error_text(message), options);
+}
+
+/** `new DOMException(message, name)` of arguments held as values. */
+[[nodiscard]] inline Value make_dom_exception(const Value& message, const Value& name) {
+    std::string text = error_text(message).value_or("");
+    return make_dom_exception(std::move(text), error_text(name).value_or("Error"));
 }
 
 /**
@@ -6334,11 +6798,16 @@ inline constexpr std::size_t short_text = 64;
                : std::numeric_limits<double>::quiet_NaN();
 }
 
+/** `String.prototype.charCodeAt` of a string a function reads through its code units. */
+[[nodiscard]] inline double string_char_code_at(js::StringIndex& text, double index) {
+    return js::string_char_code_at(text, index);
+}
+
 namespace detail {
 /**
  * The method `key` names on `target`, a shape the site's cache has not
- * seen: empty where an accessor (a class's or the object's own) gives the
- * function to call, which no cache keeps.
+ * seen: empty where an accessor (a class's or the object's own) or
+ * `Object.prototype` gives the function to call, which no cache keeps.
  */
 [[nodiscard]] inline std::optional<MethodCache::Entry>
 resolve_method_entry(const Object& target, std::string_view key, MethodCache& cache) {
@@ -6352,8 +6821,12 @@ resolve_method_entry(const Object& target, std::string_view key, MethodCache& ca
         entry = {target.shape, nullptr, target.shape->version(), *slot};
     else if (const auto* method = find_method(target.shape->owner(), key))
         entry = {target.shape, method->thunk, target.shape->version(), 0};
-    else
+    else {
+        refuse_unrepresented(target.shape->owner(), key);
+        if (js::object_prototype_has_property(key))
+            return std::nullopt;
         throw js::NamedError("TypeError", "object." + std::string(key) + " is not a function");
+    }
     cache.record(entry);
     return entry;
 }
@@ -6515,6 +6988,18 @@ template <typename Table>
                 return self;
             if (name == "hasOwnProperty")
                 return Value(has_own(self, property_key(argument(arguments, 0))));
+            if (name == "propertyIsEnumerable") {
+                const std::string key = property_key(argument(arguments, 0));
+                if (const auto* object = self.get_if<ObjectRef>())
+                    if (const auto slot = (*object)->shape->find(key))
+                        return Value((*object)->shape->properties()[*slot].enumerable);
+                if (const auto* function = self.get_if<Function>()) {
+                    const Value own = function_properties(*function);
+                    return Value(own.is<ObjectRef>() && has_own(own, key));
+                }
+                return Value(has_own(self, key) &&
+                             !(key == "length" && (is_array(self) || self.is<std::string>())));
+            }
             throw Unsupported("Object.prototype." + name + " is not represented.");
         });
 }
@@ -6552,8 +7037,13 @@ namespace detail {
 [[nodiscard]] inline Value construct_weak_map(Args arguments);
 [[nodiscard]] inline Value construct_weak_set(Args arguments);
 [[nodiscard]] inline Value construct_array_buffer(Args arguments);
+[[nodiscard]] inline Value construct_weak_ref(Args arguments);
+[[nodiscard]] inline Value weak_ref_deref_method(const Value& self, Args arguments);
 [[nodiscard]] inline Value construct_regexp(Args arguments);
+[[nodiscard]] inline Value array_buffer_slice_method(const Value& self, Args arguments);
 [[nodiscard]] inline Value regexp_test_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value regexp_exec_method(const Value& self, Args arguments);
+[[nodiscard]] inline Value regexp_string_method(const Value& self, Args arguments);
 [[nodiscard]] inline Value construct_date(Args arguments);
 [[nodiscard]] inline Value date_time_method(const Value& self, Args arguments);
 [[nodiscard]] inline Value date_set_time_method(const Value& self, Args arguments);
@@ -6581,6 +7071,10 @@ namespace detail {
 [[nodiscard]] inline Value collection_keys_method(const Value& self, Args arguments);
 [[nodiscard]] inline Value collection_values_method(const Value& self, Args arguments);
 [[nodiscard]] inline Value collection_entries_method(const Value& self, Args arguments);
+/** `typed[Symbol.iterator]()`: an iterator of its elements. */
+[[nodiscard]] inline Value typed_iterator_method(const Value& self, Args arguments);
+/** `iterator[Symbol.iterator]()`: the iterator. */
+[[nodiscard]] inline Value iterator_self_method(const Value& self, Args) { return self; }
 } // namespace detail
 
 inline const Class map_class{"Map",
@@ -6593,7 +7087,8 @@ inline const Class map_class{"Map",
                               {"forEach", &detail::collection_for_each_method},
                               {"keys", &detail::collection_keys_method},
                               {"values", &detail::collection_values_method},
-                              {"entries", &detail::collection_entries_method}},
+                              {"entries", &detail::collection_entries_method},
+                              {"@@iterator", &detail::collection_entries_method}},
                              {},
                              &detail::construct_map,
                              {}};
@@ -6606,10 +7101,18 @@ inline const Class set_class{"Set",
                               {"forEach", &detail::collection_for_each_method},
                               {"keys", &detail::collection_keys_method},
                               {"values", &detail::collection_values_method},
-                              {"entries", &detail::collection_entries_method}},
+                              {"entries", &detail::collection_entries_method},
+                              {"@@iterator", &detail::collection_values_method}},
                              {},
                              &detail::construct_set,
-                             {}};
+                             {},
+                             {"union", "intersection", "difference", "symmetricDifference",
+                              "isSubsetOf", "isSupersetOf", "isDisjointFrom"}};
+namespace detail {
+inline const Method* collection_method(NativeKind kind, std::string_view key) {
+    return find_method(kind == NativeKind::map ? &map_class : &set_class, key);
+}
+} // namespace detail
 inline const Class weak_map_class{"WeakMap",
                                   nullptr,
                                   {{"get", &detail::collection_get_method},
@@ -6627,10 +7130,30 @@ inline const Class weak_set_class{"WeakSet",
                                   {},
                                   &detail::construct_weak_set,
                                   {}};
+inline const Class weak_ref_class{"WeakRef",
+                                  nullptr,
+                                  {{"deref", &detail::weak_ref_deref_method}},
+                                  {},
+                                  &detail::construct_weak_ref,
+                                  {}};
 inline const Class array_buffer_class{
-    "ArrayBuffer", nullptr, {}, {}, &detail::construct_array_buffer, {}};
+    "ArrayBuffer",
+    nullptr,
+    {{"slice", &detail::array_buffer_slice_method}},
+    {},
+    &detail::construct_array_buffer,
+    {},
+    {"resize", "resizable", "maxByteLength", "transfer", "transferToFixedLength"}};
 inline const Class regexp_class{
-    "RegExp", nullptr, {{"test", &detail::regexp_test_method}}, {}, &detail::construct_regexp, {}};
+    "RegExp",
+    nullptr,
+    {{"test", &detail::regexp_test_method},
+     {"exec", &detail::regexp_exec_method},
+     {"toString", &detail::regexp_string_method}},
+    {},
+    &detail::construct_regexp,
+    {},
+    {"compile", "dotAll", "hasIndices", "multiline", "sticky", "unicodeSets"}};
 /** Date: its time value and its UTC fields; local time is the platform's, which this runtime is not. */
 inline const Class date_class{
     "Date",
@@ -6657,30 +7180,64 @@ inline const Class date_class{
      {"setUTCMilliseconds", &detail::date_set_utc_method<js::DateField::milliseconds, 1>}},
     {},
     &detail::construct_date,
-    {}};
+    {},
+    {"getDate",
+     "getDay",
+     "getFullYear",
+     "getHours",
+     "getMilliseconds",
+     "getMinutes",
+     "getMonth",
+     "getSeconds",
+     "getTimezoneOffset",
+     "getYear",
+     "setDate",
+     "setFullYear",
+     "setHours",
+     "setMilliseconds",
+     "setMinutes",
+     "setMonth",
+     "setSeconds",
+     "setYear",
+     "toDateString",
+     "toGMTString",
+     "toLocaleDateString",
+     "toLocaleString",
+     "toLocaleTimeString",
+     "toString",
+     "toTimeString",
+     "toUTCString"}};
 
 namespace detail {
 /** A typed array class's table, by its element type. */
 template <typename T> struct TypedClass;
-#define BBL_IR_TYPED_CLASS(TYPE, NAME)                                                             \
+#define BBL_IR_TYPED_CLASS(TYPE)                                                                   \
     template <> struct TypedClass<TYPE> {                                                          \
         static inline const Class table{                                                           \
-            NAME,                                                                                  \
+            js::typed_array_name<TYPE>,                                                            \
             nullptr,                                                                               \
-            {},                                                                                    \
+            {{"@@iterator", &typed_iterator_method}},                                              \
             {},                                                                                    \
             &construct_typed<TYPE>,                                                                \
-            {{"from", &typed_from_static<TYPE>}, {"of", &typed_of_static<TYPE>}}};                 \
+            {{"from", &typed_from_static<TYPE>}, {"of", &typed_of_static<TYPE>}},                  \
+            {"at",       "copyWithin",    "entries",        "every",                               \
+             "fill",     "filter",        "find",           "findIndex",                           \
+             "findLast", "findLastIndex", "forEach",        "includes",                            \
+             "indexOf",  "join",          "keys",           "lastIndexOf",                         \
+             "map",      "reduce",        "reduceRight",    "reverse",                             \
+             "set",      "slice",         "some",           "sort",                                \
+             "subarray", "toReversed",    "toLocaleString", "toSorted",                            \
+             "toString", "values",        "with",           "BYTES_PER_ELEMENT"}};                 \
     };
-BBL_IR_TYPED_CLASS(std::int8_t, "Int8Array")
-BBL_IR_TYPED_CLASS(std::uint8_t, "Uint8Array")
-BBL_IR_TYPED_CLASS(js::ClampedByte, "Uint8ClampedArray")
-BBL_IR_TYPED_CLASS(std::int16_t, "Int16Array")
-BBL_IR_TYPED_CLASS(std::uint16_t, "Uint16Array")
-BBL_IR_TYPED_CLASS(std::int32_t, "Int32Array")
-BBL_IR_TYPED_CLASS(std::uint32_t, "Uint32Array")
-BBL_IR_TYPED_CLASS(float, "Float32Array")
-BBL_IR_TYPED_CLASS(double, "Float64Array")
+BBL_IR_TYPED_CLASS(std::int8_t)
+BBL_IR_TYPED_CLASS(std::uint8_t)
+BBL_IR_TYPED_CLASS(js::ClampedByte)
+BBL_IR_TYPED_CLASS(std::int16_t)
+BBL_IR_TYPED_CLASS(std::uint16_t)
+BBL_IR_TYPED_CLASS(std::int32_t)
+BBL_IR_TYPED_CLASS(std::uint32_t)
+BBL_IR_TYPED_CLASS(float)
+BBL_IR_TYPED_CLASS(double)
 #undef BBL_IR_TYPED_CLASS
 
 /** An object of a builtin class holding `internal`. */
@@ -6808,8 +7365,55 @@ namespace detail {
     return typed.buffer;
 }
 
-[[nodiscard]] inline std::optional<Value> internal_get(const Object& target, std::string_view key) {
+/**
+ * `key` of a proxy, or of the proxy its target is: its `get` trap's answer, or its target's
+ * property. A trap is given, and a getter runs on, the proxy that was read.
+ */
+[[nodiscard]] inline Value proxy_get(const std::pair<Value, Value>& pair, std::string_view key,
+                                     const Value& receiver) {
+    if (auto answered = call_trap(pair, "get", key, receiver))
+        return *std::move(answered);
+    const Value target = pair.first;
+    if (const auto* inner = proxied(target))
+        return proxy_get(*inner, key, receiver);
+    if (const auto* reference = target.get_if<ObjectRef>()) {
+        const Object& object = **reference;
+        if (const auto* accessor = find_accessor(object.shape->owner(), key))
+            return read_class_accessor(receiver, *accessor);
+        if (const auto slot = object.shape->find(key))
+            return own_value(receiver, object, *slot);
+    }
+    return get(target, key);
+}
+
+/** `proxy[key] = value`, as `proxy_get` reads. */
+inline void proxy_set(const std::pair<Value, Value>& pair, std::string_view key, const Value& value,
+                      const Value& receiver) {
+    if (const auto answered = call_trap(pair, "set", key, value, receiver)) {
+        if (!truthy(*answered))
+            throw js::NamedError("TypeError",
+                                 "'set' on proxy: trap returned falsish for property '" +
+                                     std::string(key) + "'");
+        return;
+    }
+    const Value target = pair.first;
+    if (const auto* inner = proxied(target))
+        return proxy_set(*inner, key, value, receiver);
+    if (const auto* reference = target.get_if<ObjectRef>()) {
+        const Object& object = **reference;
+        if (const auto* accessor = find_accessor(object.shape->owner(), key))
+            return write_class_accessor(receiver, *accessor, value);
+        if (const auto slot = object.shape->find(key);
+            slot && object.shape->properties()[*slot].accessor)
+            return write_accessor(receiver, key, object.slots[*slot], value, Strictness::strict);
+    }
+    PropertyCache cache;
+    set(target, key, value, cache);
+}
+
+[[nodiscard]] inline std::optional<Value> internal_get(const Value& object, std::string_view key) {
     namespace keys = shared::accessor_keys;
+    const Object& target = **object.get_if<ObjectRef>();
     if (const auto* numbers = detail::typed_numbers_of(target.internal)) {
         if (const auto index = index_key(key))
             return typed_element(*numbers, static_cast<double>(*index));
@@ -6845,17 +7449,8 @@ namespace detail {
             return Value(regexp->flags.find(flag) != std::string::npos);
         return std::nullopt;
     }
-    if (const auto* proxy = std::get_if<ProxyState>(&target.internal)) {
-        if (proxy->pair) {
-            const Value& real_target = proxy->pair->first;
-            if (auto answered =
-                    call_trap(*proxy->pair, "get", Value(std::string(key)), real_target))
-                return answered;
-            PropertyCache tc;
-            return get(real_target, key, tc);
-        }
-        return Value();
-    }
+    if (const auto* pair = proxied(object))
+        return proxy_get(*pair, key, object);
     if (const auto* buffer = std::get_if<js::ArrayBuffer>(&target.internal)) {
         if (key == keys::array_buffer::kByteLength)
             return Value(static_cast<double>(buffer->byte_length()));
@@ -6865,23 +7460,12 @@ namespace detail {
     return std::nullopt;
 }
 
-inline bool internal_set(Object& target, std::string_view key, const Value& value) {
-    if (const auto* proxy = std::get_if<ProxyState>(&target.internal)) {
-        if (proxy->pair) {
-            const Value& real_target = proxy->pair->first;
-            if (const auto answered =
-                    call_trap(*proxy->pair, "set", Value(std::string(key)), value, real_target)) {
-                if (!truthy(*answered))
-                    throw js::NamedError("TypeError",
-                                         "'set' on proxy: trap returned falsish for property '" +
-                                             std::string(key) + "'");
-                return true;
-            }
-            PropertyCache tc;
-            set(real_target, key, value, tc);
-        }
+inline bool internal_set(const Value& object, std::string_view key, const Value& value) {
+    if (const auto* pair = proxied(object)) {
+        proxy_set(*pair, key, value, object);
         return true;
     }
+    Object& target = **object.get_if<ObjectRef>();
     if (const auto* regexp = std::get_if<RegExpState>(&target.internal)) {
         if (key != shared::accessor_keys::regexp::kLastIndex)
             return false;
@@ -7080,9 +7664,14 @@ public:
     [[nodiscard]] std::optional<Value> present(std::size_t index) const {
         if (index >= size())
             return std::nullopt;
-        if (!values_)
-            return numbers_ ? typed_element(*numbers_, static_cast<double>(index))
-                            : native_->item(static_cast<double>(index));
+        if (numbers_)
+            return typed_element(*numbers_, static_cast<double>(index));
+        if (native_) {
+            auto item = native_->item(static_cast<double>(index));
+            const bool hole = (!item || item->is<Undefined>()) &&
+                              native_->has_own(std::to_string(index)) == false;
+            return hole ? std::nullopt : std::move(item);
+        }
         // The slot is read once: a mirrored array reads its element from what it mirrors.
         const Value& slot = (*values_)[index];
         return slot.is<Hole>() ? std::nullopt : std::optional<Value>(slot);
@@ -7149,6 +7738,14 @@ private:
         }
         return end();
     }
+    if (state.source.is<ObjectRef>()) {
+        // An `arguments` object, by its live length.
+        const double index = static_cast<double>(state.position);
+        if (!(index < to_number(get(state.source, "length"))))
+            return end();
+        ++state.position;
+        return element(state.source, index);
+    }
     throw std::logic_error("An iteration over a value that is no iterable.");
 }
 
@@ -7158,6 +7755,10 @@ namespace detail {
     static const Shape& result = Shape::literal({"value", "done"});
     return make_object(result, {std::move(value), Value(done)});
 }
+/** The result object of a generator's step. */
+[[nodiscard]] inline Value step_result(const js::Iterator<Value>::Result& step) {
+    return iterator_result(step.value ? *step.value : Value(), step.done);
+}
 /** `iterator.next()`: `{ value, done }`. */
 inline Value iterator_next(const Value& self, Args) {
     auto& state = receiver_of<IteratorState>(self, "Iterator.prototype.next");
@@ -7166,8 +7767,15 @@ inline Value iterator_next(const Value& self, Args) {
 }
 } // namespace detail
 
-inline const Class iterator_class{"Iterator", nullptr, {{"next", &detail::iterator_next}},
-                                  {},         nullptr, {}};
+inline const Class iterator_class{
+    "Iterator",
+    nullptr,
+    {{"next", &detail::iterator_next}, {"@@iterator", &detail::iterator_self_method}},
+    {},
+    nullptr,
+    {},
+    {"map", "filter", "take", "drop", "flatMap", "reduce", "toArray", "forEach", "some", "every",
+     "find"}};
 
 /** An iterator object over `source`: `map.keys()`, `set.entries()`, `array.values()`. */
 [[nodiscard]] inline Value make_iterator(const Value& source, IteratorState::Kind kind) {
@@ -7175,26 +7783,87 @@ inline const Class iterator_class{"Iterator", nullptr, {{"next", &detail::iterat
 }
 
 namespace detail {
+inline Value typed_iterator_method(const Value& self, Args) {
+    if (!typed_values(self))
+        throw js::NamedError("TypeError", "this is not a typed array.");
+    return make_iterator(self, IteratorState::Kind::values);
+}
+/** A string's code points, each a string: what its iteration gives. */
+[[nodiscard]] inline Array<Value> string_points(const std::string& text) {
+    Array<Value> points;
+    for (const auto& point : js::string_characters(text))
+        points.push_back(Value(point));
+    return points;
+}
+inline Value string_iterator_function() {
+    struct Slot {
+        Value function = Value(Function([](const Value& self, Args) {
+            if (is_nullish(self))
+                throw js::NamedError(
+                    "TypeError", "String.prototype[Symbol.iterator] called on null or undefined");
+            return make_iterator(Value(string_points(to_string(self))),
+                                 IteratorState::Kind::values);
+        }));
+    };
+    return js::realm_scratch<Slot>().function;
+}
+
+/** What every `arguments` object of a realm holds beside its values: one function each. */
+struct ArgumentsMembers {
+    Value iterator = array_prototype_read("@@iterator");
+    Value callee = [] {
+        const Value poison(Function([](const Value&, Args) -> Value {
+            throw js::NamedError("TypeError",
+                                 "'caller', 'callee', and 'arguments' properties may not be "
+                                 "accessed on strict mode functions or the arguments objects for "
+                                 "calls to them");
+        }));
+        return accessor_pair(poison, poison);
+    }();
+};
+} // namespace detail
+
+/**
+ * `arguments`: an array-like object of what the call passed, whose `length`, iterator and
+ * `callee` are its own and not enumerable.
+ */
+[[nodiscard]] inline Value make_arguments(Array<Value> values) {
+    const auto& members = js::realm_scratch<detail::ArgumentsMembers>();
+    auto made = js::make_ref<Object>(Shape::root(&arguments_class));
+    Object& object = *made;
+    double index = 0;
+    for (auto& value : values)
+        detail::add_property(object, js::number_to_string(index++), value, false, nullptr);
+    detail::add_property(object, "length", Value(index), false, nullptr, false);
+    detail::add_property(object, "callee", members.callee, true, nullptr, false);
+    detail::add_property(object, "@@iterator", members.iterator, false, nullptr, false);
+    return Value(std::move(made));
+}
+
+namespace detail {
 /** `generator.next()`: the body runs to its next yield. A value passed in is unread. */
 inline Value generator_next(const Value& self, Args) {
-    auto step = receiver_of<GeneratorState>(self, "Generator.prototype.next").iterator.next();
-    return iterator_result(step.done ? Value() : std::move(*step.value), step.done);
+    return step_result(
+        receiver_of<GeneratorState>(self, "Generator.prototype.next").iterator.next());
 }
 /** `generator.return(value)`: the body's pending finally blocks run, then it is done. */
 inline Value generator_return(const Value& self, Args arguments) {
-    static_cast<void>(
-        receiver_of<GeneratorState>(self, "Generator.prototype.return").iterator.return_());
-    return iterator_result(argument(arguments, 0), true);
+    return step_result(receiver_of<GeneratorState>(self, "Generator.prototype.return")
+                           .iterator.resumed(js::Resumption<Value>(std::in_place_index<1>,
+                                                                   argument(arguments, 0))));
 }
 } // namespace detail
 
-inline const Class generator_class{
-    "Generator",
-    nullptr,
-    {{"next", &detail::generator_next}, {"return", &detail::generator_return}},
-    {},
-    nullptr,
-    {}};
+inline const Class generator_class{"Generator",
+                                   nullptr,
+                                   {{"next", &detail::generator_next},
+                                    {"return", &detail::generator_return},
+                                    {"@@iterator", &detail::iterator_self_method}},
+                                   {},
+                                   nullptr,
+                                   {},
+                                   {"throw", "map", "filter", "take", "drop", "flatMap", "reduce",
+                                    "toArray", "forEach", "some", "every", "find"}};
 
 /** A generator function's call: the object of its coroutine's iterator, which has run nothing yet. */
 [[nodiscard]] inline Value make_generator(js::Iterator<Value> iterator) {
@@ -7212,20 +7881,42 @@ inline Value generator_return(const Value& generator, const Value& value) {
     return detail::generator_return(generator, Args{value});
 }
 
+namespace detail {
+/** Whether `value` is an object the program gives a `Symbol.iterator`. */
+[[nodiscard]] inline bool has_own_iterator(const Value& value) {
+    return is_program_object(value) && has_property(value, Value(std::string("@@iterator")));
+}
+} // namespace detail
+
+[[nodiscard]] Value caught(const std::exception_ptr& error);
+
+namespace detail {
+/** The TypeError of an iteration over `value`, in V8's words. */
+[[noreturn]] inline void throw_not_iterable(const Value& value) {
+    std::string named = type_of(value);
+    if (value.is<Null>() || value.is<bool>() || value.is<double>())
+        named += " " + to_string(value);
+    throw js::NamedError("TypeError",
+                         named + " is not iterable (cannot read property Symbol(Symbol.iterator))");
+}
+} // namespace detail
+
 /**
  * A `for...of`, a spread, `Array.from`: the values of an array (its live
  * length), a string's code points, a typed array's numbers, a Map's
- * entries, a Set's values, or what an iterator object or a generator has
- * left. A generator it leaves before its end is closed (its finally blocks
- * run), an exception already unwinding keeping precedence over a close's.
+ * entries, a Set's values, or what an iterator object, a generator or the
+ * iterator of a program's own object has left. A generator it leaves before
+ * its end is closed (its finally blocks run) and a program's iterator has
+ * its `return()` called, an exception already unwinding keeping precedence
+ * over a close's.
  */
 class Iteration {
 public:
     Iteration(const Iteration&) = delete;
     Iteration& operator=(const Iteration&) = delete;
     ~Iteration() noexcept(false) {
-        if (generator_ && !done_)
-            js::close_iterator([&] { generator_->close(); }, exceptions_);
+        if (open())
+            js::close_iterator([&] { close(); }, exceptions_);
     }
     explicit Iteration(const Value& iterable) {
         if (const auto* values = iterable.get_if<Array<Value>>()) {
@@ -7237,13 +7928,10 @@ public:
                                          ? IteratorState::Kind::entries
                                          : IteratorState::Kind::values);
         } else if (const auto* text = iterable.get_if<std::string>()) {
-            Array<Value> points;
-            for (const auto& point : js::string_characters(*text))
-                points.push_back(Value(point));
-            fast_array_.emplace(std::move(points));
+            fast_array_.emplace(detail::string_points(*text));
         } else if (const auto* collection = detail::internal_of<Collection>(iterable)) {
             if (collection->weak())
-                throw js::NamedError("TypeError", "object is not iterable");
+                detail::throw_not_iterable(iterable);
             state_.emplace(iterable, collection->keyed() ? IteratorState::Kind::entries
                                                          : IteratorState::Kind::values);
         } else if (detail::internal_of<IteratorState>(iterable)) {
@@ -7251,8 +7939,7 @@ public:
         } else if (const auto* generator = detail::internal_of<GeneratorState>(iterable)) {
             generator_ = generator->iterator;
             exceptions_ = std::uncaught_exceptions();
-        } else if (iterable.is<ObjectRef>() &&
-                   has_property(iterable, Value(std::string("@@iterator")))) {
+        } else if (detail::has_own_iterator(iterable)) {
             PropertyCache cache;
             const Value fn = get(iterable, "@@iterator", cache);
             if (!fn.is<Function>())
@@ -7266,28 +7953,68 @@ public:
             } else {
                 custom_iterator_ = std::move(custom);
                 custom_caches_ = std::make_unique<CustomCaches>();
+                exceptions_ = std::uncaught_exceptions();
             }
         } else {
-            throw js::NamedError("TypeError", type_of(iterable) + " is not iterable");
+            detail::throw_not_iterable(iterable);
         }
     }
 
     /**
-     * A loop over a generator left by `pending`, what it caught: the
-     * generator not done is closed, its close's error winning over a
+     * A loop over a generator or a program's iterator left by `pending`, what
+     * it caught: one not done is closed, its close's error winning over a
      * return completion (the loop's own generator closed) but not over a
      * throw. The emitter calls it where a yield can close the loop.
      */
     void leave(const std::exception_ptr& pending) {
-        if (!generator_ || done_)
+        if (!open() || dropping_activations)
             return;
-        done_ = true;
         try {
-            generator_->close();
+            close();
         } catch (...) {
             if (!js::is_throw_completion(pending))
                 throw;
         }
+    }
+    /** Whether leaving it closes an iterator: one that ended, or threw, is not closed. */
+    [[nodiscard]] bool open() const {
+        return !done_ && (generator_ || !custom_iterator_.is<Undefined>());
+    }
+    /** IteratorClose, but for the completion it leaves by. */
+    void close() {
+        done_ = true;
+        if (generator_) {
+            generator_->close();
+            return;
+        }
+        static_cast<void>(custom_call("return", Args{}));
+    }
+    /**
+     * A `yield*`'s `return(value)` or `throw(error)`, passed to the iterator's method of that
+     * name: the step it answers, none for an iterator without a `return`.
+     */
+    [[nodiscard]] std::optional<js::Iterator<Value>::Result>
+    resumed(const js::Resumption<Value>& resumption) {
+        if (generator_ && !done_) {
+            done_ = true;
+            auto step = generator_->resumed(resumption);
+            done_ = step.done;
+            return step;
+        }
+        const auto* thrown = std::get_if<2>(&resumption);
+        if (open()) {
+            done_ = true;
+            const auto step = thrown ? custom_call("throw", Args{caught(*thrown)})
+                                     : custom_call("return", Args{std::get<1>(resumption)});
+            if (step)
+                return custom_step(*step);
+        }
+        done_ = true;
+        if (!thrown)
+            return std::nullopt;
+        if (!custom_iterator_.is<Undefined>())
+            close();
+        throw js::NamedError("TypeError", "The iterator does not provide a 'throw' method");
     }
     [[nodiscard]] std::optional<Value> next() {
         if (done_)
@@ -7308,16 +8035,50 @@ public:
             return step.done ? std::nullopt : std::optional<Value>(std::move(*step.value));
         }
         if (!custom_iterator_.is<Undefined>()) {
+            // A step that throws ends the iteration: its iterator is not closed.
+            done_ = true;
             const Value step =
                 call_method(custom_iterator_, "next", custom_caches_->next_cache, Args{});
+            if (!is_object_like(step))
+                throw js::NamedError("TypeError",
+                                     "Iterator result " + to_string(step) + " is not an object");
             if (truthy(get(step, "done", custom_caches_->done_cache)))
                 return std::nullopt;
-            return get(step, "value", custom_caches_->val_cache);
+            Value value = get(step, "value", custom_caches_->val_cache);
+            done_ = false;
+            return value;
         }
         return advance(*detail::internal_of<IteratorState>(iterator_));
     }
 
+    /** Nothing closes it any more: its activation is dropped. */
+    void abandon() noexcept { done_ = true; }
+    void gc_trace(const js::TraceVisitor& visitor) const {
+        visitor(fast_array_);
+        visitor(state_);
+        visitor(iterator_);
+        visitor(custom_iterator_);
+        visitor(generator_);
+    }
+
 private:
+    /** The program's iterator's `return` or `throw` called: its result object, none without one. */
+    [[nodiscard]] std::optional<Value> custom_call(std::string_view name, Args arguments) {
+        PropertyCache cache;
+        const Value method = get(custom_iterator_, name, cache);
+        if (is_nullish(method))
+            return std::nullopt;
+        Value result = call(method, custom_iterator_, arguments);
+        if (!is_object_like(result))
+            throw js::NamedError("TypeError", to_string(result) + " is not an object");
+        return result;
+    }
+    [[nodiscard]] js::Iterator<Value>::Result custom_step(const Value& step) {
+        const bool done = truthy(get(step, "done", custom_caches_->done_cache));
+        Value value = get(step, "value", custom_caches_->val_cache);
+        done_ = done;
+        return {done, js::Nullable<Value>(std::move(value))};
+    }
     struct CustomCaches {
         MethodCache next_cache;
         PropertyCache done_cache;
@@ -7338,9 +8099,7 @@ private:
  * What array destructuring takes off a value that is not statically an
  * array (`iterated`): a new array of its iteration's first `count` values
  * (fewer when it is done first; no step after it is), with `rest` all of
- * them. Without `rest`, an iteration not done is closed: the runtime's
- * iterators have no `return()`, so closing releases a collection's
- * iteration (its compaction waits for none).
+ * them. Without `rest`, an iteration not done is closed.
  */
 [[nodiscard]] inline Value iterated(const Value& value, double count, bool rest) {
     Array<Value> values;
@@ -7357,14 +8116,16 @@ private:
 namespace detail {
 /** Whether `value` is one an `Iteration` takes, its own iteration's values. */
 [[nodiscard]] inline bool iterable(const Value& value) {
-    if (const auto* object = value.get_if<EngineObject>())
-        return object->is_array() || object->is_collection() || object->kind() == NativeKind::typed;
+    if (const auto* object = value.get_if<EngineObject>();
+        object &&
+        (object->is_array() || object->is_collection() || object->kind() == NativeKind::typed))
+        return true;
     if (const auto* collection = internal_of<Collection>(value))
         return !collection->weak();
     if (internal_of<IteratorState>(value) || internal_of<GeneratorState>(value) ||
         typed_values(value) || value.is<Array<Value>>() || value.is<std::string>())
         return true;
-    return value.is<ObjectRef>() && has_property(value, Value(std::string("@@iterator")));
+    return has_own_iterator(value);
 }
 } // namespace detail
 
@@ -7379,28 +8140,46 @@ namespace detail {
 
 // ── Map, Set, WeakMap, WeakSet ───────────────────────────────────────
 
+namespace detail {
+/** The key, then the value, of each entry an iterable gives: an entry that is no object throws. */
+template <typename Take> void each_entry(const Value& entries, Take&& take) {
+    Iteration iteration(entries);
+    while (const auto entry = iteration.next()) {
+        if (!is_object_like(*entry))
+            throw js::NamedError("TypeError", "Iterator value " + string_call(*entry) +
+                                                  " is not an entry object");
+        const Value key = get(*entry, "0");
+        take(key, get(*entry, "1"));
+    }
+}
+
+/** A new collection of `kind` and what `source`, where it is not nullish, gives it. */
+[[nodiscard]] inline Value make_collection(const Class& cls, Collection::Kind kind,
+                                           const Value& source) {
+    Value made = make_builtin(cls, Collection(kind));
+    if (is_nullish(source))
+        return made;
+    auto& collection = *internal_of<Collection>(made);
+    if (collection.keyed())
+        each_entry(source,
+                   [&](const Value& key, Value value) { collection.put(key, std::move(value)); });
+    else {
+        Iteration iteration(source);
+        while (auto value = iteration.next())
+            collection.put(*value, Value());
+    }
+    return made;
+}
+} // namespace detail
+
 /** `new Map(entries)`: each entry an array of a key and a value. */
 [[nodiscard]] inline Value make_map(const Value& entries = Value()) {
-    Value map = detail::make_builtin(map_class, Collection(Collection::Kind::map));
-    if (!is_nullish(entries)) {
-        auto& collection = *detail::internal_of<Collection>(map);
-        Iteration iteration(entries);
-        while (auto entry = iteration.next())
-            collection.put(get(*entry, "0"), get(*entry, "1"));
-    }
-    return map;
+    return detail::make_collection(map_class, Collection::Kind::map, entries);
 }
 
 /** `new Set(values)`. */
 [[nodiscard]] inline Value make_set(const Value& values = Value()) {
-    Value set = detail::make_builtin(set_class, Collection(Collection::Kind::set));
-    if (!is_nullish(values)) {
-        auto& collection = *detail::internal_of<Collection>(set);
-        Iteration iteration(values);
-        while (auto value = iteration.next())
-            collection.put(*value, Value());
-    }
-    return set;
+    return detail::make_collection(set_class, Collection::Kind::set, values);
 }
 
 /** Constructs a native `js::Set<T>` from any dynamic JS iterable (string, generator, dynamic collection, etc.). */
@@ -7425,20 +8204,11 @@ void native_append_iterable(js::Array<T>& out, const Value& source, Convert&& co
     out.append_range(items);
 }
 
-/** `set.values()` / `set.keys()` on a native `js::Set<T>` as a JS iterator object. */
-template <typename T, typename Box>
-[[nodiscard]] Value native_set_values_iterator(const js::Set<T>& set, Box&& box_member) {
-    Array<Value> items;
-    for (const auto& member : set)
-        items.push_back(box_member(member));
-    return make_iterator(Value(std::move(items)), IteratorState::Kind::values);
+[[nodiscard]] inline Value make_weak_map(const Value& entries = Value()) {
+    return detail::make_collection(weak_map_class, Collection::Kind::weak_map, entries);
 }
-
-[[nodiscard]] inline Value make_weak_map() {
-    return detail::make_builtin(weak_map_class, Collection(Collection::Kind::weak_map));
-}
-[[nodiscard]] inline Value make_weak_set() {
-    return detail::make_builtin(weak_set_class, Collection(Collection::Kind::weak_set));
+[[nodiscard]] inline Value make_weak_set(const Value& values = Value()) {
+    return detail::make_collection(weak_set_class, Collection::Kind::weak_set, values);
 }
 
 namespace detail {
@@ -7888,7 +8658,7 @@ void native_typed_set(js::TypedArray<T> target, const std::variant<js::TypedArra
 template <typename T>
 void native_typed_set(js::TypedArray<T> target, const js::Array<double>& source,
                       double offset = 0.0) {
-    const double* const src = source.data();
+    const double* const src = source.elements().data();
     detail::native_typed_set_pure(target, source.size(), offset,
                                   [src](std::size_t i) { return src[i]; });
 }
@@ -7957,13 +8727,12 @@ void native_typed_set(js::TypedArray<T> target, const Value& given, double offse
 
 template <typename T> [[nodiscard]] Value typed_value(js::TypedArray<T> typed);
 
-/** `values.map(callback, thisArg)` of a native typed array: a new typed array of the same element type. */
+namespace detail {
+/** `map` of the typed array `values`, which the callback receives as `source`. Its callers hold every argument. */
 template <typename T>
-[[nodiscard]] js::TypedArray<T> native_typed_map(const js::TypedArray<T>& values,
-                                                 const Value& callback,
-                                                 const Value& receiver = Value()) {
+[[nodiscard]] js::TypedArray<T> map_typed(const js::TypedArray<T>& values, const Value& source,
+                                          const Value& callback, const Value& receiver) {
     js::TypedArray<T> out(values.size());
-    const Value source = typed_value(values);
     for (std::size_t index = 0; index < values.size(); ++index) {
         const Value mapped = call(callback, receiver,
                                   Args{Value(static_cast<double>(values.load(index))),
@@ -7971,6 +8740,15 @@ template <typename T>
         js::typed_array_write(out, static_cast<double>(index), to_number(mapped));
     }
     return out;
+}
+} // namespace detail
+
+/** `values.map(callback, thisArg)` of a native typed array: a new typed array of the same element type. */
+template <typename T>
+[[nodiscard]] js::TypedArray<T> native_typed_map(const js::TypedArray<T> values,
+                                                 const Value callback,
+                                                 const Value receiver = Value()) {
+    return detail::map_typed(values, typed_value(values), callback, receiver);
 }
 
 /** A native typed array's `values[index]` as a value: undefined out of range. */
@@ -8118,13 +8896,6 @@ inline double atomics_notify(const Value& typed, double index, double count) {
     return js::atomics_notify(*i32, index, count);
 }
 
-/** A GPU `uncapturederror` event as the program reads it: `{ error: { message } }`. */
-[[nodiscard]] inline Value gpu_error_event(const std::string& message) {
-    static const Shape& error = Shape::literal({"message"});
-    static const Shape& event = Shape::literal({"error"});
-    return make_object(event, {make_object(error, {box(message)})});
-}
-
 /** A typed array a native call made fresh (`composeMat4`'s), as the program's value, not copied. */
 template <typename T> [[nodiscard]] Value typed_value(js::TypedArray<T> typed) {
     return detail::make_typed_object(detail::TypedClass<T>::table, std::move(typed));
@@ -8230,31 +9001,41 @@ template <typename Vector> [[nodiscard]] Vector vec4_point(const Value& point) {
                   static_cast<Lane>(to_number(get(point, "w", caches.w)))};
 }
 
-/** A run-time array of `{ x, y, z }` records (a builder's path) as native vectors (`vec3_point`). */
-template <typename Vector> [[nodiscard]] std::vector<Vector> vec3_list(const Value& given) {
+/** A run-time array of point records, each as `read` takes it. */
+template <typename Read> [[nodiscard]] auto record_list(const Value& given, Read read) {
     const Value list = detail::plain(given);
     const auto* values = list.get_if<Array<Value>>();
     if (!values)
         throw js::NamedError("TypeError", type_of(list) + " is not an array of points");
-    std::vector<Vector> vectors;
-    vectors.reserve(values->size());
+    std::vector<std::invoke_result_t<Read&, const Value&>> records;
+    records.reserve(values->size());
     for (std::size_t index = 0; index < values->size(); ++index)
-        vectors.push_back(vec3_point<Vector>(element(list, static_cast<double>(index))));
-    return vectors;
+        records.push_back(read(element(list, static_cast<double>(index))));
+    return records;
+}
+
+/** A run-time array of such arrays, each as `record_list` reads it. */
+template <typename Read> [[nodiscard]] auto record_lists(const Value& given, Read read) {
+    const Value lists = detail::plain(given);
+    const auto* values = lists.get_if<Array<Value>>();
+    if (!values)
+        throw js::NamedError("TypeError", type_of(lists) + " is not an array of paths");
+    std::vector<decltype(record_list(given, read))> paths;
+    paths.reserve(values->size());
+    for (std::size_t index = 0; index < values->size(); ++index)
+        paths.push_back(record_list(element(lists, static_cast<double>(index)), read));
+    return paths;
+}
+
+/** A run-time array of `{ x, y, z }` records (a builder's path) as native vectors (`vec3_point`). */
+template <typename Vector> [[nodiscard]] std::vector<Vector> vec3_list(const Value& given) {
+    return record_list(given, vec3_point<Vector>);
 }
 
 /** A run-time array of point arrays (a ribbon's paths), each as `vec3_list` reads it. */
 template <typename Vector>
 [[nodiscard]] std::vector<std::vector<Vector>> vec3_lists(const Value& given) {
-    const Value lists = detail::plain(given);
-    const auto* values = lists.get_if<Array<Value>>();
-    if (!values)
-        throw js::NamedError("TypeError", type_of(lists) + " is not an array of paths");
-    std::vector<std::vector<Vector>> paths;
-    paths.reserve(values->size());
-    for (std::size_t index = 0; index < values->size(); ++index)
-        paths.push_back(vec3_list<Vector>(element(lists, static_cast<double>(index))));
-    return paths;
+    return record_lists(given, vec3_point<Vector>);
 }
 
 /**
@@ -8408,27 +9189,21 @@ void typed_set(const Value& typed, const Source& source, double offset = 0.0) {
         typed_numbers(typed, "slice"));
 }
 
+// As `array_map` and the others: a call's receiver and callback are held as they were passed.
 /** `typed.map(callback, thisArg)`: a new typed array of the same class. */
-[[nodiscard]] inline Value typed_map(const Value& typed, const Value& callback,
-                                     const Value& receiver = Value()) {
+[[nodiscard]] inline Value typed_map(const Value typed, const Value callback,
+                                     const Value receiver = Value()) {
     const auto& reference = typed_object(typed);
     return std::visit(
         [&](const auto& values) {
-            using Element = typename std::decay_t<decltype(values)>::value_type;
-            js::TypedArray<Element> out(values.size());
-            for (std::size_t index = 0; index < values.size(); ++index) {
-                const Value mapped = call(callback, receiver,
-                                          Args{Value(static_cast<double>(values.load(index))),
-                                               Value(static_cast<double>(index)), typed});
-                js::typed_array_write(out, static_cast<double>(index), to_number(mapped));
-            }
-            return detail::make_typed_object(*reference->shape->owner(), std::move(out));
+            return detail::make_typed_object(*reference->shape->owner(),
+                                             detail::map_typed(values, typed, callback, receiver));
         },
         typed_numbers(typed, "map"));
 }
 
 /** `typed.reduce(callback, initial)` / `reduceRight`. */
-[[nodiscard]] inline Value typed_reduce(const Value& typed, const Value& callback, bool right,
+[[nodiscard]] inline Value typed_reduce(const Value typed, const Value callback, bool right,
                                         std::optional<Value> initial) {
     return std::visit(
         [&](const auto& values) -> Value {
@@ -8454,7 +9229,7 @@ void typed_set(const Value& typed, const Source& source, double offset = 0.0) {
 
 namespace detail {
 template <typename Step>
-void typed_each(const Value& typed, const char* name, const Value& callback, const Value& receiver,
+void typed_each(const Value typed, const char* name, const Value callback, const Value receiver,
                 Step step) {
     std::visit(
         [&](const auto& values) {
@@ -8523,8 +9298,8 @@ inline void typed_for_each(const Value& typed, const Value& callback,
 }
 
 /** `typed.filter(callback, thisArg)`. */
-[[nodiscard]] inline Value typed_filter(const Value& typed, const Value& callback,
-                                        const Value& receiver = Value()) {
+[[nodiscard]] inline Value typed_filter(const Value typed, const Value callback,
+                                        const Value receiver = Value()) {
     const auto& reference = typed_object(typed);
     return std::visit(
         [&](const auto& values) -> Value {
@@ -8574,11 +9349,7 @@ inline Value typed_fill(const Value& typed, double value, double begin, double e
         return -1.0;
     return std::visit(
         [&](const auto& values) {
-            for (std::size_t index = js::relative_index(values.size(), from); index < values.size();
-                 ++index)
-                if (static_cast<double>(values.load(index)) == *number)
-                    return static_cast<double>(index);
-            return -1.0;
+            return js::array_index_of(js::typed_array_numbers(values), *number, from);
         },
         typed_numbers(typed, "indexOf"));
 }
@@ -8591,13 +9362,7 @@ inline Value typed_fill(const Value& typed, double value, double begin, double e
         return false;
     return std::visit(
         [&](const auto& values) {
-            for (std::size_t index = js::relative_index(values.size(), from); index < values.size();
-                 ++index) {
-                const double element = static_cast<double>(values.load(index));
-                if (element == *number || (std::isnan(element) && std::isnan(*number)))
-                    return true;
-            }
-            return false;
+            return js::array_includes(js::typed_array_numbers(values), *number, from);
         },
         typed_numbers(typed, "includes"));
 }
@@ -8632,7 +9397,7 @@ template <typename T, typename Project>
 }
 
 /** `Array.from(iterable, map)`. */
-[[nodiscard]] inline Value array_from(const Value& iterable, const Value& map = Value()) {
+[[nodiscard]] inline Value array_from(const Value& iterable, const Value map = Value()) {
     return Value(native_from_value<Value>(iterable, [&](const Value& value, double index) {
         return map.is<Undefined>() ? value : call(map, Value(), Args{value, Value(index)});
     }));
@@ -8643,16 +9408,23 @@ template <typename T, typename Project>
  * `message` and `cause` as `make_error` gives, then its own non-enumerable
  * `errors`, the array of what the iterable yields.
  */
-[[nodiscard]] inline Value make_aggregate_error(const Value& errors, std::string message,
+[[nodiscard]] inline Value make_aggregate_error(const Value& errors,
+                                                std::optional<std::string> message,
                                                 const Value& options = Value()) {
     Value error = make_error("AggregateError", std::move(message), options);
     if (!detail::iterable(errors))
-        throw js::NamedError("TypeError", type_of(errors) + " is not iterable");
+        detail::throw_not_iterable(errors);
     Value list = array_from(errors);
     Object& target = **error.get_if<ObjectRef>();
     target.shape = &target.shape->with("errors", false);
     target.slots.push_back(std::move(list));
     return error;
+}
+
+/** `make_aggregate_error` of a message held as a value. */
+[[nodiscard]] inline Value make_aggregate_error_of(const Value& errors, const Value& message,
+                                                   const Value& options = Value()) {
+    return make_aggregate_error(errors, error_text(message), options);
 }
 namespace detail {
 inline Value construct_map(Args arguments) { return make_map(argument(arguments, 0)); }
@@ -8713,8 +9485,8 @@ inline Value collection_entries_method(const Value& self, Args) {
     return make_iterator(self, IteratorState::Kind::entries);
 }
 inline Value construct_set(Args arguments) { return make_set(argument(arguments, 0)); }
-inline Value construct_weak_map(Args) { return make_weak_map(); }
-inline Value construct_weak_set(Args) { return make_weak_set(); }
+inline Value construct_weak_map(Args arguments) { return make_weak_map(argument(arguments, 0)); }
+inline Value construct_weak_set(Args arguments) { return make_weak_set(argument(arguments, 0)); }
 inline Value construct_array_buffer(Args arguments) {
     return make_array_buffer(to_number(argument(arguments, 0)));
 }
@@ -8993,6 +9765,13 @@ inline Value construct_regexp(Args arguments) {
 inline Value regexp_test_method(const Value& self, Args arguments) {
     return Value(regexp_test(self, to_string(argument(arguments, 0))));
 }
+inline Value regexp_exec_method(const Value& self, Args arguments) {
+    return regexp_exec(self, to_string(argument(arguments, 0)));
+}
+inline Value regexp_string_method(const Value& self, Args) {
+    static_cast<void>(receiver_of<RegExpState>(self, "RegExp.prototype.toString"));
+    return Value(to_string(self));
+}
 } // namespace detail
 
 /** `new RegExp(pattern, flags)` made at run time (`detail::construct_regexp`). */
@@ -9001,6 +9780,12 @@ inline Value regexp_test_method(const Value& self, Args arguments) {
 }
 
 namespace detail {
+inline Value array_buffer_slice_method(const Value& self, Args arguments) {
+    const Value end = argument(arguments, 1);
+    return array_buffer_slice(self, to_number(argument(arguments, 0)),
+                              end.is<Undefined>() ? std::numeric_limits<double>::infinity()
+                                                  : to_number(end));
+}
 template <typename T> Value construct_typed(Args arguments) {
     return make_typed<T>(argument(arguments, 0), argument(arguments, 1), argument(arguments, 2));
 }
@@ -9023,16 +9808,18 @@ inline Value search_params_delete_method(const Value& self, Args arguments);
 inline Value search_params_string_method(const Value& self, Args arguments);
 } // namespace detail
 
-inline const Class search_params_class{"URLSearchParams",
-                                       nullptr,
-                                       {{"get", &detail::search_params_get_method},
-                                        {"has", &detail::search_params_has_method},
-                                        {"set", &detail::search_params_set_method},
-                                        {"delete", &detail::search_params_delete_method},
-                                        {"toString", &detail::search_params_string_method}},
-                                       {},
-                                       &detail::construct_search_params,
-                                       {}};
+inline const Class search_params_class{
+    "URLSearchParams",
+    nullptr,
+    {{"get", &detail::search_params_get_method},
+     {"has", &detail::search_params_has_method},
+     {"set", &detail::search_params_set_method},
+     {"delete", &detail::search_params_delete_method},
+     {"toString", &detail::search_params_string_method}},
+    {},
+    &detail::construct_search_params,
+    {},
+    {"append", "getAll", "entries", "forEach", "keys", "values", "sort", "size"}};
 
 /** The query list of the URLSearchParams `value` is; a TypeError for another value. */
 [[nodiscard]] inline const js::SearchParams& search_params_of(const Value& value) {
@@ -9186,6 +9973,20 @@ inline void define_accessor(const Value& object, std::string_view key, Value get
     detail::add_property(target, key, pair, true, nullptr);
 }
 
+/** A property key a template takes. */
+template <std::size_t Size> struct ShapeKey {
+    char text[Size]{};
+    // NOLINTNEXTLINE(google-explicit-constructor): a string literal is the argument.
+    consteval ShapeKey(const char (&key)[Size]) { std::copy_n(key, Size, text); }
+};
+
+/** The shape of a literal of `Keys`, found once. */
+template <ShapeKey... Keys> [[nodiscard]] const Shape& literal_shape() {
+    static const Shape& shape =
+        Shape::literal({std::string_view(Keys.text, sizeof(Keys.text) - 1)...});
+    return shape;
+}
+
 /** An empty object literal, its members defined after. */
 [[nodiscard]] inline Value make_literal() {
     return Value(js::make_ref<Object>(Shape::root(nullptr)));
@@ -9322,8 +10123,9 @@ void each_own_property(Value source, std::initializer_list<std::string_view> exc
             },
             visit, excluded);
     } else if (const auto* function = source.get_if<Function>()) {
-        if (const Value* own = detail::function_own_properties(*function))
-            detail::NamedKeys(**own->get_if<ObjectRef>(), detail::Enumerability::at_visit)
+        const Value own = detail::function_properties(*function);
+        if (const auto* properties = own.get_if<ObjectRef>())
+            detail::NamedKeys(**properties, detail::Enumerability::at_visit)
                 .each(source, visit, excluded);
     } else if (const auto* text = source.get_if<std::string>()) {
         const auto characters = js::string_split(*text, "");
@@ -9353,6 +10155,32 @@ inline void define_rest(const Value& rest, const Value& source,
     });
 }
 
+/** An object literal with spreads or accessors, its members defined in the order of the calls (`js::ArrayLiteral`). */
+class ObjectLiteral {
+public:
+    ObjectLiteral&& define(std::string_view key, const Value& value, PropertyCache& cache) && {
+        ir::define(object_, key, value, cache);
+        return std::move(*this);
+    }
+    ObjectLiteral&& define_accessor(std::string_view key, Value get, Value set) && {
+        ir::define_accessor(object_, key, std::move(get), std::move(set));
+        return std::move(*this);
+    }
+    ObjectLiteral&& define_spread(const Value& source) && {
+        ir::define_spread(object_, source);
+        return std::move(*this);
+    }
+    ObjectLiteral&& define_rest(const Value& source,
+                                std::initializer_list<std::string_view> excluded) && {
+        ir::define_rest(object_, source, excluded);
+        return std::move(*this);
+    }
+    [[nodiscard]] Value made() && { return std::move(object_); }
+
+private:
+    Value object_ = make_literal();
+};
+
 /**
  * `delete object[key]`: the object's own property goes, its object to
  * dictionary mode; an array's element becomes a hole. A property it does
@@ -9361,8 +10189,7 @@ inline void define_rest(const Value& rest, const Value& source,
 inline bool remove(const Value& object, std::string_view key,
                    Strictness strictness = Strictness::strict) {
     if (const auto* proxied = detail::proxied(object)) {
-        const auto answered =
-            detail::call_trap(*proxied, "deleteProperty", Value(std::string(key)));
+        const auto answered = detail::call_trap(*proxied, "deleteProperty", key);
         if (!answered)
             return remove(proxied->first, key, strictness);
         if (!truthy(*answered))
@@ -9422,6 +10249,17 @@ inline bool remove(const Value& object, std::string_view key,
         const Value own = detail::array_properties(*values);
         return !own.is<ObjectRef>() || remove(own, key, strictness);
     }
+    if (const auto* function = object.get_if<Function>()) {
+        const Value own = detail::function_properties(*function);
+        if (key == "prototype" && detail::class_of(*function)) {
+            detail::failed_write(strictness, "Cannot delete property 'prototype' of a class");
+            return false;
+        }
+        if (detail::function_owns(*function, key))
+            throw Unsupported("A delete of a function's '" + std::string(key) +
+                              "' is not represented.");
+        return !own.is<ObjectRef>() || remove(own, key, strictness);
+    }
     if (is_nullish(object))
         throw js::NamedError("TypeError", "Cannot convert undefined or null to object");
     if (const auto* text = object.get_if<std::string>()) {
@@ -9455,6 +10293,15 @@ inline std::map<std::size_t, const Class*>& class_values() {
     return found == class_values().end() ? nullptr : found->second;
 }
 
+[[nodiscard]] inline bool function_owns(const Function& function, std::string_view key) {
+    if (key == "name" || key == "length")
+        return true;
+    const Class* cls = class_of(function);
+    if (key == "prototype" && !cls)
+        throw Unsupported("Whether a function has a 'prototype' is not represented.");
+    return cls && (key == "prototype" ||
+                   std::ranges::find(cls->statics, key, &Method::name) != cls->statics.end());
+}
 } // namespace detail
 
 /**
@@ -9640,20 +10487,18 @@ inline Value private_call(const Value& object, const PrivateName& name, Args arg
 }
 
 /**
- * `super(message)` of a class extending a library error class: the
- * instance's own `message`, not enumerable, as the error constructor
- * defines it; its `name` is the prototype's.
+ * `super(message, options)` of a class extending a library error class:
+ * the instance's own `message`, not enumerable, as the error constructor
+ * defines it, none for undefined, then its `cause`; its `name` is the
+ * prototype's.
  */
-inline void construct_error(const Value& self, const Value& message) {
-    Object& target = **self.get_if<ObjectRef>();
-    if (target.dictionary) {
-        target.push_dictionary_property({"message", false, false});
-    } else if (const Shape* next = target.shape->try_with("message", false)) {
-        target.shape = next;
-    } else {
-        target.push_dictionary_property({"message", false, false});
-    }
-    target.slots.push_back(is_nullish(message) ? Value(std::string()) : Value(to_string(message)));
+inline void construct_error(const Value& self, const Value& message,
+                            const Value& options = Value()) {
+    // Its conversion may run program code.
+    if (auto text = error_text(message))
+        detail::add_property(**self.get_if<ObjectRef>(), "message", Value(std::move(*text)), false,
+                             nullptr, false);
+    define_error_cause(self, options);
 }
 
 /**
@@ -9813,7 +10658,7 @@ namespace detail {
  * The elements a callback visits, bounded by the length the iteration
  * started with; a hole, and an index the array no longer has, are skipped.
  */
-template <typename Visit> void each_element_direct(const ListView& values, Visit&& visit) {
+template <typename Visit> void each_element(const ListView& values, Visit&& visit) {
     const std::size_t length = values.size();
     for (std::size_t index = 0; index < length; ++index)
         // The element as read: the callback may rewrite its slot.
@@ -9821,62 +10666,66 @@ template <typename Visit> void each_element_direct(const ListView& values, Visit
             visit(index, *element);
 }
 
-template <typename Visit>
-void each_element_in(const Value& array, const ListView& values, Visit visit) {
-    each_element_direct(values, [&](std::size_t index, const Value& element) {
-        const std::array<Value, 3> packed{element, Value(static_cast<double>(index)), array};
-        visit(index, element, Args(packed));
-    });
+/** An array itself, or a copy without its holes where it has some; another value itself. */
+[[nodiscard]] inline Value without_holes(Value given) {
+    // An array of its own elements with none a hole is not copied to find that out.
+    if (const auto* own = given.get_if<Array<Value>>(); own && !own->retained_storage()->mirror) {
+        const auto& elements = own->elements();
+        if (std::none_of(elements.begin(), elements.end(),
+                         [](const Value& element) { return element.is<Hole>(); }))
+            return given;
+    }
+    const auto values = ListView::of(given);
+    if (!values)
+        return given;
+    Array<Value> present;
+    each_element(*values, [&](std::size_t, const Value& element) { present.push_back(element); });
+    return present.size() == values->size() ? given : Value(std::move(present));
 }
 
-template <typename Visit> void each_element(const Value& array, Visit visit) {
-    each_element_in(array, list_view(array), std::move(visit));
+/** A callback held as a value, as a lambda taking an element and its index; the array is its third argument. */
+[[nodiscard]] inline auto called_in(const Value& array, const Value& callback) {
+    return [&array, &callback](const Value& element, double index) {
+        const std::array<Value, 3> packed{element, Value(index), array};
+        return call(callback, Value(), packed);
+    };
+}
+/** `called_in`, answering with the result's truthiness. */
+[[nodiscard]] inline auto answered_in(const Value& array, const Value& callback) {
+    return [called = called_in(array, callback)](const Value& element, double index) {
+        return truthy(called(element, index));
+    };
 }
 } // namespace detail
 
 // The array and the callback are the call's arguments, held as they were passed:
 // the callback may reassign the bindings they were read from.
 /** `map`: the result has the array's length, a hole where the array has one. */
-[[nodiscard]] inline Value array_map(const Value array, const Value callback) {
-    const auto values = detail::list_view(array);
-    Array<Value> result(values.size(), Value(Hole{}));
-    detail::each_element_in(array, values, [&](std::size_t index, const Value&, Args arguments) {
-        result[index] = call(callback, Value(), arguments);
-    });
-    return Value(std::move(result));
-}
-
 template <typename Fn>
     requires(!std::convertible_to<Fn, Value>)
 [[nodiscard]] inline Value array_map(const Value array, Fn&& callback) {
     const auto values = detail::list_view(array);
     Array<Value> result(values.size(), Value(Hole{}));
-    detail::each_element_direct(values, [&](std::size_t index, const Value& element) {
+    detail::each_element(values, [&](std::size_t index, const Value& element) {
         result[index] = callback(element, static_cast<double>(index));
     });
     return Value(std::move(result));
 }
 
-template <typename F> auto native_map(const Value& array, F&& callback) {
-    const auto values = detail::list_view(array);
-    js::Array<std::remove_cvref_t<std::invoke_result_t<F&, const Value&, double>>> mapped;
-    detail::each_element_direct(values, [&](std::size_t index, const Value& element) {
-        if (mapped.size() != index)
-            throw Unsupported("A native array has no hole a `map` skips.");
-        mapped.push_back(callback(element, static_cast<double>(index)));
-    });
-    if (mapped.size() != values.size())
-        throw Unsupported("A native array has no hole a `map` skips.");
-    return mapped;
+[[nodiscard]] inline Value array_map(const Value array, const Value callback) {
+    return array_map(array, detail::called_in(array, callback));
 }
 
-[[nodiscard]] inline Value array_filter(const Value array, const Value callback) {
-    Array<Value> result;
-    detail::each_element(array, [&](std::size_t, const Value& element, Args arguments) {
-        if (truthy(call(callback, Value(), arguments)))
-            result.push_back(element);
+template <typename F> auto native_map(const Value array, F&& callback) {
+    const auto values = detail::list_view(array);
+    const auto size = values.size();
+    js::Array<std::remove_cvref_t<std::invoke_result_t<F&, const Value&, double>>> mapped;
+    detail::each_element(values, [&](std::size_t index, const Value& element) {
+        js::array_leave_empty(mapped, index);
+        mapped.push_back(callback(element, static_cast<double>(index)));
     });
-    return Value(std::move(result));
+    js::array_leave_empty(mapped, size);
+    return mapped;
 }
 
 template <typename Fn>
@@ -9884,32 +10733,32 @@ template <typename Fn>
 [[nodiscard]] inline Value array_filter(const Value array, Fn&& callback) {
     const auto values = detail::list_view(array);
     Array<Value> result;
-    detail::each_element_direct(values, [&](std::size_t index, const Value& element) {
+    detail::each_element(values, [&](std::size_t index, const Value& element) {
         if (callback(element, static_cast<double>(index)))
             result.push_back(element);
     });
     return Value(std::move(result));
 }
 
-inline void array_for_each(const Value array, const Value callback) {
-    detail::each_element(array, [&](std::size_t, const Value&, Args arguments) {
-        static_cast<void>(call(callback, Value(), arguments));
-    });
+[[nodiscard]] inline Value array_filter(const Value array, const Value callback) {
+    return array_filter(array, detail::answered_in(array, callback));
 }
 
 template <typename Fn>
     requires(!std::convertible_to<Fn, Value>)
 inline void array_for_each(const Value array, Fn&& callback) {
     const auto values = detail::list_view(array);
-    detail::each_element_direct(values, [&](std::size_t index, const Value& element) {
+    detail::each_element(values, [&](std::size_t index, const Value& element) {
         callback(element, static_cast<double>(index));
     });
 }
 
-[[nodiscard]] inline double array_index_of(const Value& array, const Value& search) {
-    return js::array_index_of(detail::readable_array_of(array), search);
+inline void array_for_each(const Value array, const Value callback) {
+    array_for_each(array, detail::called_in(array, callback));
 }
-[[nodiscard]] inline double array_index_of(const Value& array, const Value& search, double from) {
+
+[[nodiscard]] inline double array_index_of(const Value& array, const Value& search,
+                                           double from = 0.0) {
     return js::array_index_of(detail::readable_array_of(array), search, from);
 }
 
@@ -9943,20 +10792,30 @@ inline void array_for_each(const Value array, Fn&& callback) {
     return Value(js::array_slice(detail::readable_array_of(array), begin, end));
 }
 
-/** `new WeakRef(target)`: holds a reference to `target` readable via `deref()`. */
+namespace detail {
+/** `ref.deref()`: its target, undefined once collected. */
+inline Value weak_ref_deref_method(const Value& self, Args) {
+    const auto& state = receiver_of<WeakRefState>(self, "WeakRef.prototype.deref");
+    const auto target = state.target.get(state.key);
+    return target ? *target : Value();
+}
+inline Value construct_weak_ref(Args arguments) {
+    const Value target = argument(arguments, 0);
+    WeakRefState state{weak_key_identity(target), {}};
+    if (!is_object_like(target) || !state.key.valid())
+        throw js::NamedError("TypeError", "WeakRef: invalid target");
+    state.target.set(state.key, target);
+    return make_builtin(weak_ref_class, std::move(state));
+}
+} // namespace detail
+
+/** `new WeakRef(target)`. */
 [[nodiscard]] inline Value make_weak_ref(const Value& target) {
-    static const Shape& shape = Shape::literal({"__target", "deref"});
-    return make_object(shape, {target, Value(Function(js::make_closure(
-                                           std::tuple{target}, [](auto& env, Value, Args) -> Value {
-                                               return std::get<0>(env);
-                                           })))});
+    return detail::construct_weak_ref(Args{target});
 }
 
 [[nodiscard]] inline Value weak_ref_deref(const Value& ref) {
-    if (!ref.is<ObjectRef>())
-        return Value();
-    PropertyCache cache;
-    return get(ref, "__target", cache);
+    return detail::weak_ref_deref_method(ref, {});
 }
 
 /** Runtime AddEventListenerOptions helpers: boolean capture or options object fields. */
@@ -10019,7 +10878,9 @@ inline void with_optional_abort_signal(const Value& options, Add&& add, Remove&&
 
 /** `Math.max(...values)` (`Math.min` without `max`) of a native number array (`js::math_extreme`). */
 [[nodiscard]] inline double native_extremum(const js::Array<double>& values, bool max) {
-    return max ? js::math_extreme<true>(values) : js::math_extreme<false>(values);
+    // A slot of no number is NaN, as undefined is to it.
+    const auto& numbers = values.elements();
+    return max ? js::math_extreme<true>(numbers) : js::math_extreme<false>(numbers);
 }
 
 /** `Array(...values)` and `new Array(...)`: one number is a length of holes (a RangeError unless an index), else the values. */
@@ -10110,7 +10971,7 @@ template <typename Before> Value sort_present(const Value& array, Before&& befor
             else
                 present.push_back(values[index]);
         }
-        merge_sort(present, before);
+        js::merge_sort(present, before);
         // Written back as JavaScript sets each index: a receiver the comparator
         // shrank grows again; past the values, the old indices become holes.
         std::size_t index = 0;
@@ -10161,20 +11022,6 @@ inline Value array_to_sorted(const Value& array, const Value& compare) {
 }
 
 /** `find`, `findIndex`, `findLast`, `findLastIndex`: every index (a hole reads undefined). */
-[[nodiscard]] inline Value array_find(const Value array, const Value callback, bool last,
-                                      bool index_of) {
-    const auto values = detail::list_view(array);
-    const std::size_t length = values.size();
-    for (std::size_t step = 0; step < length; ++step) {
-        const std::size_t index = last ? length - 1 - step : step;
-        Value element = values.at(index);
-        const std::array<Value, 3> packed{element, Value(static_cast<double>(index)), array};
-        if (truthy(call(callback, Value(), packed)))
-            return index_of ? Value(static_cast<double>(index)) : element;
-    }
-    return index_of ? Value(-1.0) : Value();
-}
-
 template <typename Fn>
     requires(!std::convertible_to<Fn, Value>)
 [[nodiscard]] inline Value array_find(const Value array, Fn&& callback, bool last, bool index_of) {
@@ -10189,22 +11036,12 @@ template <typename Fn>
     return index_of ? Value(-1.0) : Value();
 }
 
-/** `some` (`every` with `all`): the elements present, until one answers. */
-[[nodiscard]] inline bool array_some(const Value array, const Value callback, bool all = false) {
-    bool answer = all;
-    const auto values = detail::list_view(array);
-    const std::size_t length = values.size();
-    for (std::size_t index = 0; index < length && answer == all; ++index) {
-        const auto element = values.present(index);
-        if (!element)
-            continue;
-        const std::array<Value, 3> packed{*element, Value(static_cast<double>(index)), array};
-        if (truthy(call(callback, Value(), packed)) != all)
-            answer = !all;
-    }
-    return answer;
+[[nodiscard]] inline Value array_find(const Value array, const Value callback, bool last,
+                                      bool index_of) {
+    return array_find(array, detail::answered_in(array, callback), last, index_of);
 }
 
+/** `some` (`every` with `all`): the elements present, until one answers. */
 template <typename Fn>
     requires(!std::convertible_to<Fn, Value>)
 [[nodiscard]] inline bool array_some(const Value array, Fn&& callback, bool all = false) {
@@ -10221,30 +11058,11 @@ template <typename Fn>
     return answer;
 }
 
-/** `reduce` and `reduceRight` (`right`): over the elements present; `initial` absent takes the first. */
-[[nodiscard]] inline Value array_reduce(const Value array, const Value callback, bool right,
-                                        std::optional<Value> initial) {
-    const auto values = detail::list_view(array);
-    const std::size_t length = values.size();
-    std::optional<Value> accumulator = std::move(initial);
-    for (std::size_t step = 0; step < length; ++step) {
-        const std::size_t index = right ? length - 1 - step : step;
-        const auto element = values.present(index);
-        if (!element)
-            continue;
-        if (!accumulator) {
-            accumulator = *element;
-            continue;
-        }
-        const std::array<Value, 4> packed{*accumulator, *element, Value(static_cast<double>(index)),
-                                          array};
-        accumulator = call(callback, Value(), packed);
-    }
-    if (!accumulator)
-        throw js::NamedError("TypeError", "Reduce of empty array with no initial value");
-    return *accumulator;
+[[nodiscard]] inline bool array_some(const Value array, const Value callback, bool all = false) {
+    return array_some(array, detail::answered_in(array, callback), all);
 }
 
+/** `reduce` and `reduceRight` (`right`): over the elements present; `initial` absent takes the first. */
 template <typename Fn>
     requires(!std::convertible_to<Fn, Value>)
 [[nodiscard]] inline Value array_reduce(const Value array, Fn&& callback, bool right,
@@ -10266,6 +11084,17 @@ template <typename Fn>
     if (!accumulator)
         throw js::NamedError("TypeError", "Reduce of empty array with no initial value");
     return *accumulator;
+}
+
+[[nodiscard]] inline Value array_reduce(const Value array, const Value callback, bool right,
+                                        std::optional<Value> initial) {
+    return array_reduce(
+        array,
+        [&](const Value& accumulator, const Value& element, double index) {
+            const std::array<Value, 4> packed{accumulator, element, Value(index), array};
+            return call(callback, Value(), packed);
+        },
+        right, std::move(initial));
 }
 
 /** `includes(search, from)`: SameValueZero, a hole reading undefined. */
@@ -10317,7 +11146,7 @@ inline Value array_reverse(const Value array) {
     detail::edit_array(array, [](Array<Value>& values) {
         if (values.size() > 1 && detail::frozen(values))
             throw js::NamedError("TypeError", "Cannot reverse a frozen array");
-        std::reverse(values.begin(), values.end());
+        values.reverse();
     });
     return array;
 }
@@ -10329,8 +11158,26 @@ inline Value array_fill(const Value array, const Value& value, double start = 0.
         const auto [first, last] = js::relative_slice_bounds(values.size(), start, end);
         if (first < last && detail::frozen(values))
             throw js::NamedError("TypeError", "Cannot fill a frozen array");
-        for (std::size_t index = first; index < last; ++index)
-            values[index] = value;
+        js::array_fill_range(values, value, start, end);
+    });
+    return array;
+}
+
+/** `copyWithin(target, start, end)`: in place, a hole moved as one. */
+inline Value array_copy_within(const Value array, double target, double start = 0.0,
+                               double end = std::numeric_limits<double>::infinity()) {
+    detail::edit_array(array, [&](Array<Value>& values) {
+        const auto to = js::relative_index(values.size(), target);
+        const auto [from, last] = js::relative_slice_bounds(values.size(), start, end);
+        const auto count = std::min(last - from, values.size() - to);
+        if (count > 0 && detail::frozen(values)) {
+            // The first element the copy writes: the last one where it runs backwards.
+            const auto first = from < to && to < from + count ? to + count - 1 : to;
+            throw js::NamedError("TypeError", "Cannot assign to read only property '" +
+                                                  std::to_string(first) +
+                                                  "' of object '[object Array]'");
+        }
+        js::array_copy_within(values, target, start, end);
     });
     return array;
 }
@@ -10358,35 +11205,35 @@ inline void flatten_into(Array<Value>& target, const Value& given, double depth)
 /** `flat(depth)`: the elements present, arrays flattened `depth` levels. */
 [[nodiscard]] inline Value array_flat(const Value& array, double depth = 1.0) {
     Array<Value> result;
-    for (const auto& element : array_of(array))
-        if (!element.is<Hole>())
-            detail::flatten_into(result, element, std::isnan(depth) ? 0.0 : depth);
-    return Value(std::move(result));
-}
-
-/** `flatMap(callback)`: each result, an array's elements present spread one level, a native one's boxed. */
-[[nodiscard]] inline Value array_flat_map(const Value array, const Value callback) {
-    Array<Value> result;
-    detail::each_element(array, [&](std::size_t, const Value&, Args arguments) {
-        detail::flatten_into(result, call(callback, Value(), arguments), 1.0);
+    detail::each_element(detail::list_view(array), [&](std::size_t, const Value& element) {
+        detail::flatten_into(result, element, std::isnan(depth) ? 0.0 : depth);
     });
     return Value(std::move(result));
 }
 
+/** `flatMap(callback)`: each result, an array's elements present spread one level, a native one's boxed. */
 template <typename Fn>
     requires(!std::convertible_to<Fn, Value>)
 [[nodiscard]] inline Value array_flat_map(const Value array, Fn&& callback) {
     const auto values = detail::list_view(array);
     Array<Value> result;
-    detail::each_element_direct(values, [&](std::size_t index, const Value& element) {
+    detail::each_element(values, [&](std::size_t index, const Value& element) {
         auto chunk = callback(element, static_cast<double>(index));
         if constexpr (detail::is_native_array<decltype(chunk)>)
-            for (const auto& item : chunk)
-                result.push_back(box_native<typename decltype(chunk)::value_type>(item));
+            js::array_append_projected(
+                result, chunk,
+                [](const auto& item) {
+                    return box_native<typename decltype(chunk)::value_type>(item);
+                },
+                js::Holes::skipped);
         else
             detail::flatten_into(result, chunk, 1.0);
     });
     return Value(std::move(result));
+}
+
+[[nodiscard]] inline Value array_flat_map(const Value array, const Value callback) {
+    return array_flat_map(array, detail::called_in(array, callback));
 }
 
 /** `concat(...items)`: a new array; an array item's elements (holes kept), another item itself. */
@@ -10406,7 +11253,9 @@ template <typename Fn>
 
 /** `entries`, `keys`, `values`: an iterator over the array (its live length). */
 [[nodiscard]] inline Value array_iterator(const Value& array, IteratorState::Kind kind) {
-    static_cast<void>(detail::list_view(array));
+    const auto* object = array.get_if<ObjectRef>();
+    if (!object || !is_arguments(**object))
+        static_cast<void>(detail::list_view(array));
     return make_iterator(array, kind);
 }
 
@@ -10448,6 +11297,12 @@ inline constexpr std::array array_prototype_methods{
     ArrayPrototypeMethod{"concat",
                          [](const Value& self, Args arguments) -> Value {
                              return array_concat(self, rest_arguments(arguments, 0));
+                         }},
+    ArrayPrototypeMethod{"copyWithin",
+                         [](const Value& self, Args arguments) -> Value {
+                             return array_copy_within(self, number_argument(arguments, 0, 0),
+                                                      number_argument(arguments, 1, 0),
+                                                      number_argument(arguments, 2, no_end));
                          }},
     ArrayPrototypeMethod{"entries",
                          [](const Value& self, Args) -> Value {
@@ -10593,6 +11448,9 @@ inline constexpr std::array array_prototype_methods{
     struct ArrayPrototypeMemberTable {
         std::map<std::string, Value, std::less<>> made;
     };
+    // `Array.prototype[Symbol.iterator]` is `Array.prototype.values`.
+    if (key == "@@iterator")
+        key = "values";
     if (!array_prototype_method(key))
         return prototype_read("an array", array_prototype_members, key);
     return prototype_function<ArrayPrototypeMemberTable>(
@@ -10605,6 +11463,18 @@ inline constexpr std::array array_prototype_methods{
 // ── native objects as dynamic code makes them ─────────────────────────
 
 namespace detail {
+/** What a native array of `T` holds of an element of dynamic data: none of a hole, nor of an undefined `T` has no value for. */
+template <typename T, typename Source>
+[[nodiscard]] js::Slot slot_of([[maybe_unused]] const Source& element) {
+    if constexpr (std::is_same_v<Source, Value>) {
+        if (element.template is<Hole>())
+            return js::Slot::hole;
+        if constexpr (js::default_is_value_v<T>)
+            if (element.template is<Undefined>())
+                return js::Slot::undefined;
+    }
+    return js::Slot::element;
+}
 template <typename T>
 std::optional<std::vector<std::string>> native_own_keys([[maybe_unused]] const T& object) {
     constexpr auto kind = native_kind<T>();
@@ -10612,8 +11482,12 @@ std::optional<std::vector<std::string>> native_own_keys([[maybe_unused]] const T
     if constexpr (kind == NativeKind::handle)
         return std::nullopt;
     else if constexpr (is_native_array<T> || kind == NativeKind::typed) {
-        for (std::size_t index = 0; index < object.size(); ++index)
+        for (std::size_t index = 0; index < object.size(); ++index) {
+            if constexpr (is_native_array<T>)
+                if (object.slot(index) == js::Slot::hole)
+                    continue;
             keys.push_back(std::to_string(index));
+        }
     } else if constexpr (kind == NativeKind::dictionary)
         js::for_each_property_entry(
             object, [&](const std::string& key, const auto&) { keys.push_back(key); });
@@ -10633,7 +11507,11 @@ std::optional<bool> native_has_own([[maybe_unused]] const T& object,
         return std::nullopt;
     else if constexpr (is_native_array<T> || kind == NativeKind::typed) {
         const auto index = js::json_property_index(key);
-        return index ? *index < object.size() : is_native_array<T> && key == "length";
+        if constexpr (is_native_array<T>)
+            return index ? *index < object.size() && object.slot(*index) != js::Slot::hole
+                         : key == "length";
+        else
+            return index && *index < object.size();
     } else if constexpr (kind == NativeKind::dictionary)
         return object.has(std::string(key));
     else if constexpr (kind == NativeKind::structure || kind == NativeKind::array) {
@@ -10685,8 +11563,10 @@ template <typename T> std::optional<Value> native_plain(const T& object) {
     if constexpr (is_native_array<T>) {
         Array<Value> elements;
         elements.reserve(object.size());
-        for (std::size_t index = 0; index < object.size(); ++index)
-            elements.push_back(box_native<typename T::value_type>(object[index]));
+        js::array_append_projected(
+            elements, object,
+            [](const auto& element) { return box_native<typename T::value_type>(element); },
+            js::Holes::kept);
         return Value(std::move(elements));
     } else if constexpr (is_native_typed<T>) {
         return typed_value(object);
@@ -10763,6 +11643,18 @@ std::optional<bool> edit_native_set(js::Set<V> set, NativeEdit edit, const Value
     set.clear();
     return true;
 }
+/** Appends each of `elements` to a native array, as `read` makes it: a slot that holds none (`slot_of`) stays empty. */
+template <typename T, typename Source, typename Read>
+void append_slots(js::Array<T>& target, const js::Array<Source>& elements, Read&& read) {
+    target.reserve(target.size() + elements.size());
+    for (const auto& element : elements) {
+        const js::Slot slot = slot_of<T>(element);
+        if (slot == js::Slot::element)
+            target.push_back(read(element));
+        else
+            js::array_leave_empty(target, target.size() + 1, slot);
+    }
+}
 template <typename T>
 std::optional<bool> native_edit(const T& object, NativeEdit edit, const Value& key,
                                 const Value& value) {
@@ -10775,19 +11667,24 @@ std::optional<bool> native_edit(const T& object, NativeEdit edit, const Value& k
             return std::nullopt;
         return record_delete(object, to_string(key));
     } else if constexpr (is_native_array<T>) {
+        T target = object;
+        if (edit == NativeEdit::remove) {
+            const auto index = js::json_property_index(to_string(key));
+            if (!index)
+                throw js::NamedError("TypeError",
+                                     "Cannot delete property 'length' of [object Array]");
+            js::array_empty_slot(target, *index);
+            return true;
+        }
         if (edit != NativeEdit::replace && edit != NativeEdit::append)
             return std::nullopt;
-        const auto& elements = *key.get_if<Array<Value>>();
-        std::vector<typename T::value_type> stored;
-        stored.reserve(elements.size());
-        for (const auto& element : elements)
-            stored.push_back(
-                unbox_native<typename T::value_type>(read_slot(element), "An array's element"));
-        T target = object;
+        T stored;
+        append_slots(stored, *key.get_if<Array<Value>>(), [](const Value& element) {
+            return unbox_native<typename T::value_type>(element, "An array's element");
+        });
         if (edit == NativeEdit::replace)
             target.clear();
-        for (auto&& element : stored)
-            target.push_back(std::move(element));
+        target.append_range(stored, js::Holes::kept);
         return true;
     } else if constexpr (requires { native_remove(object, std::string_view()); }) {
         if (edit != NativeEdit::remove)
@@ -10879,8 +11776,9 @@ own_keys(const Object& object, bool enumerable_only) {
         for (std::size_t index = 0; index < length; ++index)
             keys.push_back(std::to_string(index));
     } else if (const auto* function = value.get_if<Function>()) {
-        if (const Value* own = detail::function_own_properties(*function))
-            return key_names(*own);
+        const Value own = detail::function_properties(*function);
+        if (own.is<ObjectRef>())
+            return key_names(own);
     } else if (is_nullish(value)) {
         js::throw_nullish_access("Cannot convert undefined or null to object");
     }
@@ -10967,22 +11865,51 @@ struct PropertyDescriptor {
     return desc;
 }
 
+/** The descriptor a proxy's trap is given: an object of the fields present. */
+[[nodiscard]] inline Value descriptor_object(const PropertyDescriptor& desc) {
+    const Value object = make_literal();
+    const auto field = [&](std::string_view name, const std::optional<Value>& held) {
+        PropertyCache cache;
+        if (held)
+            set(object, name, *held, cache);
+    };
+    const auto flag = [&](std::string_view name, std::optional<bool> held) {
+        field(name, held ? std::optional<Value>(Value(*held)) : std::nullopt);
+    };
+    field("value", desc.value);
+    flag("writable", desc.writable);
+    field("get", desc.getter);
+    field("set", desc.setter);
+    flag("enumerable", desc.enumerable);
+    flag("configurable", desc.configurable);
+    return object;
+}
+
 inline void define_own_property(const Value& target, const std::string& name,
                                 const PropertyDescriptor& desc) {
     if (const auto* engine_object = target.get_if<EngineObject>()) {
         if (const Value* view = engine_object->typed_view())
             return define_own_property(*view, name, desc);
-        if (desc.value) {
-            if (const auto write = engine_object_reads().set)
-                static_cast<void>(write(*engine_object, name, *desc.value));
-            else if (const auto worker_write = engine_object_reads().worker_set)
-                static_cast<void>(worker_write(*engine_object, name, *desc.value));
-        }
+        // Its members have no attributes: a definition is the write of a plain value.
+        if (desc.accessor() || !desc.value || !desc.writable.value_or(true) ||
+            !desc.enumerable.value_or(true) || !desc.configurable.value_or(true) ||
+            !write_engine_member(*engine_object, name, *desc.value))
+            dynamic_engine_object("Object.defineProperty of '" + name + "'");
         return;
     }
     const auto reject = [&]() {
         throw js::NamedError("TypeError", "Cannot redefine property: " + name);
     };
+    if (const auto* pair = proxied(target)) {
+        const auto answered = call_trap(*pair, "defineProperty", name, descriptor_object(desc));
+        if (!answered)
+            return define_own_property(pair->first, name, desc);
+        if (!truthy(*answered))
+            throw js::NamedError("TypeError",
+                                 "'defineProperty' on proxy: trap returned falsish for property '" +
+                                     name + "'");
+        return;
+    }
     if (const auto* numbers = typed_values(target)) {
         const auto key = typed_property_key(name);
         if (key.numeric) {
@@ -10996,12 +11923,42 @@ inline void define_own_property(const Value& target, const std::string& name,
         }
     }
     if (const auto* array = target.get_if<Array<Value>>()) {
-        if (name == "length" || js::json_property_index(name))
-            throw js::NamedError("TypeError", "Array index descriptors are not supported");
-        if (frozen(*array) && !has_own(target, name))
+        const bool own = has_own(target, name);
+        if (frozen(*array) && !own)
             reject();
+        const auto index = js::json_property_index(name);
+        if (index || name == "length") {
+            // An element has every attribute, and the length only that of being writable.
+            const bool attributes = own && index;
+            if (desc.accessor() || !desc.writable.value_or(own) ||
+                desc.enumerable.value_or(attributes) != index.has_value() ||
+                desc.configurable.value_or(attributes) != index.has_value())
+                throw Unsupported("Object.defineProperty of an array's '" + name +
+                                  "' with attributes of its own is not represented.");
+            if (frozen(*array) && desc.value)
+                reject();
+            PropertyCache cache;
+            if (desc.value && !index)
+                set(target, name, *desc.value, cache);
+            else if (index && (desc.value || !own))
+                set_element(target, static_cast<double>(*index), desc.value.value_or(Value()));
+            return;
+        }
         define_own_property(array_properties(*array, true), name, desc);
         return;
+    }
+    if (const auto* function = target.get_if<Function>()) {
+        const Value own = function_properties(*function, true);
+        // What the function has of itself is not stored: only a whole new property replaces it.
+        if (!has_own(own, name) && function_owns(*function, name)) {
+            if ((name != "name" && name != "length") || !(desc.accessor() || desc.value))
+                throw Unsupported("Object.defineProperty of a function's '" + name +
+                                  "' is not represented.");
+            PropertyDescriptor replacing = desc;
+            replacing.configurable = desc.configurable.value_or(true);
+            return define_own_property(own, name, replacing);
+        }
+        return define_own_property(own, name, desc);
     }
 
     Object& object = **target.get_if<ObjectRef>();
@@ -11045,7 +12002,8 @@ inline void define_own_property(const Value& target, const std::string& name,
 }
 
 inline void require_define_target(const Value& target) {
-    if (!target.is<ObjectRef>() && !target.is<EngineObject>() && !target.is<Array<Value>>())
+    if (!target.is<ObjectRef>() && !target.is<EngineObject>() && !target.is<Array<Value>>() &&
+        !target.is<Function>())
         throw js::NamedError("TypeError", "Cannot define property on non-object");
 }
 } // namespace detail
@@ -11055,6 +12013,12 @@ inline Value object_define_property(Value target, const Value& key, const Value&
     detail::require_define_target(target);
     const auto name = property_key(key);
     detail::define_own_property(target, name, detail::read_descriptor(descriptor));
+    return target;
+}
+
+/** A definition its view's derived program holds (`derive_shader_material_view`): its arguments run, the view stays. */
+template <typename... Definition>
+inline Value held_definition(Value target, [[maybe_unused]] const Definition&... definition) {
     return target;
 }
 
@@ -11100,8 +12064,10 @@ inline Value object_define_properties(Value target, const Value& descriptors) {
     if (is_nullish(value))
         js::throw_nullish_access("Cannot convert undefined or null to object");
     if (const auto* function = value.get_if<Function>()) {
-        const Value* own = detail::function_own_properties(*function);
-        return own && (*own->get_if<ObjectRef>())->shape->find(key).has_value();
+        const Value own = detail::function_properties(*function);
+        const auto* properties = own.get_if<ObjectRef>();
+        return (properties && (*properties)->shape->find(key)) ||
+               detail::function_owns(*function, key);
     }
     if (const auto* engine_object = value.get_if<EngineObject>()) {
         if (const Value* view = engine_object->typed_view())
@@ -11116,13 +12082,14 @@ inline Value object_define_properties(Value target, const Value& descriptors) {
     return false;
 }
 
-/** `Object.entries` (`values` alone with `values_only`): each enumerable own key's value, read. */
+/** `Object.entries` (`values` alone with `values_only`): each enumerable own string key's value, read. */
 [[nodiscard]] inline Value object_entries(const Value& value, bool values_only = false) {
     Array<Value> result;
     if (is_nullish(value))
         js::throw_nullish_access("Cannot convert undefined or null to object");
     each_own_property(value, {}, [&](const std::string& key, const Value& member) {
-        result.push_back(values_only ? member : Value(Array<Value>{Value(key), member}));
+        if (!detail::is_symbol_key(key))
+            result.push_back(values_only ? member : Value(Array<Value>{Value(key), member}));
     });
     return Value(std::move(result));
 }
@@ -11130,11 +12097,10 @@ inline Value object_define_properties(Value target, const Value& descriptors) {
 /** `Object.fromEntries(entries)`: each entry's key (ToPropertyKey) and value, defined in order. */
 [[nodiscard]] inline Value object_from_entries(const Value& entries) {
     Value object = make_literal();
-    Iteration iteration(entries);
-    while (auto entry = iteration.next()) {
+    detail::each_entry(entries, [&](const Value& key, const Value& value) {
         PropertyCache cache;
-        set(object, property_key(element(*entry, 0.0)), element(*entry, 1.0), cache);
-    }
+        set(object, property_key(key), value, cache);
+    });
     return object;
 }
 
@@ -11166,15 +12132,13 @@ inline Value object_freeze(const Value value) {
                 throw js::NamedError("TypeError", "Cannot freeze array buffer views with elements");
         target.freeze();
     } else if (const auto* values = value.get_if<Array<Value>>()) {
-        values->retained_storage()->frozen = true;
+        if (!detail::frozen(*values))
+            values->retained_storage()->writes = ArrayWrites::frozen;
         const Value own = detail::array_properties(*values);
         if (own.is<ObjectRef>())
             static_cast<void>(object_freeze(own));
     } else if (const auto* function = value.get_if<Function>()) {
-        auto [own, created] = detail::function_properties().try_emplace(function->identity());
-        if (created)
-            own->second = make_literal();
-        static_cast<void>(object_freeze(own->second));
+        static_cast<void>(object_freeze(detail::function_properties(*function, true)));
     }
     return value;
 }
@@ -11184,10 +12148,11 @@ inline Value object_freeze(const Value value) {
     if (const auto* reference = value.get_if<ObjectRef>())
         return (*reference)->frozen();
     if (const auto* values = value.get_if<Array<Value>>())
-        return detail::frozen(*values);
+        return values->retained_storage()->writes == ArrayWrites::frozen;
     if (const auto* function = value.get_if<Function>()) {
-        const Value* own = detail::function_own_properties(*function);
-        return own && (*own->get_if<ObjectRef>())->frozen();
+        const Value own = detail::function_properties(*function);
+        const auto* properties = own.get_if<ObjectRef>();
+        return properties && (*properties)->frozen();
     }
     // Storage keeps dynamic an object frozen, then asked whether it is.
     return !value.is<EngineObject>();
@@ -11213,8 +12178,7 @@ inline Value object_freeze(const Value value) {
  */
 [[nodiscard]] inline bool still_enumerable(const Value& object, const Value& key) {
     const std::string name = to_string(key);
-    return !(object.is<ObjectRef>() || object.is<Array<Value>>() || object.is<EngineObject>()) ||
-           has_own(object, name);
+    return !is_object_like(object) || has_own(object, name);
 }
 
 // ── JSON.stringify ───────────────────────────────────────────────────
@@ -11288,7 +12252,7 @@ inline void json_value(js::JsonWriter& writer, const Value& value, std::vector<c
                 detail::dynamic_engine_object("JSON form");
             open.pop_back();
         } else if constexpr (std::is_same_v<Held, Undefined> || std::is_same_v<Held, Function> ||
-                             std::is_same_v<Held, Hole>)
+                             std::is_same_v<Held, js::Symbol> || std::is_same_v<Held, Hole>)
             writer.null_value(); // An array slot; an object member is skipped before.
         else {
             const void* identity = nullptr;
@@ -11309,7 +12273,7 @@ inline void json_value(js::JsonWriter& writer, const Value& value, std::vector<c
                     }
                 const auto write_member = [&](const std::string& key, const Value& current) {
                     const Value member = json_input(current, [&] { return key; });
-                    if (member.is<Undefined>() || member.is<Function>())
+                    if (member.is<Undefined>() || member.is<Function>() || member.is<js::Symbol>())
                         return;
                     writer.key(key);
                     json_value(writer, member, open);
@@ -11542,10 +12506,15 @@ template <typename T, typename Member> struct ElementsMirror final : js::ArrayMi
     explicit ElementsMirror(js::Array<T> held) : values(std::move(held)) {}
     [[nodiscard]] std::size_t size() const override { return values.size(); }
     void read(std::size_t index, Member& element) const override {
-        element = document_now(static_cast<const T&>(values[index]), element, false);
+        element = js::slot_holds(values, index)
+                      ? document_now(static_cast<const T&>(values[index]), element, false)
+                      : js::ArrayStorage<Member>::empty(values.slot(index));
     }
     void write(std::size_t index, const Member& element) override {
-        values[index] = read_document<T>(element, "An element store");
+        if (slot_of<T>(element) == js::Slot::hole)
+            js::array_empty_slot(values, index);
+        else
+            js::array_index_write(values, index) = read_document<T>(element, "An element store");
     }
     void gc_trace(const js::TraceVisitor& visitor) const override { visitor(values); }
 };
@@ -11714,9 +12683,7 @@ template <typename... Each>
 }
 template <typename T, typename Source>
 void append_elements(js::Array<T>& made, const js::Array<Source>& values, const char* site) {
-    made.reserve(values.size());
-    for (const auto& value : values)
-        made.push_back(read_document<T>(value, site));
+    append_slots(made, values, [&](const Source& value) { return read_document<T>(value, site); });
 }
 } // namespace detail
 
@@ -11844,7 +12811,7 @@ template <typename T> [[nodiscard]] T read_native(const Value& value, const char
 [[nodiscard]] inline std::optional<std::string> json_stringify_optional(const Value& value,
                                                                         double indent = 0) {
     const Value input = detail::json_input(value, [] { return std::string(); });
-    if (input.is<Undefined>() || input.is<Function>())
+    if (input.is<Undefined>() || input.is<Function>() || input.is<js::Symbol>())
         return std::nullopt;
     js::JsonWriter writer(static_cast<int>(std::clamp(std::trunc(indent), 0.0, 10.0)));
     std::vector<const void*> open;
@@ -12237,6 +13204,8 @@ group_array_elements(const Inspection& context, std::vector<std::string> output,
         return *boolean ? "true" : "false";
     if (const auto* bigint = value.get_if<BigInt>())
         return bigint->to_string() + "n";
+    if (const auto* symbol = value.get_if<js::Symbol>())
+        return symbol->to_string();
     if (value.is<Undefined>())
         return "undefined";
     if (value.is<Null>())
@@ -12257,7 +13226,10 @@ group_array_elements(const Inspection& context, std::vector<std::string> output,
         throw Unsupported("console.log of a circular structure is not represented.");
     const Class* cls = object ? (*object)->shape->owner() : nullptr;
     const std::string class_name = cls ? std::string(cls->name) : "";
-    const std::string open = values ? "[" : class_name.empty() ? "{" : class_name + " {";
+    const std::string open = values                             ? "["
+                             : class_name.empty()               ? "{"
+                             : object && is_arguments(**object) ? "[Arguments] {"
+                                                                : class_name + " {";
     const auto keys =
         object ? own_keys(**object) : std::vector<std::pair<std::string, std::uint32_t>>{};
     if (values ? values->empty() : keys.empty())
@@ -12438,6 +13410,13 @@ private:
 /** `throw value`. */
 [[noreturn]] inline void throw_value(Value value) { throw Thrown(std::move(value)); }
 
+/** `object`, whose member the source reads; where it is absent, a TypeError saying `message`. */
+template <typename T> [[nodiscard]] T present_object(T&& object, const char* message) {
+    if (!object) [[unlikely]]
+        throw_value(make_error("TypeError", message));
+    return std::forward<T>(object);
+}
+
 /**
  * The value a source `catch` binds: a thrown value as it was thrown, a native
  * error (a TypeError of a null read) as an Error object. A control transfer,
@@ -12456,7 +13435,8 @@ private:
     } catch (const js::ThrownString& thrown) {
         return Value(thrown.value);
     } catch (const js::NamedError& native) {
-        return make_error(native.name, native.what());
+        return native.dom_exception ? make_dom_exception(native.what(), native.name)
+                                    : make_error(native.name, native.what());
     } catch (const std::exception& native) {
         return make_error("Error", native.what());
     }
@@ -12602,9 +13582,12 @@ inline void run_reaction(const js::Promise<Value>& next, const Value& handler,
     return promise_object(js::Promise<Value>::rejected(detail::rejection(reason)));
 }
 
-/** What `await value` waits for: the promise `value` is or settles as. */
-[[nodiscard]] inline js::Promise<Value> awaited(const Value& value) {
-    return detail::promise_of(value);
+/** What `await value` waits for: the promise `value` is, or its turn. */
+[[nodiscard]] inline js::Awaited<Value> awaited(const Value& value) {
+    if (const auto* promise = detail::internal_of<js::Promise<Value>>(value))
+        return js::Awaited<Value>(*promise);
+    detail::refuse_thenable(value);
+    return js::Awaited<Value>(value);
 }
 
 /** What an async function's `return value` settles its promise with: a promise is adopted. */
@@ -12616,25 +13599,35 @@ inline void run_reaction(const js::Promise<Value>& next, const Value& handler,
 }
 
 namespace detail {
+/** The promise of a request to an async generator: its result object, made as it is settled. */
+[[nodiscard]] inline Value async_generator_step(const Value& self, const char* method,
+                                                js::AsyncResumption<Value> resumption) {
+    const auto& generator = receiver_of<AsyncGeneratorState>(self, method).iterator;
+    js::Promise<Value> promise;
+    generator.request(
+        std::move(resumption),
+        js::make_closure(std::tuple{promise},
+                         [](auto& environment, const js::Iterator<Value>::Result& step,
+                            const std::exception_ptr& error) {
+                             if (error)
+                                 std::get<0>(environment).reject(error);
+                             else
+                                 std::get<0>(environment).resolve(step_result(step));
+                         }));
+    return promise_object(std::move(promise));
+}
 inline Value async_generator_next(const Value& self, Args) {
-    auto step_promise =
-        receiver_of<AsyncGeneratorState>(self, "AsyncGenerator.prototype.next").iterator.next();
-    js::Promise<Value> result;
-    result.adopt(step_promise, [](const js::Iterator<Value>::Result& step) -> Value {
-        return iterator_result(step.done ? Value() : *step.value, step.done);
-    });
-    return promise_object(std::move(result));
+    return async_generator_step(self, "AsyncGenerator.prototype.next", {});
 }
 inline Value async_generator_return(const Value& self, Args arguments) {
-    auto step_promise = receiver_of<AsyncGeneratorState>(self, "AsyncGenerator.prototype.return")
-                            .iterator.return_();
-    Value returned = argument(arguments, 0);
-    js::Promise<Value> result;
-    result.adopt(step_promise,
-                 [returned = std::move(returned)](const js::Iterator<Value>::Result&) -> Value {
-                     return iterator_result(returned, true);
-                 });
-    return promise_object(std::move(result));
+    return async_generator_step(
+        self, "AsyncGenerator.prototype.return",
+        js::AsyncResumption<Value>(std::in_place_index<1>, promise_of(argument(arguments, 0))));
+}
+inline Value async_generator_throw(const Value& self, Args arguments) {
+    return async_generator_step(
+        self, "AsyncGenerator.prototype.throw",
+        js::AsyncResumption<Value>(std::in_place_index<2>, rejection(argument(arguments, 0))));
 }
 inline Value async_generator_self(const Value& self, Args) { return self; }
 } // namespace detail
@@ -12643,17 +13636,35 @@ inline const Class async_generator_class{"AsyncGenerator",
                                          nullptr,
                                          {{"next", &detail::async_generator_next},
                                           {"return", &detail::async_generator_return},
+                                          {"throw", &detail::async_generator_throw},
                                           {"@@asyncIterator", &detail::async_generator_self}},
                                          {},
                                          nullptr,
                                          {}};
+
+/** `generator.next(value)` of an async generator, whose value is unread. */
+inline Value async_generator_next(const Value& generator, const Value&) {
+    return detail::async_generator_next(generator, {});
+}
+/** `generator.return(value)` of an async generator. */
+inline Value async_generator_return(const Value& generator, const Value& value) {
+    return detail::async_generator_return(generator, Args{value});
+}
+/** `generator.throw(error)` of an async generator. */
+inline Value async_generator_throw(const Value& generator, const Value& error) {
+    return detail::async_generator_throw(generator, Args{error});
+}
 
 /** An async generator function's call: the object of its coroutine's async iterator. */
 [[nodiscard]] inline Value make_async_generator(js::AsyncIterator<Value> iterator) {
     return detail::make_builtin(async_generator_class, AsyncGeneratorState{std::move(iterator)});
 }
 
-/** `for await (const x of iterable)`: async iterator (or sync fallback). */
+/**
+ * `for await (const x of iterable)`: async generator (or sync fallback). The
+ * emitter awaits the `close()` of one left while `open()`, which no
+ * destructor can.
+ */
 class AsyncIteration {
 public:
     using Result = js::Iterator<Value>::Result;
@@ -12661,55 +13672,115 @@ public:
     AsyncIteration& operator=(const AsyncIteration&) = delete;
     explicit AsyncIteration(const Value& iterable) {
         if (const auto* gen = detail::internal_of<AsyncGeneratorState>(iterable)) {
-            async_gen_ = gen->iterator;
-        } else if (iterable.is<ObjectRef>() &&
-                   has_property(iterable, Value(std::string("@@asyncIterator")))) {
-            PropertyCache cache;
-            const Value fn = get(iterable, "@@asyncIterator", cache);
-            if (!fn.is<Function>())
-                throw js::NamedError("TypeError", "Symbol.asyncIterator is not a function");
-            Value custom = call(fn, iterable, Args{});
-            if (const auto* gen2 = detail::internal_of<AsyncGeneratorState>(custom))
-                async_gen_ = gen2->iterator;
-            else
-                custom_iter_ = std::move(custom);
+            source_.template emplace<Generator>(gen->iterator);
         } else {
-            sync_iter_.emplace(iterable);
+            source_ = js::make_gc_shared<Synchronous>(iterable);
         }
     }
+    /** Whether `step` gives a value; until the next one the iterator is open. */
+    [[nodiscard]] bool takes(const Result& step) { return open_ = !step.done; }
+    /** Whether leaving the loop closes the iterator: its last step gave a value. */
+    [[nodiscard]] bool open() const { return open_; }
+    /** AsyncIteratorClose, but for the completion it leaves by. */
+    [[nodiscard]] js::Promise<Result> close() {
+        open_ = false;
+        if (auto* generator = std::get_if<Generator>(&source_))
+            return generator->return_();
+        return closed(js::Resumption<Value>(std::in_place_index<1>));
+    }
     [[nodiscard]] js::Promise<Result> next() {
-        if (async_gen_)
-            return async_gen_->next();
-        if (!custom_iter_.is<Undefined>()) {
-            js::Promise<Value> step_p =
-                awaited(call_method(custom_iter_, "next", next_cache_, Args{}));
-            js::Promise<Result> result;
-            result.adopt(step_p, [](const Value& step) -> Result {
-                PropertyCache done_cache, val_cache;
-                if (truthy(get(step, "done", done_cache)))
-                    return Result{true, {}};
-                return Result{false, js::Nullable<Value>(get(step, "value", val_cache))};
-            });
-            return result;
-        }
-        if (!sync_iter_)
-            return js::Promise<Result>::resolved(Result{true, {}});
-        auto next_val = sync_iter_->next();
-        if (!next_val)
-            return js::Promise<Result>::resolved(Result{true, {}});
-        js::Promise<Value> awaited_val = awaited(*next_val);
-        js::Promise<Result> result;
-        result.adopt(awaited_val, [](const Value& v) -> Result {
-            return Result{false, js::Nullable<Value>(v)};
+        open_ = false;
+        if (auto* generator = std::get_if<Generator>(&source_))
+            return generator->next();
+        return continued([](Iteration& iteration) {
+            auto value = iteration.next();
+            return value ? Result{false, js::Nullable<Value>(std::move(*value))} : Result{true, {}};
         });
-        return result;
+    }
+    /** A `yield*`'s delegate goes on as its generator was resumed. */
+    [[nodiscard]] js::Promise<Result> resumed(const js::Resumption<Value>& resumption) {
+        if (resumption.index() == 0)
+            return next();
+        open_ = false;
+        const auto* thrown = std::get_if<2>(&resumption);
+        if (auto* generator = std::get_if<Generator>(&source_)) {
+            if (thrown)
+                return generator->resumed(
+                    js::AsyncResumption<Value>(std::in_place_index<2>, *thrown));
+            return generator->return_(detail::promise_of(std::get<1>(resumption)));
+        }
+        return closed(resumption);
     }
 
 private:
-    std::optional<js::AsyncIterator<Value>> async_gen_;
-    Value custom_iter_;
-    MethodCache next_cache_;
-    std::optional<Iteration> sync_iter_;
+    /** A synchronous iterable's iteration, closed by its steps alone, never by its release. */
+    struct Synchronous {
+        Iteration iteration;
+        explicit Synchronous(const Value& iterable) : iteration(iterable) {}
+        ~Synchronous() noexcept { iteration.abandon(); }
+        void gc_trace(const js::TraceVisitor& visitor) const { visitor(iteration); }
+    };
+    /** A synchronous iterator's `return` or `throw`; one without a `return` ends at once. */
+    [[nodiscard]] js::Promise<Result> closed(const js::Resumption<Value>& resumption) {
+        std::optional<Result> step;
+        try {
+            step = std::get<Source>(source_)->iteration.resumed(resumption);
+        } catch (...) {
+            return failed();
+        }
+        if (!step)
+            return js::Promise<Result>::resolved(
+                Result{true, js::Nullable<Value>(std::get<1>(resumption))});
+        return continued([&](Iteration&) { return std::move(*step); });
+    }
+    /** What a synchronous iterator threw rejects its step's promise. */
+    [[nodiscard]] static js::Promise<Result> failed() {
+        try {
+            throw;
+        } catch (const std::logic_error&) {
+            throw;
+        } catch (const js::AbruptCompletion&) {
+            throw;
+        } catch (const pal::WorkerTerminated&) {
+            throw;
+        } catch (...) {
+            return js::Promise<Result>::rejected(std::current_exception());
+        }
+    }
+    /**
+     * The step `take` takes of a synchronous iterator: its value is awaited, also a done one's.
+     * One that rejects closes the iterator first.
+     */
+    template <typename Take> [[nodiscard]] js::Promise<Result> continued(Take&& take) {
+        const auto& source = std::get<Source>(source_);
+        std::optional<js::Promise<Value>> value;
+        bool done = false;
+        try {
+            const Result step = take(source->iteration);
+            done = step.done;
+            value = detail::promise_of(step.value ? *step.value : Value());
+        } catch (...) {
+            return failed();
+        }
+        js::Promise<Result> result;
+        value->observe(js::make_closure(std::tuple{result, done},
+                                        [](auto& environment, const Value& settled) {
+                                            const auto& [promise, ended] = environment;
+                                            promise.resolve(
+                                                Result{ended, js::Nullable<Value>(settled)});
+                                        }),
+                       js::make_closure(std::tuple{result, source},
+                                        [](auto& environment, std::exception_ptr error) {
+                                            auto& [promise, held] = environment;
+                                            held->iteration.leave(error);
+                                            promise.reject(error);
+                                        }));
+        return result;
+    }
+    using Generator = js::AsyncIterator<Value>;
+    using Source = std::shared_ptr<Synchronous>;
+    std::variant<std::monostate, Generator, Source> source_;
+    bool open_ = false;
 };
 
 /** `promise.then(fulfilled, rejected)` accepting native closures or Value/nullptr handlers. */
@@ -13139,6 +14210,55 @@ inline void cancel_animation_frame(const Value& id = Value()) {
             static_cast<pal::EventLoop::AnimationFrameId>(*number));
 }
 
+/**
+ * `requestIdleCallback(callback, { timeout })`: the callback runs in an idle period, or once
+ * `timeout` ms (> 0) passed, with an IdleDeadline of its own; the request's id.
+ */
+inline double request_idle_callback(const Value& callback, const Value& options = Value()) {
+    if (!callback.is<Function>())
+        throw js::NamedError("TypeError", "The \"callback\" argument must be of type function.");
+    const Value timeout = is_nullish(options) ? Value() : get(options, "timeout");
+    return static_cast<double>(pal::EventLoop::current().request_idle_callback(
+        [callback](const pal::IdleDeadline& deadline) {
+            static const Shape& shape = Shape::literal({"didTimeout", "timeRemaining"});
+            const Value given = make_object(
+                shape, {Value(deadline.did_timeout),
+                        Value(Function(js::make_closure(
+                            std::tuple{deadline}, [](auto& environment, Value, Args) -> Value {
+                                return Value(std::get<0>(environment).time_remaining());
+                            })))});
+            static_cast<void>(call(callback, Value(), Args{given}));
+        },
+        timeout.is<Undefined>() ? 0u : js::to_uint32(to_number(timeout))));
+}
+
+/** `cancelIdleCallback(id)`: an id that names no request does nothing. */
+inline void cancel_idle_callback(const Value& id) {
+    pal::EventLoop::current().cancel_idle_callback(js::to_uint32(to_number(id)));
+}
+
+/** `requestIdleCallback` and `cancelIdleCallback` read as values: a realm's one function of each. */
+struct IdleFunctions {
+    Value request;
+    Value cancel;
+};
+[[nodiscard]] inline const IdleFunctions& idle_functions() {
+    struct Slot {
+        IdleFunctions functions{
+            Value(Function(js::make_closure(std::tuple{},
+                                            [](auto&, Value, Args arguments) {
+                                                return Value(
+                                                    request_idle_callback(argument(arguments, 0),
+                                                                          argument(arguments, 1)));
+                                            }))),
+            Value(Function(js::make_closure(std::tuple{}, [](auto&, Value, Args arguments) {
+                cancel_idle_callback(argument(arguments, 0));
+                return Value();
+            })))};
+    };
+    return js::realm_scratch<Slot>().functions;
+}
+
 /** `queueMicrotask(callback)`. */
 inline void queue_microtask(const Value& callback) {
     if (!callback.is<Function>())
@@ -13251,30 +14371,118 @@ struct CallWithEvent {
 }
 
 /**
- * `event.preventDefault()` (or a propagation method) on the event record a
- * listener reading it received (`event_method`), during its dispatch.
- * Emission admits only the calls such a record serves
- * (`servedEventMethodCalls`): the check below is an unreachable assertion.
+ * A call of the library method `name` on `object` (`event.composedPath()`,
+ * `list.hasOwnProperty(key)`), its own property of that name where it has one;
+ * a value without the method throws, as every call does.
  */
-inline void call_event_method(const Value& event, std::string_view name) {
-    if (is_nullish(event))
-        return;
-    PropertyCache cache;
-    const Value method = get(event, name, cache);
-    if (!method.is<Function>())
-        return;
-    static_cast<void>(call(method, event, Args{}));
+[[nodiscard]] inline Value call_named_method(const Value& object, std::string_view name,
+                                             Args arguments = {}) {
+    MethodCache cache;
+    return call_method(object, name, cache, arguments);
 }
 
-[[nodiscard]] inline Value call_event_value_method(const Value& event, std::string_view name,
-                                                   Value fallback = Value()) {
-    if (is_nullish(event))
-        return fallback;
-    PropertyCache cache;
-    const Value method = get(event, name, cache);
-    if (!method.is<Function>())
-        return fallback;
-    return call(method, event, Args{});
+/** `event.preventDefault()` or a propagation method: `call_named_method` of no result. */
+inline void call_event_method(const Value& event, std::string_view name) {
+    static_cast<void>(call_named_method(event, name));
+}
+
+/** `Object.prototype` as a value: an object that has no property but those every object inherits. */
+[[nodiscard]] inline const Value& object_prototype() {
+    struct Slot {
+        Value prototype = make_literal();
+    };
+    return js::realm_scratch<Slot>().prototype;
+}
+
+/** `localStorage` or `sessionStorage` held as a value: one object per area and realm. */
+[[nodiscard]] inline Value storage_value(const js::Storage& area) {
+    struct Slot {
+        std::vector<std::pair<js::Storage, Value>> areas;
+    };
+    auto& areas = js::realm_scratch<Slot>().areas;
+    for (const auto& [held, value] : areas)
+        if (held == area)
+            return value;
+    static const Shape& shape =
+        Shape::literal({"getItem", "setItem", "removeItem", "clear", "key"});
+    const auto method = [&](auto body) { return detail::native_function(std::tuple{area}, body); };
+    Value value =
+        make_object(shape, {method([](auto& held, Args arguments) {
+                                const auto found =
+                                    std::get<0>(held)->get_item(to_string(argument(arguments, 0)));
+                                return found.has_value() ? Value(found.value()) : Value(Null{});
+                            }),
+                            method([](auto& held, Args arguments) {
+                                std::get<0>(held)->set_item(to_string(argument(arguments, 0)),
+                                                            to_string(argument(arguments, 1)));
+                                return Value();
+                            }),
+                            method([](auto& held, Args arguments) {
+                                std::get<0>(held)->remove_item(to_string(argument(arguments, 0)));
+                                return Value();
+                            }),
+                            method([](auto& held, Args) {
+                                for (const auto& key : std::get<0>(held)->keys())
+                                    std::get<0>(held)->remove_item(key);
+                                return Value();
+                            }),
+                            method([](auto& held, Args arguments) {
+                                const auto keys = std::get<0>(held)->keys();
+                                const auto index = js::to_uint32(to_number(argument(arguments, 0)));
+                                return index < keys.size() ? Value(keys[index]) : Value(Null{});
+                            })});
+    define_accessor(value, "length", method([](auto& held, Args) {
+                        return Value(static_cast<double>(std::get<0>(held)->keys().size()));
+                    }),
+                    {});
+    // A property written on the area would be an entry: the write refuses.
+    static_cast<void>(object_freeze(value));
+    areas.emplace_back(area, value);
+    return value;
+}
+
+/** `navigator.clipboard` as a value, whose `writeText` runs `Write`; reading the clipboard refuses. */
+template <typename Write> [[nodiscard]] Value clipboard_value(Write) {
+    static const Shape& shape = Shape::literal({"writeText", "readText"});
+    return make_object(shape,
+                       {native_function([](Args arguments) -> Value {
+                            return Write{}(to_string(argument(arguments, 0)));
+                        }),
+                        native_function([](Args) -> Value {
+                            throw Unsupported("navigator.clipboard.readText is not represented.");
+                        })});
+}
+
+/** `navigator` as a value. */
+[[nodiscard]] inline Value navigator_value(std::string platform, std::string language,
+                                           double processors, double touch_points, Value gpu,
+                                           Value clipboard) {
+    static const Shape& shape =
+        Shape::literal({"platform", "userAgent", "language", "languages", "hardwareConcurrency",
+                        "maxTouchPoints", "onLine", "userAgentData", "gpu", "clipboard"});
+    return make_object(
+        shape, {Value(std::move(platform)), Value(std::string("Mozilla/5.0 (Native) BabylonLite")),
+                Value(language), Value(Array<Value>{Value(language)}), Value(processors),
+                Value(touch_points), Value(true), Value(), std::move(gpu), std::move(clipboard)});
+}
+
+/** `screen` as a value: one object, each of whose `members` is measured as it is read. */
+[[nodiscard]] inline const Value&
+screen_value(std::initializer_list<std::pair<std::string_view, double (*)()>> members) {
+    struct Slot {
+        Value screen;
+    };
+    auto& screen = js::realm_scratch<Slot>().screen;
+    if (is_nullish(screen)) {
+        screen = make_literal();
+        for (const auto& [name, measure] : members)
+            define_accessor(screen, name,
+                            detail::native_function(
+                                std::tuple{measure},
+                                [](auto& held, Args) { return Value(std::get<0>(held)()); }),
+                            {});
+    }
+    return screen;
 }
 
 inline std::string& document_title() {
@@ -13288,6 +14496,13 @@ inline std::string& document_title() {
 [[nodiscard]] inline const Value& window_object() {
     struct Slot {
         Value window = make_literal();
+        Slot() {
+            Object& members = **window.get_if<ObjectRef>();
+            const auto& idle = idle_functions();
+            detail::add_property(members, "requestIdleCallback", idle.request, false, nullptr,
+                                 false);
+            detail::add_property(members, "cancelIdleCallback", idle.cancel, false, nullptr, false);
+        }
     };
     return js::realm_scratch<Slot>().window;
 }
@@ -13338,7 +14553,7 @@ inline std::string& document_title() {
 }
 
 /** `typed.sort(compare)`: the typed array. */
-inline Value typed_sort(const Value& receiver, const Value& compare_fn) {
+inline Value typed_sort(const Value receiver, const Value compare_fn) {
     std::visit(
         [&](auto& typed) {
             if (!compare_fn.is<Function>()) {
@@ -13346,7 +14561,7 @@ inline Value typed_sort(const Value& receiver, const Value& compare_fn) {
                 return;
             }
             auto numbers = js::typed_array_number_list(typed);
-            std::stable_sort(numbers.begin(), numbers.end(), [&](double left, double right) {
+            js::merge_sort(numbers, [&](double left, double right) {
                 const std::array<Value, 2> packed{Value(left), Value(right)};
                 return to_number(call(compare_fn, Value(), packed)) < 0.0;
             });
@@ -13360,30 +14575,28 @@ inline std::string base64_encode(const std::string& input) { return js::string_t
 
 inline std::string base64_decode(const std::string& input) { return js::string_from_base64(input); }
 
+/** `new Proxy(target, handler)`: a handler with a trap nothing here runs is refused. */
 inline Value make_proxy(Value target, Value handler) {
+    if (!is_object_like(target) || !is_object_like(handler))
+        throw js::NamedError("TypeError",
+                             "Cannot create proxy with a non-object as target or handler");
+    for (const std::string_view trap :
+         {"ownKeys", "getOwnPropertyDescriptor", "getPrototypeOf", "setPrototypeOf", "isExtensible",
+          "preventExtensions", "apply", "construct"})
+        if (!is_nullish(get(handler, trap)))
+            throw Unsupported("A Proxy's `" + std::string(trap) + "` trap is not represented.");
     static const Class proxy_class{"Proxy", nullptr, {}, {}, nullptr, {}};
     return detail::make_builtin(proxy_class, ProxyState{std::make_shared<std::pair<Value, Value>>(
                                                  std::move(target), std::move(handler))});
 }
 
-/** `requestIdleCallback(cb)`: schedules `cb` on a zero-delay timer with an `IdleDeadline`. */
-inline double request_idle_callback(const Value& cb) {
-    return set_timer(
-        Value(Function(js::make_closure(
-            std::tuple{cb},
-            [](auto& env, Value, Args) -> Value {
-                static const Shape& dl = Shape::literal({"didTimeout", "timeRemaining"});
-                auto tr = Value(Function(js::make_closure(
-                    std::tuple<>{}, [](auto&, Value, Args) -> Value { return Value(16.0); })));
-                auto deadline = make_object(dl, {Value(false), tr});
-                if (std::get<0>(env).template is<Function>())
-                    static_cast<void>(call(std::get<0>(env), Value(), Args{deadline}));
-                return Value();
-            }))),
-        Value(0.0), {}, false);
-}
-
 } // namespace bbl::ir
+
+namespace bbl::js {
+inline ir::Value ArrayStorage<ir::Value>::empty(Slot slot) {
+    return slot == Slot::hole ? ir::Value(ir::Hole{}) : ir::Value();
+}
+} // namespace bbl::js
 
 namespace bbl::js::gc {
 /** A binding owns an edge exactly when its value can. */

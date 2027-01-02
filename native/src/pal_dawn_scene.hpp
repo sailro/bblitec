@@ -104,6 +104,10 @@
 #include "pal_gpu_targets.hpp"
 #include "pal_dawn_post_process.hpp"
 #include "pal_pass_camera.hpp"
+#include "pal_scene_renderables.hpp"
+#if BBLITE_LIGHT_COOKIES
+#include "pal_gpu_light_cookie.hpp"
+#endif
 #include "pal_scene_synchronize.hpp"
 #include "pal_texture_upload_cache.hpp"
 #include "pal_frame_session.hpp"
@@ -517,15 +521,13 @@ struct DawnMeshResources {
     std::map<std::size_t, DawnDrawState> node_geometry_states;
 #endif
 #endif
-    std::array<WGPUTexture, mesh_texture_slots> owned_textures{};
-    std::array<WGPUTextureView, mesh_texture_slots> owned_views{};
     std::array<WGPUTextureView, mesh_texture_slots> views{};
     std::array<WGPUSampler, mesh_texture_slots> samplers{};
     // A shader material's own sampler slots, in the order its `samplers`
-    // option declared them. They take the leading pairs of the superset
-    // texture group for a shader-kind draw, because the caller's WGSL
-    // declares its textures from binding 0 up.
-    std::vector<DawnSampledTexture> shader_textures;
+    // option declared them, or a node graph's images. A shader-kind draw takes
+    // them as the leading pairs of the superset texture group, because the
+    // caller's WGSL declares its textures from binding 0 up. Shared per
+    // material; null for every other family.
     DawnSharedShaderMaterialTextures* shared_shader_textures = nullptr;
     DawnSharedComposedMaterialTextures* shared_composed_textures = nullptr;
 #if BBLITE_HAS_MATERIAL_PLUGIN_TEXTURES
@@ -638,10 +640,12 @@ struct DawnSharedComposedMaterialTextures {
 
 void release_dawn_composed_material_textures(DawnSharedComposedMaterialTextures& textures);
 
-[[nodiscard]] inline const std::vector<DawnSampledTexture>&
+/** The caller-owned textures of a mesh's shader or node material; none for other families. */
+[[nodiscard]] inline std::span<const DawnSampledTexture>
 mesh_shader_textures(const DawnMesh& mesh) {
-    return mesh.shared_shader_textures ? mesh.shared_shader_textures->textures
-                                       : mesh.shader_textures;
+    if (!mesh.shared_shader_textures)
+        return {};
+    return mesh.shared_shader_textures->textures;
 }
 
 struct DawnTaskTarget {
@@ -736,6 +740,11 @@ struct DawnGeometryTask {
     // The pin's gpUniforms for the task's MRT arms: previous-frame
     // view-projection and the camera near/far.
     DawnBuffer pinned_geometry_params;
+    // The task's own scene block and group 0: two tasks of one submission
+    // project through their own camera, aspect and jitter, and a queue write
+    // lands before the whole command buffer runs.
+    DawnBuffer pinned_scene_uniforms;
+    DawnBindGroup pinned_frame_group;
     std::array<float, 16> previous_view_projection{};
     bool has_previous_view_projection = false;
     /** The task's renderables' velocity state (`PinnedVelocityHistory`). */
@@ -884,6 +893,25 @@ struct DawnLayoutKey {
     friend auto operator<=>(const DawnLayoutKey&, const DawnLayoutKey&) = default;
 };
 
+#if BBLITE_SHADOW_RECEIVERS
+/**
+ * A receiver's group 2: the variant's layout, whose rows name lights by
+ * their slot, and the generator each slot of the drawn scene holds.
+ */
+struct DawnShadowGroupKey {
+    DawnLayoutKey layout;
+    std::vector<ShadowGeneratorHandle> generators;
+    friend bool operator<(const DawnShadowGroupKey& left, const DawnShadowGroupKey& right) {
+        if (left.layout != right.layout)
+            return left.layout < right.layout;
+        return std::lexicographical_compare(
+            left.generators.begin(), left.generators.end(), right.generators.begin(),
+            right.generators.end(),
+            [](ShadowGeneratorHandle a, ShadowGeneratorHandle b) { return a.value < b.value; });
+    }
+};
+#endif
+
 /**
  * Every bind-group and pipeline layout the material families build, created
  * on first use under one key and released together. Pipeline layouts are
@@ -957,15 +985,16 @@ private:
 
 #if BBLITE_PINNED_BACKGROUNDS
 /**
- * One of the pin's background arms on Dawn: a pipeline over the pin's two
- * modules, laid out as the factory laid it out (the frame group, then the
- * arm's own group 1 from its recorded entries), the buffers the lowered
- * builders filled, and the group-1 bind group over its mesh block and
+ * One of the pin's background arms on Dawn: a pipeline per target over the
+ * pin's two modules, laid out as the factory laid it out (the frame group,
+ * then the arm's own group 1 from its recorded entries), the buffers the
+ * lowered builders filled, and the group-1 bind group over its mesh block and
  * texture.
  */
 struct DawnBackgroundArm {
     const upstream::PinnedBackgroundArm* arm = nullptr;
-    DawnRenderPipeline pipeline;
+    WGPUPipelineLayout layout = nullptr;
+    TargetPipelines<DawnPassTarget, DawnRenderPipeline> pipelines;
     std::vector<DawnBuffer> vertex_buffers;
     DawnBuffer indices;
     std::uint32_t index_count = 0;
@@ -974,6 +1003,30 @@ struct DawnBackgroundArm {
     DawnTextureView texture_view;
     DawnBindGroup group;
 };
+#endif
+
+/**
+ * One composited scene's environment on Dawn. A scene that loads none has the
+ * one-texel stand-ins its materials' slots take: the pin composes no IBL arm
+ * for it (pbr-compose.ts `_hasIbl` needs PBR_HAS_ENV), so no variant samples
+ * them.
+ */
+struct DawnSceneEnvironment {
+    DawnTexture cube;
+    DawnTextureView cube_view;
+    DawnTexture brdf;
+    DawnTextureView brdf_view;
+#if BBLITE_DEVICE_RECOVERY
+    /** Whether device recovery published this cube's identity. */
+    bool published = false;
+#endif
+#if BBLITE_PINNED_BACKGROUNDS
+    SceneBackgrounds<DawnBackgroundArm> backgrounds;
+#endif
+};
+
+#if BBLITE_HAS_SPRITE_RENDERER
+using SceneSprites = SceneSpriteRecords<DawnSceneSpritePass>;
 #endif
 
 struct DawnState : DawnDevice {
@@ -1015,22 +1068,19 @@ struct DawnState : DawnDevice {
     SpriteUiDawnResources ui;
 #endif
 #if BBLITE_HAS_BILLBOARDS
-    /** One pass per system the scene draws, in its order (`sync_dawn_billboard_passes`). */
-    std::vector<DawnBillboardPass> billboard_passes;
-    /** The scene's `renderable_version` the passes follow. */
-    std::uint64_t billboard_renderable_version = 0;
+    /** Each scene's systems, in the order it draws them (`sync_dawn_billboard_passes`). */
+    PassBlocks<SceneRecords<std::vector<DawnBillboardPass>>> billboards;
 #endif
 #if BBLITE_HAS_SPRITE_RENDERER
     std::vector<DawnSpritePass> sprite_passes;
     std::vector<WGPUTexture> sprite_render_textures;
     std::vector<WGPUTextureView> sprite_render_texture_views;
-    DawnSceneSpritePass scene_sprite_pass;
-    bool has_scene_sprite_pass = false;
-    /** The scene's `renderable_version` the scene sprite pass follows. */
-    std::uint64_t scene_sprite_renderable_version = 0;
+    /** Each scene's depth-hosted sprite layers (`sync_dawn_scene_sprite_pass`). */
+    PassBlocks<SceneRecords<SceneSprites>> scene_sprites;
 #endif
 #if BBLITE_HAS_SPLATS
-    std::vector<DawnSplatPass> splat_passes;
+    DawnSplatPrograms splat_programs;
+    SplatScenes<DawnSplatPass> splats;
 #endif
 #if BBLITE_EXTERNAL_RENDERABLES
     /** Lowered renderables drawn in the scene's own pass and each task's (pal_external_renderables.hpp). */
@@ -1102,10 +1152,7 @@ struct DawnState : DawnDevice {
 #if BBLITE_HAS_SPLATS
     WGPURenderPipeline pick_cloud_pipeline = nullptr;
     WGPUBindGroupLayout pick_cloud_color_layout = nullptr;
-    WGPUBuffer pick_cloud_shear = nullptr;
-    WGPUBindGroup pick_cloud_shear_group = nullptr;
-    WGPUBuffer pick_cloud_color = nullptr;
-    WGPUBindGroup pick_cloud_color_group = nullptr;
+    DawnSplatBlock pick_cloud_shear;
 #endif
 #endif
 
@@ -1182,7 +1229,6 @@ struct DawnState : DawnDevice {
     WGPUTextureView normal_flat_view = nullptr;
     std::vector<WGPUTexture> reflection_cubes;
     std::vector<WGPUTextureView> reflection_cube_views;
-    WGPUTexture environment_cube = nullptr;
 #if BBLITE_LOCAL_CUBEMAP
     struct LocalCubemap {
         std::shared_ptr<const LocalCubemapRecord> source;
@@ -1204,11 +1250,9 @@ struct DawnState : DawnDevice {
                 wgpuBufferRelease(grid);
         }
     };
-    std::unordered_map<const LocalCubemapRecord*, std::unique_ptr<LocalCubemap>> local_cubemaps;
+    std::vector<std::unique_ptr<LocalCubemap>> local_cubemaps;
 #endif
-    WGPUTextureView environment_cube_view = nullptr;
-    WGPUTexture brdf_texture = nullptr;
-    WGPUTextureView brdf_view = nullptr;
+    SceneEnvironments<DawnSceneEnvironment> environments;
 #if BBLITE_RECT_AREA_LIGHTS
     // area-light-ltc.ts's per-device allocation: the LTC1 and LTC2 tables,
     // uploaded from Engine::area_light_ltc the first time an area-lit scene
@@ -1246,7 +1290,6 @@ struct DawnState : DawnDevice {
      * received, so a new identity is published only when the texture
      * behind it changed; the handles stay this backend's.
      */
-    WGPUTexture published_environment_cube = nullptr;
     WGPUTexture published_white_texture = nullptr;
 #endif
     std::vector<DawnRenderTask> render_tasks;
@@ -1288,7 +1331,6 @@ struct DawnState : DawnDevice {
 #endif
     WGPUShaderModule blit_vertex_module = nullptr;
     WGPUShaderModule blit_fragment_module = nullptr;
-    WGPUShaderModule depth_copy_module = nullptr;
     WGPURenderPipeline depth_copy_pipeline = nullptr;
     // Blit pipelines keyed by target (format, samples).
     std::map<std::pair<WGPUTextureFormat, std::uint32_t>, WGPURenderPipeline> blit_pipelines;
@@ -1320,9 +1362,9 @@ struct DawnState : DawnDevice {
      */
     std::vector<WGPUBuffer> shadow_params;
 #endif
-    /** Per receiving variant, keyed like its layout: two variants can
-     *  declare different rows. */
-    std::map<DawnLayoutKey, DawnBindGroup> shadow_groups;
+    std::map<DawnShadowGroupKey, DawnBindGroup> shadow_groups;
+    /** The key of the draw being encoded, kept for its capacity. */
+    DawnShadowGroupKey shadow_group_lookup;
 #if BBLITE_SHADOWS_ESM
     /**
      * One ESM generator's separable blur, built from what its own factory
@@ -1412,11 +1454,6 @@ struct DawnState : DawnDevice {
     // Standard composed families through the same group-0 layout.
     WGPUBuffer pinned_scene_uniforms = nullptr;
     WGPUBuffer pinned_lights_uniforms = nullptr;
-    // The geometry tasks' scene block: the same struct written for a
-    // task's own camera and aspect, sharing the lights buffer through its
-    // own group 0.
-    WGPUBuffer pinned_geometry_scene_uniforms = nullptr;
-    WGPUBindGroup pinned_geometry_frame_group = nullptr;
     // One swapchain overlay layer's own group 0. A layer is a second
     // scene: its lights are not the base scene's, so unlike a render
     // task it needs its own lights buffer beside its own scene block --
@@ -1429,20 +1466,6 @@ struct DawnState : DawnDevice {
         WGPUBindGroup frame_group = nullptr;
     };
     std::vector<OverlayFrame> overlay_frames;
-#endif
-#if BBLITE_PINNED_BACKGROUNDS
-    // The arms this run draws (`select_pinned_backgrounds`), one each.
-    pal::PinnedBackgroundDraws background_draws;
-    std::vector<DawnBackgroundArm> background_arms;
-
-    [[nodiscard]] const DawnBackgroundArm&
-    background_arm(upstream::PinnedBackgroundArmKind kind) const {
-        for (const DawnBackgroundArm& candidate : background_arms) {
-            if (candidate.arm->kind == kind)
-                return candidate;
-        }
-        throw std::runtime_error("A selected background arm was not built.");
-    }
 #endif
     // The pinned mip generator, shared with the pure-2D sprite driver
     // through `pal_dawn_shared.hpp`.
@@ -1563,8 +1586,9 @@ struct DawnState : DawnDevice {
                 continue;
             render_targets[index] = {};
         }
-        // A task's own history (velocity, previous view-projection) outlives
-        // its attachments, as the pin's task outlives a `record()`.
+        // A task's own history (velocity, previous view-projection) and its
+        // uniform blocks, which the meshes' geometry groups bind, outlive its
+        // attachments, as the pin's task outlives a `record()`.
         for (DawnGeometryTask& task : geometry_tasks) {
             task.colors.clear();
             task.color_views.clear();
@@ -1572,7 +1596,6 @@ struct DawnState : DawnDevice {
             task.sampled_views.clear();
             task.depth = {};
             task.depth_view = {};
-            task.pinned_geometry_params = {};
         }
 #if BBLITE_HAS_POST_PROCESS
         // The pass's pipeline and bind group name the attachments the graph
@@ -1684,27 +1707,10 @@ struct DawnState : DawnDevice {
         if (mesh.shared_composed_textures) {
             release_shared_user(mesh.shared_composed_textures,
                                 "Composed material texture reference count underflow.");
-        } else {
-            for (std::size_t slot = 0; slot < mesh_texture_slots; ++slot) {
-                if (mesh.owned_views[slot]) {
-                    wgpuTextureViewRelease(mesh.owned_views[slot]);
-                }
-                if (mesh.owned_textures[slot]) {
-                    wgpuTextureRelease(mesh.owned_textures[slot]);
-                }
-                // Unmaterialized slots borrow the state's default sampler;
-                // only a slot with its own uploaded texture created the
-                // sampler stored beside it.
-                if (mesh.owned_textures[slot] && mesh.samplers[slot]) {
-                    wgpuSamplerRelease(mesh.samplers[slot]);
-                }
-            }
         }
         if (mesh.shared_shader_textures) {
             release_shared_user(mesh.shared_shader_textures,
                                 "Shader material texture reference count underflow.");
-        } else {
-            release_dawn_extra_textures(mesh.shader_textures);
         }
 #if BBLITE_HAS_MATERIAL_PLUGIN_TEXTURES
         if (mesh.shared_plugin_textures) {
@@ -1928,23 +1934,11 @@ struct DawnState : DawnDevice {
         if (pick_cloud_color_layout) {
             wgpuBindGroupLayoutRelease(pick_cloud_color_layout);
         }
-        if (pick_cloud_shear_group) {
-            wgpuBindGroupRelease(pick_cloud_shear_group);
-        }
-        if (pick_cloud_shear)
-            wgpuBufferRelease(pick_cloud_shear);
-        if (pick_cloud_color_group) {
-            wgpuBindGroupRelease(pick_cloud_color_group);
-        }
-        if (pick_cloud_color)
-            wgpuBufferRelease(pick_cloud_color);
+        pick_cloud_shear = {};
 #endif
 #endif
 #if BBLITE_HAS_SPRITE_RENDERER
-        if (has_scene_sprite_pass) {
-            release_dawn_scene_sprite_pass(scene_sprite_pass);
-            has_scene_sprite_pass = false;
-        }
+        scene_sprites = {};
         for (DawnSpritePass& pass : sprite_passes) {
             release_dawn_sprite_pass(pass);
         }
@@ -1993,9 +1987,6 @@ struct DawnState : DawnDevice {
         }
         if (depth_copy_pipeline) {
             wgpuRenderPipelineRelease(depth_copy_pipeline);
-        }
-        if (depth_copy_module) {
-            wgpuShaderModuleRelease(depth_copy_module);
         }
         if (blit_fragment_module) {
             wgpuShaderModuleRelease(blit_fragment_module);
@@ -2099,8 +2090,10 @@ struct DawnState : DawnDevice {
         // backend tears down layout-owned binding metadata eagerly, so a
         // bind group dropped after its layout can dereference freed state.
 #if BBLITE_PINNED_MATERIALS
-        if (pinned_geometry_frame_group) {
-            wgpuBindGroupRelease(pinned_geometry_frame_group);
+        for (DawnGeometryTask& task : geometry_tasks) {
+            task.pinned_frame_group.reset();
+            task.pinned_scene_uniforms.reset();
+            task.pinned_geometry_params.reset();
         }
         if (pinned_frame_group)
             wgpuBindGroupRelease(pinned_frame_group);
@@ -2116,9 +2109,6 @@ struct DawnState : DawnDevice {
             }
         }
         overlay_frames.clear();
-        if (pinned_geometry_scene_uniforms) {
-            wgpuBufferRelease(pinned_geometry_scene_uniforms);
-        }
         if (pinned_lights_uniforms) {
             wgpuBufferRelease(pinned_lights_uniforms);
         }
@@ -2137,10 +2127,8 @@ struct DawnState : DawnDevice {
 #if BBLITE_NODE_VARIANTS > 0
         release_variant_family(node_variant_pipelines, node_fragment_modules, node_vertex_modules);
 #endif
-#if BBLITE_PINNED_BACKGROUNDS
-        // Before the layouts they were built over.
-        background_arms.clear();
-#endif
+        // The backgrounds before the layouts they were built over.
+        environments = {};
         if (ground_sampler)
             wgpuSamplerRelease(ground_sampler);
         for (const auto& [_, sampler] : render_texture_samplers)
@@ -2150,10 +2138,6 @@ struct DawnState : DawnDevice {
             wgpuSamplerRelease(clamp_sampler);
         if (default_sampler)
             wgpuSamplerRelease(default_sampler);
-        if (brdf_view)
-            wgpuTextureViewRelease(brdf_view);
-        if (brdf_texture)
-            wgpuTextureRelease(brdf_texture);
 #if BBLITE_RECT_AREA_LIGHTS
         for (WGPUTextureView view : area_light_ltc_views)
             if (view)
@@ -2168,11 +2152,6 @@ struct DawnState : DawnDevice {
         for (const auto& gpu : area_light_images)
             wgpuTextureRelease(gpu->texture);
 #endif
-        if (environment_cube_view) {
-            wgpuTextureViewRelease(environment_cube_view);
-        }
-        if (environment_cube)
-            wgpuTextureRelease(environment_cube);
         for (WGPUTextureView view : reflection_cube_views) {
             if (view)
                 wgpuTextureViewRelease(view);
@@ -2208,16 +2187,11 @@ struct DawnState : DawnDevice {
                 wgpuShaderModuleRelease(module);
         }
 #if BBLITE_HAS_SPLATS
-        for (DawnSplatPass& splat : splat_passes) {
-            release_dawn_splat_pass(splat);
-        }
-        splat_passes.clear();
+        splats = {};
+        splat_programs = {};
 #endif
 #if BBLITE_HAS_BILLBOARDS
-        for (DawnBillboardPass& billboard : billboard_passes) {
-            release_dawn_billboard_pass(billboard);
-        }
-        billboard_passes.clear();
+        billboards = {};
 #endif
         if (pbr_module)
             wgpuShaderModuleRelease(pbr_module);
@@ -2433,10 +2407,6 @@ void write_float_texture(WGPUQueue queue, WGPUTexture texture, const float* data
 WGPUTexture upload_reflection_cube(DawnState& state,
                                    const std::array<TextureData, 6>& texture_data);
 
-// create_texture_sampler moved to pal_dawn_shared.hpp so the sprite pass
-// derives its atlas sampler from the record the same way (it used to
-// hardcode a descriptor beside this translation).
-
 // Upload the environment cubemap exactly as the browser does: rgba16f
 // faces with pre-baked mips, uploaded unflipped (the SDL_GPU vertical
 // reversal is an SDL-only adaptation).
@@ -2446,7 +2416,12 @@ WGPUTexture create_environment_texture(WGPUDevice device, WGPUQueue queue,
 WGPUTexture create_environment_texture(DawnState& state, const EnvironmentState& environment,
                                        std::uint32_t layers = 6);
 
-void upload_environment(DawnState& state, const EnvironmentState& environment);
+/** The six-face cube view of `texture`. */
+WGPUTextureView dawn_cube_view(WGPUTexture texture);
+
+/** Uploads a scene's cube and BRDF LUT into its record, a black cube without an environment. */
+void upload_environment(DawnState& state, DawnSceneEnvironment& uploaded,
+                        const EnvironmentState& environment);
 
 #if BBLITE_LOCAL_CUBEMAP
 DawnState::LocalCubemap* ensure_local_cubemap(DawnState& state, const MaterialRecord* material);
@@ -2455,7 +2430,6 @@ DawnState::LocalCubemap* ensure_local_cubemap(DawnState& state, const MaterialRe
 /** The environment's BRDF LUT texture (rgba16float, its decoded fallback without a LUT). */
 WGPUTexture create_brdf_texture(WGPUDevice device, WGPUQueue queue,
                                 const EnvironmentState& environment);
-void upload_brdf(DawnState& state, const EnvironmentState& environment);
 #if BBLITE_RECT_AREA_LIGHTS
 /** area-light-ltc.ts upload: both LTC tables, once per device. */
 void upload_area_light_ltc(DawnState& state, const AreaLightLtcTables& tables);
@@ -2544,7 +2518,6 @@ constexpr std::uint32_t base_vertex_attribute_count = 6;
 void fill_base_vertex_attributes(WGPUVertexAttribute* attributes);
 
 struct PipelineKindTraits {
-    bool standard = false;
     bool transparent = false;
     WGPUCullMode cull = WGPUCullMode_Back;
     WGPUFrontFace front = WGPUFrontFace_CCW;
@@ -2688,11 +2661,12 @@ void restore_temporal_source_buffer(DawnState& state, FrameTaskRecord& source, D
  */
 WGPUBindGroup overlay_frame_group(DawnState& state, DawnState::OverlayFrame& overlay);
 
-/** Group 0 for the geometry tasks: their scene block beside the shared
- *  lights buffer, in the same layout as the main frame group. */
-inline WGPUBindGroup pinned_geometry_frame_group(DawnState& state) {
-    return pinned_frame_group_over(state, state.pinned_geometry_scene_uniforms,
-                                   state.pinned_geometry_frame_group, "pinned geometry frame");
+/** Group 0 for one geometry task: its scene block beside its scene's lights,
+ *  in the same layout as the main frame group. `lights` is null for the base scene. */
+inline WGPUBindGroup geometry_pinned_frame_group(DawnState& state, DawnGeometryTask& geometry,
+                                                 WGPUBuffer lights) {
+    return pinned_frame_group_over(state, geometry.pinned_scene_uniforms,
+                                   geometry.pinned_frame_group, "pinned geometry frame", lights);
 }
 
 /**
@@ -2700,15 +2674,13 @@ inline WGPUBindGroup pinned_geometry_frame_group(DawnState& state) {
  * owns it (the PBR writer when that family is compiled, the Standard
  * writer otherwise): the task's scene block, its gpUniforms
  * buffer — previous-frame view-projection beside the camera near/far —
- * and the previous view-projection tracking. Both writers used to carry
- * this sequence verbatim.
+ * and the previous view-projection tracking.
  */
-[[maybe_unused]] void write_pinned_geometry_prologue(DawnState& state, const Scene& scene,
-                                                     const Engine& engine,
-                                                     const CameraRecord& camera,
-                                                     const GeometryTaskOptions& task,
-                                                     DawnGeometryTask& geometry,
-                                                     const std::array<float, 16>& geometry_matrix);
+[[maybe_unused]] void
+write_pinned_geometry_prologue(DawnState& state, const Scene& scene, const Engine& engine,
+                               const CameraRecord& camera, const GeometryTaskOptions& task,
+                               DawnGeometryTask& geometry,
+                               const std::array<float, 16>& geometry_matrix, WGPUBuffer lights);
 
 #if BBLITE_PINNED_MATERIALS
 struct PinnedResource {
@@ -2724,9 +2696,10 @@ struct PinnedResource {
  * -- so the pairing is stated once here rather than per family.
  */
 [[maybe_unused]] PinnedResource
-state_resource_for(const DawnState& state, upstream::MaterialTextureSource source,
+state_resource_for(const DawnState& state, const Scene& scene,
+                   upstream::MaterialTextureSource source,
                    // The draw's emission allocation (`area_light_emission_of`).
-                   const DawnAreaLightEmission* area_light_emission);
+                   const DawnAreaLightEmission* area_light_emission, std::uint64_t environment = 0);
 #endif
 
 #if BBLITE_PBR_VARIANTS > 0
@@ -2737,7 +2710,8 @@ state_resource_for(const DawnState& state, upstream::MaterialTextureSource sourc
  * meet. A variant that declares a resource this does not know fails by name
  * rather than drawing with whatever sat at that index.
  */
-PinnedResource pinned_resource_for(DawnState& state, const DawnMesh& mesh, std::string_view name,
+PinnedResource pinned_resource_for(DawnState& state, [[maybe_unused]] const Scene& scene,
+                                   const DawnMesh& mesh, std::string_view name,
                                    const DawnAreaLightEmission* area_light_emission,
                                    [[maybe_unused]] const MaterialRecord* material = nullptr,
                                    // The pass the draw belongs to, which a pass-dependent
@@ -2787,7 +2761,7 @@ void write_pinned_vat_texture(DawnState& state, DawnMesh& mesh, const MeshRecord
  * states, which differ only in where their buffers live.
  */
 WGPUBindGroup
-build_pinned_draw_group(DawnState& state, DawnMesh& mesh, std::size_t variant,
+build_pinned_draw_group(DawnState& state, const Scene& scene, DawnMesh& mesh, std::size_t variant,
                         WGPUBuffer mesh_uniforms, WGPUBuffer material_uniforms,
                         WGPUBuffer geometry_params,
                         // The draw state's `meshOpacity` block, null where none is composed.
@@ -2838,13 +2812,14 @@ void write_pinned_draw_blocks(DawnState& state, const Scene& scene, const Engine
 /**
  * Writes one geometry task's pinned blocks for the frame.
  *
- * The shared geometry scene block carries the task's view-projection; the
+ * The task's scene block carries its view-projection; the
  * task's gpUniforms holds last frame's matrix (seeded with the current one)
  * and the camera's near/far; and every PBR draw's mesh and material blocks
  * are written against the MRT variant the selector table keys on this task.
  */
-void write_pinned_geometry_task(DawnState& state, const Scene& scene, const Engine& engine,
-                                const FrameTaskRecord& task, DawnGeometryTask& geometry,
+void write_pinned_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes, const Scene& scene,
+                                const Engine& engine, const FrameTaskRecord& task,
+                                DawnGeometryTask& geometry,
                                 const upstream::RenderDrawLists& draw_lists);
 
 #endif
@@ -2967,8 +2942,8 @@ DawnCsmReceiverBinding csm_receiver_binding(DawnState& state, const Engine& engi
  * the refresh that rebuilds these generators' matrices visits them in the
  * same order, and a second spelling could disagree.
  */
-std::vector<ShadowGeneratorHandle> shadow_generators_in_light_order(const Scene& scene,
-                                                                    const Engine& engine);
+void shadow_generators_in_light_order(const Scene& scene, const Engine& engine,
+                                      std::vector<ShadowGeneratorHandle>& generators);
 
 /**
  * One receiver row's layout entry.
@@ -3010,10 +2985,9 @@ WGPUBindGroupLayout shadow_layout_for(DawnState& state, DawnLayoutFamily family,
                                       std::size_t variant);
 
 /**
- * Group 2 itself, one per receiving variant and shared by every mesh drawn
- * through it -- which is the cache `rebuildSingle` keys by the layout for the
- * same reason. Each row names its role and its light, so the resource it
- * wants is a lookup rather than a name parse.
+ * Group 2 itself, one per receiving variant and the generators of the scene
+ * drawn, shared by every mesh drawn through both. Each row names its role and
+ * its light, so the resource it wants is a lookup rather than a name parse.
  */
 WGPUBindGroup shadow_group_for(DawnState& state, const Scene& scene, const Engine& engine,
                                DawnLayoutFamily family, std::size_t variant);
@@ -3083,8 +3057,9 @@ struct StandardRenderViews {
 
 /** The group-1 bind group for one Standard variant of a mesh. */
 WGPUBindGroup build_standard_draw_group(
-    DawnState& state, DawnMesh& mesh, const MaterialRecord* material, std::size_t variant,
-    WGPUBuffer mesh_uniforms, WGPUBuffer material_uniforms, WGPUBuffer uv_uniforms,
+    DawnState& state, const Scene& scene, DawnMesh& mesh, const MaterialRecord* material,
+    std::size_t variant, WGPUBuffer mesh_uniforms, WGPUBuffer material_uniforms,
+    WGPUBuffer uv_uniforms,
     // Bound only when the composed variant declares the extension's block,
     // which is a reflected binding name rather than a compile-time fact --
     // the same shape `geometry_params` takes below.
@@ -3140,8 +3115,8 @@ void write_standard_draw_blocks(DawnState& state, const Scene& scene, const Engi
  * selector keys on the task index — so the per-variant map cannot mix
  * two tasks' groups.
  */
-[[maybe_unused]] void write_standard_geometry_task(DawnState& state, const Scene& scene,
-                                                   const Engine& engine,
+[[maybe_unused]] void write_standard_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes,
+                                                   const Scene& scene, const Engine& engine,
                                                    const FrameTaskRecord& task,
                                                    DawnGeometryTask& geometry,
                                                    const upstream::RenderDrawLists& draw_lists);
@@ -3410,7 +3385,7 @@ DawnDrawState& ensure_node_geometry_draw_buffers(DawnState& state, DawnMesh& mes
 WGPUBindGroup
 build_node_draw_group(DawnState& state, [[maybe_unused]] const Scene& scene,
                       [[maybe_unused]] const Engine& engine, DawnMesh& mesh,
-                      const DawnDrawState& draw_state, std::size_t variant,
+                      const DawnDrawState& draw_state, const upstream::RenderItem& item,
                       // Which of the graph's two compiled views, and the material that says
                       // so -- an ESM caster view carries both the bit and its generator.
                       pal::NodeCasterKind caster_kind = pal::NodeCasterKind::none,
@@ -3473,17 +3448,13 @@ void write_node_mesh_block(DawnState& state, const upstream::NodeMeshUniforms& b
  * the task's gpUniforms. Keyed per view by construction, so the per-view map
  * cannot mix two tasks' groups.
  */
-void write_node_geometry_task(DawnState& state, NodeMeshBlockCache& mesh_blocks, const Scene& scene,
+void write_node_geometry_task(DawnState& state, std::vector<DawnMesh>& meshes,
+                              NodeMeshBlockCache& mesh_blocks, const Scene& scene,
                               const Engine& engine, const FrameTaskRecord& task,
                               DawnGeometryTask& geometry,
                               const upstream::RenderDrawLists& draw_lists);
 #endif
 #endif
-
-// Depth-only pipelines mirror SDL: the scene vertex module with the
-// empty depth-only fragment, depth writes on, no color targets.
-WGPURenderPipeline depth_only_pipeline_for(DawnState& state, bool double_sided,
-                                           std::uint32_t samples, WGPUTextureFormat format);
 
 // Geometry MRT pipelines mirror SDL: the per-task generated fragment
 // modules over the shared vertex module, one color target per
@@ -3541,15 +3512,6 @@ void encode_image_processing(DawnState& state, WGPUCommandEncoder encoder,
 // direct D3D12 depth SRV (r = depth, g/b = 0, a = 1). Pure PAL
 // mechanics: WebGPU cannot bind a depth view where the generated
 // shader expects a filterable float texture.
-constexpr const char* depth_copy_wgsl =
-    "@group(0)@binding(0)var t:texture_depth_2d;\n"
-    "struct V{@builtin(position)p:vec4f};\n"
-    "@vertex fn vs(@builtin(vertex_index)i:u32)->V{let "
-    "p=array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3))[i];return "
-    "V(vec4f(p,0,1));}\n"
-    "@fragment fn fs(v:V)->@location(0)vec4f{return "
-    "vec4f(textureLoad(t,vec2u(v.p.xy),0),0,0,1);}";
-
 void encode_depth_copy(DawnState& state, WGPUCommandEncoder encoder,
                        const DawnRenderTarget& target);
 
@@ -3901,8 +3863,7 @@ void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const S
                                  WGPUTextureView color_view, WGPUTextureView depth_view,
                                  std::uint32_t width, std::uint32_t height,
                                  std::uint32_t sample_count);
-void record_volumetric_fog_dust_task(DawnState& state, Engine& engine, const Scene& scene,
-                                     TaskHandle task_handle, const CameraRecord& camera,
+void record_volumetric_fog_dust_task(DawnState& state, Engine& engine, TaskHandle task_handle,
                                      WGPUBuffer scene_ubo, double delta_ms,
                                      WGPUCommandEncoder encoder, WGPUTextureView color_view,
                                      WGPUTextureView depth_view, WGPUTextureFormat depth_format,
@@ -3912,9 +3873,12 @@ void record_volumetric_fog_dust_task(DawnState& state, Engine& engine, const Sce
 #if BBLITE_LIGHT_COOKIES
 void prepare_light_cookies(DawnState& state, const Engine& engine, const Scene& scene,
                            WGPUCommandEncoder encoder);
-std::pair<WGPUTextureView, WGPUSampler> light_cookie_active_texture(DawnState& state);
-WGPUBuffer light_cookie_active_uniform_buffer(DawnState& state);
-std::uint64_t light_cookie_active_generation(DawnState& state);
+/** The array and block `scene` binds: its cookies', or a placeholder holding none. */
+std::pair<WGPUTextureView, WGPUSampler> light_cookie_texture(DawnState& state, const Scene& scene);
+WGPUBuffer light_cookie_uniform_buffer(DawnState& state, const Scene& scene);
+/** Replaced whenever a bound cookie resource is, whichever scene owns it. */
+std::uint32_t light_cookie_generation(DawnState& state, const Scene& scene);
+LightCookieVersions light_cookie_versions(DawnState& state, const Scene& scene);
 #endif
 
 } // namespace dawn_scene
@@ -3981,9 +3945,7 @@ void recreate_dawn_scene_targets(DawnState& state, const Scene& scene, std::uint
 
 #if BBLITE_PINNED_BACKGROUNDS
 /** A DDS skybox's cube, every level the container carries. */
-WGPUTexture upload_dawn_dds_skybox(DawnState& state, const EnvironmentState& environment);
-
-WGPUTextureView dawn_cube_view(WGPUTexture texture);
+WGPUTexture upload_dawn_dds_skybox(DawnState& state, const SceneBackground& background);
 
 /** A buffer over `bytes`, padded to the four-byte multiple a queue write takes. */
 inline WGPUBuffer create_padded_buffer(DawnState& state, WGPUBufferUsage usage,
@@ -3995,11 +3957,12 @@ inline WGPUBuffer create_padded_buffer(DawnState& state, WGPUBufferUsage usage,
 WGPUVertexFormat dawn_vertex_format(upstream::PinnedVertexFormat format);
 
 /**
- * Build every background arm the run draws.
+ * Builds the background arms `scene` draws into its environment record, and
+ * each arm's pipeline for `targets`.
  *
- * The pipeline is the pin's own over the pass state: the arm's recorded
- * vertex layouts, cull, front face, depth write and blend, the pass's depth
- * compare and sample count, and a layout of the frame group (the pin's
+ * The pipeline is the pin's own over the target: the arm's recorded vertex
+ * layouts, cull, front face, depth write and blend, the target's formats,
+ * depth compare and sample count, and a layout of the frame group (the pin's
  * `getSceneBindGroupLayout`) beside the arm's group 1, built from the entries
  * its factory passed to `createBindGroupLayout`. Each module enters at the
  * one entry point it declares for its stage. The texture an arm samples is
@@ -4008,12 +3971,13 @@ WGPUVertexFormat dawn_vertex_format(upstream::PinnedVertexFormat format);
  * faces. `arms` are the drawn arms with their own buffers
  * (`pinned_background_arm_buffers`).
  */
-void initialize_dawn_backgrounds(DawnState& state, const EnvironmentState& environment,
-                                 std::vector<PinnedBackgroundArmBuffers> arms);
+void create_dawn_background_arms(DawnState& state, const SceneState& scene,
+                                 std::vector<PinnedBackgroundArmBuffers> arms,
+                                 const std::vector<DawnPassTarget>& targets);
 
 /** Draw one arm the way the pin's renderable does, over `frame_group`. */
-void draw_dawn_background_arm(WGPURenderPassEncoder pass, const DawnBackgroundArm& arm,
-                              WGPUBindGroup frame_group);
+void draw_dawn_background_arm(DawnState& state, WGPURenderPassEncoder pass, DawnBackgroundArm& arm,
+                              const DawnPassTarget& target, WGPUBindGroup frame_group);
 #endif
 #if BBLITE_HAS_PBR_RENDERER
 DawnMesh upload_dawn_scene_mesh(DawnState& state, Engine& engine, const upstream::RenderItem& item);
@@ -4030,6 +3994,16 @@ PickingInfo pick_dawn_scene(DawnState& state, Engine& engine, const upstream::Re
                             DawnBillboardPickContributor& billboard_pick
 #endif
 );
+#endif
+
+#if BBLITE_HAS_SPLATS
+/** Builds the pass of a cloud its scene has none for yet. */
+inline auto splat_pass_builder(DawnState& state, Engine& engine) {
+    return [&](SplatMeshHandle handle) {
+        return create_dawn_splat_pass(state.device, state.queue, state.splat_programs, engine,
+                                      handle);
+    };
+}
 #endif
 
 } // namespace bbl::pal

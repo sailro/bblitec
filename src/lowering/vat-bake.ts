@@ -1,0 +1,184 @@
+/**
+ * `bakeVat`'s CPU half, lowered whole from `prepareVat` and
+ * `prepareVatMany`: the target and binding checks, the row block each clip
+ * gets, and the palette of every frame. The mesh, its skeleton, the
+ * animation groups and their skeleton bindings are native views; seeking a
+ * group without publishing its palette is the glTF runtime's.
+ */
+import type { LoweringContext } from "./context.js";
+import {
+    type CallAdapter,
+    ownRecord,
+    PinnedRecordModel,
+    type RecordSpec,
+} from "./pinned-record-lowerer.js";
+import {
+    descriptor,
+    matrixValues,
+    optionalOf,
+    reads,
+    recordOf,
+    recordScalars,
+    type RecordShape,
+    typedF32,
+} from "./record-shapes.js";
+
+const VAT_MODULE = "src/vat/vat-baker.ts";
+const GROUP_MODULE = "src/animation/animation-group.ts";
+
+const { number, string } = recordScalars;
+
+/** A native view the bake reads by value: its members, spelled over it. */
+const view = (
+    pinned: string,
+    cpp: string,
+    entries: readonly (readonly [string, RecordShape, string])[],
+): RecordSpec =>
+    descriptor(
+        pinned,
+        cpp,
+        entries.map(([name, shape, read]) => [
+            name,
+            reads(shape, (owner) => `${owner}.${read}`),
+        ]),
+    );
+
+const VIEWS: readonly RecordSpec[] = [
+    view("Mesh", "VatMeshView", [
+        ["name", string, "record().name"],
+        ["skeleton", optionalOf(recordOf("SkeletonData")), "skeleton()"],
+    ]),
+    view("SkeletonData", "VatSkeletonView", [
+        ["boneCount", number, "bone_count"],
+    ]),
+    view("AnimationGroup", "VatGroupView", [
+        ["name", string, "record().name"],
+        ["duration", number, "record().duration"],
+        ["frameRate", number, "record().frame_rate"],
+    ]),
+    view("SkeletonBinding", "VatBindingView", [
+        ["boneCount", number, "bone_count"],
+        ["boneMatrices", typedF32, "bone_matrices()"],
+        ["inverseBindMatrices", typedF32, "inverse_bind_matrices()"],
+    ]),
+];
+
+/** The records emitted from the pin's own declarations, in emission order. */
+const RECORDS: readonly RecordSpec[] = [
+    ownRecord("VatClip", false, { cpp: "PreparedVatClip" }),
+    ownRecord("VatBakeOptions", false),
+    ownRecord("VatBakeTarget", false),
+    ownRecord("PreparedVatBakeResult", true, { cpp: "PreparedVatBake" }),
+    ownRecord("VatBakeState", true),
+];
+
+/** `bakeVat`, and the CPU preparation it uploads. */
+export function lowerVatBake(context: LoweringContext): {
+    includes: readonly string[];
+    source: string;
+} {
+    for (const [name, body] of [
+        [
+            "bakeVat",
+            "return bakeVatMany(engine, [{ mesh, captureBoneOrigins: opts?.captureBoneOrigins, captureBoneMatrices: opts?.captureBoneMatrices }], groups)[0]!;",
+        ],
+        [
+            "bakeVatMany",
+            "return uploadPreparedMany(engine, prepareVatMany(targets, groups));",
+        ],
+    ] as const) {
+        const { declaration } = context.functionDeclaration(VAT_MODULE, name);
+        context.assertStatementShapes(
+            declaration,
+            declaration.body!.statements,
+            body,
+            `VAT ${name}`,
+        );
+    }
+    // The baker finds the binding a mesh's skeleton belongs to by identity;
+    // the glTF runtime answers that for a native mesh.
+    const binding = context.functionDeclaration(
+        VAT_MODULE,
+        "bindingOf",
+    ).declaration;
+    context.assertStatementShapes(
+        binding,
+        binding.body!.statements,
+        `const skeleton = mesh.skeleton;
+        if (!skeleton) {
+            return undefined;
+        }
+        const bindings = group._gltfMixer?.[2];
+        return bindings?.find((binding) => binding.runtimeSkeleton === skeleton || binding.boneTexture === skeleton.boneTexture);`,
+        "VAT runtime-skeleton or bone-texture identity lookup",
+    );
+    const adapters = new Map<string, CallAdapter>([
+        [
+            `${VAT_MODULE}#bindingOf`,
+            {
+                cpp: (argument) =>
+                    `vat_binding_of(${argument(0)}, ${argument(1)})`,
+            },
+        ],
+        [
+            `${VAT_MODULE}#goToFrameCpu`,
+            {
+                cpp: (argument) =>
+                    `${argument(0)}.go_to_frame_cpu(${argument(1)})`,
+            },
+        ],
+        [
+            `${GROUP_MODULE}#stopAnimation`,
+            {
+                cpp: (argument) =>
+                    `stop_animation(*${argument(0)}.engine, ${argument(0)}.group)`,
+            },
+        ],
+    ]);
+    const model = new PinnedRecordModel(
+        context,
+        context.store.program.modules([VAT_MODULE]),
+        {
+            records: [...VIEWS, ...RECORDS],
+            values: new Map(matrixValues),
+            adapters,
+        },
+    );
+    const { declarations, definitions } = model.lower([
+        model.functionDeclaration(VAT_MODULE, "prepareVat"),
+    ]);
+    const structs = model.structs([
+        ...RECORDS.map((spec) => spec.pinned[0]!),
+        ...model.literalRecords(),
+    ]);
+    return {
+        includes: ["bblite/pinned_records.hpp", ...model.includes],
+        source: `
+${structs}
+${declarations}
+${definitions}
+
+VatBake bake_vat(
+    Engine& engine,
+    MeshHandle mesh,
+    const std::vector<AnimationGroupHandle>& groups) {
+    js::Array<VatGroupView> views;
+    for (const AnimationGroupHandle group : groups) views.push_back(VatGroupView{&engine, group});
+    const auto prepared = prepare_vat(VatMeshView{&engine, mesh}, views, {});
+    VatBakeRecord bake;
+    bake.bone_count = static_cast<std::uint32_t>(prepared->bone_count);
+    bake.frame_count = static_cast<std::uint32_t>(prepared->frame_count);
+    for (const auto& [name, clip] : prepared->clips)
+        bake.clips.push_back(VatClipRow{name, clip.from_row, clip.frame_count, clip.fps});
+    auto texels = std::make_shared<GpuTextureTexels>();
+    texels->width = bake.bone_count * 4u;
+    texels->height = bake.frame_count;
+    texels->rgba.assign(prepared->data.begin(), prepared->data.end());
+    bake.texture = publish_gpu_texture_identity(engine);
+    bake.texture.texels = std::move(texels);
+    return vat_store_bake(engine, std::move(bake));
+}
+
+`,
+    };
+}

@@ -16,6 +16,7 @@ import {
     sameSource,
     propertyPath,
     isOneOfSources,
+    soleDeclaration,
 } from "../compiler/syntax.js";
 
 const modulePath = "src/engine/gpu-task-timer.ts";
@@ -804,22 +805,16 @@ export function lowerGpuTaskTimer(context: LoweringContext): string {
     // after the snapshot factory takes ownership.
     const snapshotStmt = complete.at(-2);
     const publish = complete.at(-1);
-    if (
-        !snapshotStmt ||
-        !ts.isVariableStatement(snapshotStmt) ||
-        snapshotStmt.declarationList.declarations.length !== 1 ||
-        !publish ||
-        !ts.isExpressionStatement(publish)
-    )
+    const snapshotDecl = soleDeclaration(snapshotStmt);
+    if (!publish || !ts.isExpressionStatement(publish) || !snapshotDecl)
         return fail(readback);
-    const snapshotDecl = snapshotStmt.declarationList.declarations[0]!;
     if (
         !ts.isIdentifier(snapshotDecl.name) ||
         snapshotDecl.name.text !== "snapshot" ||
         !snapshotDecl.initializer ||
         !ts.isCallExpression(snapshotDecl.initializer)
     )
-        return fail(snapshotStmt);
+        return fail(snapshotDecl);
     context.assertExpressionShape(
         snapshotDecl.initializer,
         'makeTimingSnapshot("available", true, true, pending.frameIndex, tasks, pending.droppedTaskCount, totalDurationMs)',
@@ -855,22 +850,5 @@ export function lowerGpuTaskTimer(context: LoweringContext): string {
         definition("disposeGpuTaskTimer").body!.statements,
         "dispose",
     );
-    // Transport readiness replaces mapAsync resumption. Completion/error policy
-    // is still the pin's lowered continuation and runs on the owning realm.
-    outputs.push(`void GpuTaskTimer::poll() {
-    for (std::size_t index = 0; !disposed && index < pending_readbacks.size();) {
-        std::optional<std::vector<std::uint64_t>> raw;
-        std::optional<std::string> error;
-        try { raw = pending_readbacks[index].readback->poll(); }
-        catch (const std::exception& failure) { error = failure.what(); }
-        if (!raw && !error) { ++index; continue; }
-        auto pending = std::move(pending_readbacks[index]);
-        pending_readbacks.erase(pending_readbacks.begin() + static_cast<std::ptrdiff_t>(index));
-        if (raw) {
-            try { complete_readback(pending, *raw); }
-            catch (const std::exception& failure) { fail_readback(pending, failure.what()); }
-        } else fail_readback(pending, *error);
-    }
-}`);
     return `namespace bbl::pal {\n${outputs.join("\n\n")}\n}\n`;
 }

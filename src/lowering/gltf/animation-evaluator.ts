@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../../compiler/syntax.js";
 import type { LoweringContext } from "../context.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
 import type { PinnedBinding } from "../pinned-numeric-lowerer.js";
@@ -123,13 +124,8 @@ export function lowerGltfAnimationEvaluator(
                     ),
                 ]),
                 statement(statement, _lowerer, indent) {
-                    if (
-                        !ts.isVariableStatement(statement) ||
-                        statement.declarationList.declarations.length !== 1
-                    )
-                        return undefined;
-                    const variable = statement.declarationList.declarations[0]!;
-                    if (!ts.isObjectBindingPattern(variable.name))
+                    const variable = soleDeclaration(statement);
+                    if (!variable || !ts.isObjectBindingPattern(variable.name))
                         return undefined;
                     context.assertStatementShapes(
                         statement,

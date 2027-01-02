@@ -108,10 +108,6 @@ struct PhysicsConstraintAxisLimit {
 using PhysicsConstraintAxes = std::array<PhysicsConstraintAxisLimit, 7>;
 void physics_constraint_release(PhysicsConstraintHandle constraint);
 #if BBLITE_HAS_PHYSICS_CONSTRAINTS
-PhysicsConstraintHandle
-physics_world_create_hinge(PhysicsWorldHandle world, PhysicsBodyHandle parent,
-                           PhysicsBodyHandle child, const PhysicsConstraintAnchor& parent_anchor,
-                           const PhysicsConstraintAnchor& child_anchor, bool collisions);
 PhysicsConstraintHandle physics_world_create_constraint(
     PhysicsWorldHandle world, PhysicsBodyHandle parent, PhysicsBodyHandle child,
     const PhysicsConstraintAnchor& parent_anchor, const PhysicsConstraintAnchor& child_anchor,
@@ -412,10 +408,14 @@ void physics_body_set_shape(PhysicsBodyHandle body, PhysicsShapeHandle shape);
 void physics_body_set_active(PhysicsBodyHandle body, bool active);
 /** `HP_Body_GetQTransform`. */
 [[nodiscard]] PhysicsTransform physics_body_get_transform(PhysicsBodyHandle body);
-/** `HP_Body_SetQTransform`. */
-void physics_body_set_transform(PhysicsBodyHandle body, const PhysicsTransform& transform);
+/**
+ * `HP_Body_SetQTransform`. Like every write below, one with a lane that is not
+ * finite as float32 changes nothing. The two transforms refuse a rotation that
+ * is not a unit quaternion too, and answer whether they were accepted.
+ */
+bool physics_body_set_transform(PhysicsBodyHandle body, const PhysicsTransform& transform);
 /** `HP_Body_SetTargetQTransform` (the ACTION prestep). */
-void physics_body_set_target_transform(PhysicsBodyHandle body, const PhysicsTransform& transform);
+bool physics_body_set_target_transform(PhysicsBodyHandle body, const PhysicsTransform& transform);
 /**
  * `HP_Shape_BuildMassProperties`, adapted to Bullet's absolute inertia at
  * the requested mass. The shape's centre and principal axes are retained.

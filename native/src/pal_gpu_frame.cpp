@@ -5,10 +5,12 @@
 #include <bblite/features/has_audio.hpp>
 #include <bblite/features/workers.hpp>
 
+#include "pal_composited_scenes.hpp"
 #include "pal_gpu_frame.hpp"
 
 #include <bblite/capture_run.hpp>
 
+#include <bblite/pal_offscreen.hpp>
 #include <bblite/pal_texture_texels.hpp>
 
 #include <iostream>
@@ -33,7 +35,11 @@ bool request_renderer_restart_if_scene_set_changed(
     if (engine.device_recovery && engine.device_recovery->requested)
         return true;
 #endif
-    if (!registered_scene_set_changed(engine, planned))
+    publish_late_backgrounds(engine);
+    if (!registered_scene_set_changed(engine, planned) &&
+        std::ranges::none_of(planned, [](const std::shared_ptr<Scene>& scene) {
+            return scene->state->surroundings_changed;
+        }))
         return false;
     // A realm's animation loop outlives a mode's last scene: an asynchronous replacement
     // can register after this frame. Standalone runs retain their empty-scene exit.
@@ -47,7 +53,6 @@ FrameOptions read_frame_options() {
     options.screenshot_path = environment_variable(capture_output_variables.screenshot);
     options.id_buffer_path = environment_variable(capture_output_variables.id_buffer);
     options.cluster_buffer_path = environment_variable(capture_output_variables.cluster_buffer);
-    options.shader_directory = environment_variable("BBLITE_GPU_SHADER_DIR");
     options.copy_task_filter = environment_variable("BBLITE_COPY_TASK");
     options.render_capture_path = environment_variable(capture_output_variables.render_capture);
 #if !BBLITE_VISUAL_CAPTURE
@@ -204,11 +209,14 @@ void finish_frame(Engine& engine) {
     js::collect_at_frame_boundary();
     reclaim_ui_elements(engine);
     const double gc_ms = monotonic_milliseconds() - gc_start;
-    if (gc_ms >= 2.0 && environment_variable("BBLITE_CPU_PROFILE") == "1") {
+    if (gc_ms >= 2.0 && cpu_profile_enabled()) {
         std::cerr << "[cpu][gc] ms=" << gc_ms << " nodes=" << js::managed_node_count() << '\n';
     }
     if (!engine.animation_turn_conducted)
         finish_animation_turn(engine);
+    // The frame a stopped engine draws once more for a capture is its last one too.
+    if (engine.stopped && engine.offscreen_run)
+        engine.offscreen_run->freeze();
 }
 
 void finish_animation_turn(Engine& engine) {

@@ -36,16 +36,13 @@ inline double delta_component(const std::vector<Vec3>& deltas, double offset) {
     const Vec3& delta = deltas[slot / 3u];
     return static_cast<double>(slot % 3u == 0u ? delta.x : slot % 3u == 1u ? delta.y : delta.z);
 }
-/** \`morph.weights\`: the live weights, the storage lane when it is filled. */
+/** \`morph.weights\`: the live weights. */
 inline std::size_t morph_weight_count(const MeshRecord& record) {
-    return record.morph_storage_weights.empty() ? record.morph_weights.size()
-                                                : record.morph_storage_weights.size();
+    return record.morph_storage_weights.size();
 }
 template <typename Index>
 inline double morph_weight(const MeshRecord& record, Index t) {
-    const auto slot = static_cast<std::size_t>(t);
-    return static_cast<double>(record.morph_storage_weights.empty() ? record.morph_weights[slot]
-                                                                     : record.morph_storage_weights[slot]);
+    return static_cast<double>(record.morph_storage_weights[static_cast<std::size_t>(t)]);
 }
 /** \`skeleton.weights[slot]\` and \`skeleton.joints[slot]\`, four per vertex row. */
 inline double skin_weight(const std::vector<ModelVertex>& vertices, double slot) {

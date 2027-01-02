@@ -31,6 +31,7 @@
 #include "pal_gpu_common.hpp"
 #include "pal_gpu_frame.hpp"
 #include "pal_gpu_ui.hpp"
+#include "pal_gpu_ui_overlay.hpp"
 #include "pal_sdl_gpu_shared.hpp"
 #include "pal_sdl_gpu_ui_backdrop.hpp"
 #include "pal_sdl_gpu_ui_filter.hpp"
@@ -223,663 +224,6 @@ struct SpriteUiSdlTexture {
 
     bool is_atlased() const noexcept { return atlas.active(); }
 };
-
-/** At most `max_rects` pairwise disjoint pixel rects; an overflow joins the cheapest pair. */
-struct UiOverlayDirtyRects {
-    static constexpr std::size_t max_rects = 4;
-    std::array<UiScissorRect, max_rects> rects{};
-    std::size_t count = 0;
-
-    void clear() noexcept { count = 0; }
-
-    [[nodiscard]] bool overlaps(const detail::UiPixelBox& box) const noexcept {
-        if (box.empty())
-            return false;
-        for (std::size_t i = 0; i < count; ++i) {
-            const UiScissorRect& r = rects[i];
-            if (box.left < r.left + r.width && r.left < box.right && box.top < r.top + r.height &&
-                r.top < box.bottom)
-                return true;
-        }
-        return false;
-    }
-
-    [[nodiscard]] std::int64_t total_area() const noexcept {
-        std::int64_t sum = 0;
-        for (std::size_t i = 0; i < count; ++i)
-            sum += area(rects[i]);
-        return sum;
-    }
-
-    static bool overlaps_or_touches(const UiScissorRect& a, const UiScissorRect& b) noexcept {
-        return a.left <= b.left + b.width && b.left <= a.left + a.width &&
-               a.top <= b.top + b.height && b.top <= a.top + a.height;
-    }
-
-    static UiScissorRect union_rect(const UiScissorRect& a, const UiScissorRect& b) noexcept {
-        const int left = std::min(a.left, b.left);
-        const int top = std::min(a.top, b.top);
-        const int right = std::max(a.left + a.width, b.left + b.width);
-        const int bottom = std::max(a.top + a.height, b.top + b.height);
-        return UiScissorRect{left, top, right - left, bottom - top};
-    }
-
-    static std::int64_t area(const UiScissorRect& r) noexcept {
-        return static_cast<std::int64_t>(r.width) * static_cast<std::int64_t>(r.height);
-    }
-
-    void add(UiScissorRect r) noexcept {
-        if (r.width <= 0 || r.height <= 0)
-            return;
-        bool merged = true;
-        while (merged) {
-            merged = false;
-            for (std::size_t i = 0; i < count; ++i) {
-                if (overlaps_or_touches(rects[i], r)) {
-                    r = union_rect(rects[i], r);
-                    rects[i] = rects[count - 1];
-                    --count;
-                    merged = true;
-                    break;
-                }
-            }
-        }
-        if (count < max_rects) {
-            rects[count++] = r;
-            return;
-        }
-        std::array<UiScissorRect, max_rects + 1> candidates{};
-        for (std::size_t i = 0; i < max_rects; ++i)
-            candidates[i] = rects[i];
-        candidates[max_rects] = r;
-        std::size_t best_a = 0;
-        std::size_t best_b = 1;
-        std::int64_t best_cost = std::numeric_limits<std::int64_t>::max();
-        for (std::size_t i = 0; i < max_rects + 1; ++i) {
-            for (std::size_t j = i + 1; j < max_rects + 1; ++j) {
-                const UiScissorRect u = union_rect(candidates[i], candidates[j]);
-                const std::int64_t cost = area(u) - area(candidates[i]) - area(candidates[j]);
-                if (cost < best_cost) {
-                    best_cost = cost;
-                    best_a = i;
-                    best_b = j;
-                }
-            }
-        }
-        const UiScissorRect combined = union_rect(candidates[best_a], candidates[best_b]);
-        count = 0;
-        for (std::size_t i = 0; i < max_rects + 1; ++i) {
-            if (i != best_a && i != best_b)
-                rects[count++] = candidates[i];
-        }
-        add(combined);
-    }
-};
-
-namespace detail {
-
-/** A frame's draws and composites by layer (`build_ui_overlay_layer_summary`). */
-struct UiOverlayLayerSummary {
-    struct NestedRef {
-        std::uint32_t composite_index = 0;
-        std::uint32_t draws_before = 0;
-    };
-    struct LayerInfo {
-        PixelViewport rect{};
-        std::vector<std::uint32_t> draws;
-        std::vector<NestedRef> nested_composites;
-        std::uint32_t reset_count = 0;
-        bool has_nested = false;
-    };
-    struct Item {
-        bool is_composite = false;
-        std::uint32_t index = 0;
-    };
-    std::vector<LayerInfo> layers;
-    std::vector<std::uint64_t> full_comp_hashes;
-    std::vector<std::uint32_t> comp_source_draw_count;
-    std::vector<std::uint32_t> comp_source_nested_count;
-    std::vector<Item> layer0_items;
-    bool valid = false;
-};
-
-} // namespace detail
-
-struct SpriteUiOverlaySnapshot {
-    struct DrawMeta {
-        std::uint64_t hash = 0;
-        detail::UiPixelBox box{};
-        bool has_box = false;
-    };
-    bool valid = false;
-    std::uint32_t width = 0;
-    std::uint32_t height = 0;
-    std::uint32_t layer_count = 0;
-    std::size_t prefix_end = 0;
-    bool skip_backdrops = false;
-    std::vector<UiRenderVertex> vertices;
-    std::vector<std::uint32_t> indices;
-    std::vector<UiRenderDraw> draws;
-    std::vector<DrawMeta> draw_meta;
-    std::vector<UiLayerComposite> composites;
-    std::vector<std::uint64_t> composite_hashes;
-    std::vector<detail::UiPixelBox> composite_boxes;
-    std::vector<UiRenderOperation> operations;
-    std::vector<UiBoundedLayer> bounded_layers;
-    /** The summary of the members above, once a partial plan built it. */
-    std::optional<detail::UiOverlayLayerSummary> layer_summary;
-
-    void clear() noexcept {
-        valid = false;
-        width = 0;
-        height = 0;
-        layer_count = 0;
-        prefix_end = 0;
-        skip_backdrops = false;
-        vertices.clear();
-        indices.clear();
-        draws.clear();
-        draw_meta.clear();
-        composites.clear();
-        composite_hashes.clear();
-        composite_boxes.clear();
-        operations.clear();
-        bounded_layers.clear();
-        layer_summary.reset();
-    }
-};
-
-namespace detail {
-
-inline std::uint64_t ui_overlay_hash_vertex(std::uint64_t h, const UiRenderVertex& v) noexcept {
-    static_assert(sizeof(UiRenderVertex) == 20);
-    static_assert(std::is_trivially_copyable_v<UiRenderVertex>);
-    std::array<std::uint32_t, 5> words{};
-    std::memcpy(words.data(), &v, sizeof(UiRenderVertex));
-    for (const std::uint32_t w : words)
-        hash_combine(h, w);
-    return h;
-}
-
-inline SpriteUiOverlaySnapshot::DrawMeta ui_overlay_draw_meta(const UiRenderFrame& frame,
-                                                              const UiRenderDraw& draw) noexcept {
-    SpriteUiOverlaySnapshot::DrawMeta meta{};
-    std::uint64_t h = fnv1a_64_basis;
-    // Omit draw.layer so non-zero layer draws match across layer-id shifts when another layer is
-    // added or removed.
-    hash_combine(h, draw.texture_id);
-    hash_combine(h, (static_cast<std::uint64_t>(static_cast<std::uint32_t>(draw.scissor_x)) << 32) |
-                        static_cast<std::uint32_t>(draw.scissor_y));
-    hash_combine(h, (static_cast<std::uint64_t>(draw.scissor_width) << 32) | draw.scissor_height);
-    hash_combine(h, (static_cast<std::uint64_t>(draw.index_count) << 1) |
-                        (draw.nearest_sampling ? 1u : 0u));
-    if (draw.first_index <= frame.indices.size() &&
-        draw.index_count <= frame.indices.size() - draw.first_index) {
-        for (std::uint32_t k = 0; k < draw.index_count; ++k) {
-            const std::uint32_t vi = frame.indices[draw.first_index + k];
-            if (vi >= frame.vertices.size()) {
-                meta.has_box = false;
-                meta.hash = h;
-                return meta;
-            }
-            h = ui_overlay_hash_vertex(h, frame.vertices[vi]);
-        }
-        if (draw.layer == 0) {
-            if (const auto box = ui_draw_clipped_box(frame, draw)) {
-                meta.box = *box;
-                meta.has_box = true;
-            }
-        }
-    }
-    meta.hash = h;
-    return meta;
-}
-
-/**
- * Whether the `count` vertices `ai` indexes from `a_first` are, byte for byte, those `bi`
- * indexes from `b_first`. False when either range leaves its buffers.
- */
-inline bool ui_indexed_vertices_equal(const std::vector<UiRenderVertex>& av,
-                                      const std::vector<std::uint32_t>& ai, std::uint32_t a_first,
-                                      const std::vector<UiRenderVertex>& bv,
-                                      const std::vector<std::uint32_t>& bi, std::uint32_t b_first,
-                                      std::uint32_t count) noexcept {
-    if (a_first > ai.size() || count > ai.size() - a_first || b_first > bi.size() ||
-        count > bi.size() - b_first)
-        return false;
-    for (std::uint32_t k = 0; k < count; ++k) {
-        const std::uint32_t via = ai[a_first + k];
-        const std::uint32_t vib = bi[b_first + k];
-        if (via >= av.size() || vib >= bv.size())
-            return false;
-        if (std::memcmp(&av[via], &bv[vib], sizeof(UiRenderVertex)) != 0)
-            return false;
-    }
-    return true;
-}
-
-inline bool ui_overlay_draws_equal(const std::vector<UiRenderVertex>& av,
-                                   const std::vector<std::uint32_t>& ai, const UiRenderDraw& a,
-                                   const std::vector<UiRenderVertex>& bv,
-                                   const std::vector<std::uint32_t>& bi, const UiRenderDraw& b,
-                                   bool match_layer = true) noexcept {
-    if ((match_layer && a.layer != b.layer) || a.texture_id != b.texture_id ||
-        a.scissor_x != b.scissor_x || a.scissor_y != b.scissor_y ||
-        a.scissor_width != b.scissor_width || a.scissor_height != b.scissor_height ||
-        a.nearest_sampling != b.nearest_sampling || a.index_count != b.index_count)
-        return false;
-    return ui_indexed_vertices_equal(av, ai, a.first_index, bv, bi, b.first_index, a.index_count);
-}
-
-inline std::uint64_t ui_overlay_hash_float(std::uint64_t h, float value) noexcept {
-    std::uint32_t bits = 0;
-    std::memcpy(&bits, &value, sizeof(bits));
-    hash_combine(h, bits);
-    return h;
-}
-
-inline std::pair<std::uint64_t, UiPixelBox>
-ui_overlay_composite_meta(const UiRenderFrame& frame, const UiLayerComposite& c) noexcept {
-    std::uint64_t h = 0x84222325cbf29ce4ull;
-    // Hash destination==0 vs non-zero rather than raw layer IDs so layer-id shifts stay stable.
-    hash_combine(h, c.destination == 0 ? 0u : 1u);
-    hash_combine(h, (static_cast<std::uint64_t>(static_cast<std::uint32_t>(c.left)) << 32) |
-                        static_cast<std::uint32_t>(c.top));
-    hash_combine(h, (static_cast<std::uint64_t>(c.width) << 32) | c.height);
-    hash_combine(h, (static_cast<std::uint64_t>(c.index_count) << 4) |
-                        static_cast<std::uint64_t>(c.blend));
-    hash_combine(h, c.filters.size());
-    for (const UiFilter& f : c.filters) {
-        hash_combine(h, static_cast<std::uint64_t>(f.kind));
-        h = ui_overlay_hash_float(h, f.sigma);
-        h = ui_overlay_hash_float(h, f.offset_x);
-        h = ui_overlay_hash_float(h, f.offset_y);
-        for (const float v : f.matrix)
-            h = ui_overlay_hash_float(h, v);
-        for (const float v : f.offset)
-            h = ui_overlay_hash_float(h, v);
-        for (const float v : f.color)
-            h = ui_overlay_hash_float(h, v);
-    }
-    if (c.first_index <= frame.indices.size() &&
-        c.index_count <= frame.indices.size() - c.first_index) {
-        for (std::uint32_t k = 0; k < c.index_count; ++k) {
-            const std::uint32_t vi = frame.indices[c.first_index + k];
-            if (vi < frame.vertices.size())
-                h = ui_overlay_hash_vertex(h, frame.vertices[vi]);
-        }
-    }
-    const int fw = static_cast<int>(frame.width);
-    const int fh = static_cast<int>(frame.height);
-    int left = std::clamp(c.left, 0, fw);
-    int top = std::clamp(c.top, 0, fh);
-    int right = std::clamp(c.left + static_cast<int>(c.width), 0, fw);
-    int bottom = std::clamp(c.top + static_cast<int>(c.height), 0, fh);
-    if (c.index_count > 0) {
-        if (const auto vbox = ui_indexed_vertex_box(frame, c.first_index, c.index_count)) {
-            if (!vbox->empty()) {
-                if (right <= left || bottom <= top) {
-                    left = vbox->left;
-                    top = vbox->top;
-                    right = vbox->right;
-                    bottom = vbox->bottom;
-                } else {
-                    left = std::min(left, vbox->left);
-                    top = std::min(top, vbox->top);
-                    right = std::max(right, vbox->right);
-                    bottom = std::max(bottom, vbox->bottom);
-                }
-            }
-        }
-    }
-    if (right > left && bottom > top) {
-        left = std::max(0, left - 1);
-        top = std::max(0, top - 1);
-        right = std::min(fw, right + 1);
-        bottom = std::min(fh, bottom + 1);
-    }
-    return {h, UiPixelBox{left, top, right, bottom}};
-}
-
-inline bool ui_overlay_composites_equal(const std::vector<UiRenderVertex>& av,
-                                        const std::vector<std::uint32_t>& ai,
-                                        const UiLayerComposite& a,
-                                        const std::vector<UiRenderVertex>& bv,
-                                        const std::vector<std::uint32_t>& bi,
-                                        const UiLayerComposite& b,
-                                        bool match_layers = true) noexcept {
-    if (match_layers ? (a.source != b.source || a.destination != b.destination)
-                     : ((a.destination == 0) != (b.destination == 0)))
-        return false;
-    if (a.left != b.left || a.top != b.top || a.width != b.width || a.height != b.height ||
-        a.blend != b.blend || a.index_count != b.index_count || a.filters != b.filters)
-        return false;
-    return ui_indexed_vertices_equal(av, ai, a.first_index, bv, bi, b.first_index, a.index_count);
-}
-
-/**
- * What a changed frame repaints of the retained overlay: nothing, the disjoint `dirty_rects`,
- * or all of it. `layer_summary` is the frame's, when the plan built it, for the snapshot the
- * frame becomes.
- */
-struct UiOverlayPartialPlan {
-    enum class Status { fallback_full, unchanged, partial };
-    Status status = Status::fallback_full;
-    UiOverlayDirtyRects dirty_rects;
-    std::optional<UiOverlayLayerSummary> layer_summary;
-};
-
-inline UiOverlayLayerSummary
-build_ui_overlay_layer_summary(std::uint32_t width, std::uint32_t height, std::uint32_t layer_count,
-                               std::size_t prefix_end, const std::vector<UiRenderDraw>& draws,
-                               const std::vector<SpriteUiOverlaySnapshot::DrawMeta>& draw_meta,
-                               const std::vector<UiLayerComposite>& composites,
-                               const std::vector<std::uint64_t>& comp_hashes,
-                               const std::vector<UiRenderOperation>& operations,
-                               const std::vector<UiBoundedLayer>& bounded_layers) {
-    UiOverlayLayerSummary sum{};
-    if (draw_meta.size() != draws.size() || comp_hashes.size() != composites.size() ||
-        prefix_end > draws.size())
-        return sum;
-    sum.layers.resize(static_cast<std::size_t>(layer_count) + 1u);
-    const PixelViewport full_rect{0, 0, static_cast<std::int32_t>(width),
-                                  static_cast<std::int32_t>(height)};
-    for (auto& layer : sum.layers)
-        layer.rect = full_rect;
-    for (const UiBoundedLayer& b : bounded_layers) {
-        if (b.id < sum.layers.size())
-            sum.layers[b.id].rect = b.rect;
-    }
-    sum.full_comp_hashes.assign(composites.size(), 0);
-    sum.comp_source_draw_count.assign(composites.size(), 0);
-    sum.comp_source_nested_count.assign(composites.size(), 0);
-
-    std::size_t cursor = prefix_end;
-    const auto consume_draws = [&](std::size_t end) -> bool {
-        if (end < cursor || end > draws.size())
-            return false;
-        for (std::size_t di = cursor; di < end; ++di) {
-            const std::uint32_t lid = draws[di].layer;
-            if (lid == 0) {
-                sum.layer0_items.push_back({false, static_cast<std::uint32_t>(di)});
-            } else if (lid < sum.layers.size()) {
-                sum.layers[lid].draws.push_back(static_cast<std::uint32_t>(di));
-            } else {
-                return false;
-            }
-        }
-        cursor = end;
-        return true;
-    };
-    for (const UiRenderOperation& op : operations) {
-        const std::size_t op_end = std::max(prefix_end, static_cast<std::size_t>(op.before_draw));
-        if (!consume_draws(op_end))
-            return sum;
-        if (op.kind == UiRenderOperation::Kind::ResetLayer) {
-            if (op.index > 0 && op.index < sum.layers.size()) {
-                if (++sum.layers[op.index].reset_count > 1u)
-                    return sum;
-            }
-        } else if (op.kind == UiRenderOperation::Kind::Composite) {
-            if (op.index >= composites.size())
-                return sum;
-            const UiLayerComposite& comp = composites[op.index];
-            if (comp.reads_layer(0))
-                return sum;
-            if (comp.source == 0 || comp.source >= sum.layers.size() ||
-                comp.destination >= sum.layers.size())
-                return sum;
-            const auto& src_layer = sum.layers[comp.source];
-            const auto draw_count = static_cast<std::uint32_t>(src_layer.draws.size());
-            const auto nested_count =
-                static_cast<std::uint32_t>(src_layer.nested_composites.size());
-            sum.comp_source_draw_count[op.index] = draw_count;
-            sum.comp_source_nested_count[op.index] = nested_count;
-
-            std::uint64_t h = comp_hashes[op.index];
-            hash_combine(
-                h,
-                (static_cast<std::uint64_t>(static_cast<std::uint32_t>(src_layer.rect.x)) << 32) |
-                    static_cast<std::uint32_t>(src_layer.rect.y));
-            hash_combine(
-                h, (static_cast<std::uint64_t>(static_cast<std::uint32_t>(src_layer.rect.width))
-                    << 32) |
-                       static_cast<std::uint32_t>(src_layer.rect.height));
-            hash_combine(h, draw_count);
-            for (std::uint32_t k = 0; k < draw_count; ++k)
-                hash_combine(h, draw_meta[src_layer.draws[k]].hash);
-            hash_combine(h, nested_count);
-            for (std::uint32_t m = 0; m < nested_count; ++m) {
-                const auto& ref = src_layer.nested_composites[m];
-                hash_combine(h, ref.draws_before);
-                hash_combine(h, sum.full_comp_hashes[ref.composite_index]);
-            }
-            sum.full_comp_hashes[op.index] = h;
-
-            if (comp.destination == 0) {
-                sum.layer0_items.push_back({true, op.index});
-            } else {
-                auto& dst_layer = sum.layers[comp.destination];
-                dst_layer.has_nested = true;
-                dst_layer.nested_composites.push_back(
-                    {op.index, static_cast<std::uint32_t>(dst_layer.draws.size())});
-            }
-        }
-    }
-    if (!consume_draws(draws.size()))
-        return sum;
-    sum.valid = true;
-    return sum;
-}
-
-inline UiOverlayPartialPlan compute_ui_overlay_partial_plan(
-    SpriteUiOverlaySnapshot& prev, const UiRenderFrame& frame, std::size_t prefix_end,
-    bool skip_backdrops, const std::vector<SpriteUiOverlaySnapshot::DrawMeta>& curr_draw_meta,
-    const std::vector<std::uint64_t>& curr_comp_hashes,
-    const std::vector<UiPixelBox>& curr_comp_boxes) {
-    UiOverlayPartialPlan plan{};
-    if (!prev.valid || prev.width != frame.width || prev.height != frame.height ||
-        prev.prefix_end != prefix_end || prev.skip_backdrops != skip_backdrops ||
-        (!frame.backdrops.empty() && !skip_backdrops) ||
-        frame.composite_first_index + 6u > frame.indices.size()) {
-        return plan;
-    }
-
-    if (!prev.layer_summary) {
-        prev.layer_summary = build_ui_overlay_layer_summary(
-            prev.width, prev.height, prev.layer_count, prev.prefix_end, prev.draws, prev.draw_meta,
-            prev.composites, prev.composite_hashes, prev.operations, prev.bounded_layers);
-    }
-    const UiOverlayLayerSummary& prev_sum = *prev.layer_summary;
-    plan.layer_summary = build_ui_overlay_layer_summary(
-        frame.width, frame.height, frame.layer_count, prefix_end, frame.draws, curr_draw_meta,
-        frame.composites, curr_comp_hashes, frame.operations, frame.bounded_layers);
-    const UiOverlayLayerSummary& curr_sum = *plan.layer_summary;
-    if (!prev_sum.valid || !curr_sum.valid)
-        return plan;
-
-    const auto draw_eq = [&](std::size_t prev_i, std::size_t ci, bool match_layer) noexcept {
-        return prev.draw_meta[prev_i].hash == curr_draw_meta[ci].hash &&
-               ui_overlay_draws_equal(prev.vertices, prev.indices, prev.draws[prev_i],
-                                      frame.vertices, frame.indices, frame.draws[ci], match_layer);
-    };
-    const auto comp_eq = [&](const auto& self, std::uint32_t pci, std::uint32_t cci) -> bool {
-        if (prev_sum.full_comp_hashes[pci] != curr_sum.full_comp_hashes[cci])
-            return false;
-        if (!ui_overlay_composites_equal(prev.vertices, prev.indices, prev.composites[pci],
-                                         frame.vertices, frame.indices, frame.composites[cci],
-                                         false))
-            return false;
-        const auto& p_layer = prev_sum.layers[prev.composites[pci].source];
-        const auto& c_layer = curr_sum.layers[frame.composites[cci].source];
-        if (p_layer.rect != c_layer.rect)
-            return false;
-        const std::uint32_t p_dc = prev_sum.comp_source_draw_count[pci];
-        const std::uint32_t c_dc = curr_sum.comp_source_draw_count[cci];
-        if (p_dc != c_dc)
-            return false;
-        for (std::uint32_t k = 0; k < p_dc; ++k) {
-            if (!draw_eq(p_layer.draws[k], c_layer.draws[k], false))
-                return false;
-        }
-        const std::uint32_t p_nc = prev_sum.comp_source_nested_count[pci];
-        const std::uint32_t c_nc = curr_sum.comp_source_nested_count[cci];
-        if (p_nc != c_nc)
-            return false;
-        for (std::uint32_t m = 0; m < p_nc; ++m) {
-            if (p_layer.nested_composites[m].draws_before !=
-                c_layer.nested_composites[m].draws_before)
-                return false;
-            if (!self(self, p_layer.nested_composites[m].composite_index,
-                      c_layer.nested_composites[m].composite_index))
-                return false;
-        }
-        return true;
-    };
-
-    const auto& prev_items = prev_sum.layer0_items;
-    const auto& curr_items = curr_sum.layer0_items;
-    const auto item_eq = [&](std::size_t prev_i, std::size_t ci) -> bool {
-        if (prev_items[prev_i].is_composite != curr_items[ci].is_composite)
-            return false;
-        if (!prev_items[prev_i].is_composite)
-            return draw_eq(prev_items[prev_i].index, curr_items[ci].index, true);
-        return comp_eq(comp_eq, prev_items[prev_i].index, curr_items[ci].index);
-    };
-
-    // Each changed item dirties its own box, a pixel wider on every side, so changes far apart
-    // stay separate rects instead of one box spanning the frame between them.
-    const int fw = static_cast<int>(frame.width);
-    const int fh = static_cast<int>(frame.height);
-    UiOverlayDirtyRects dirty;
-    const auto include_dirty = [&](const UiPixelBox& box) noexcept {
-        if (box.empty())
-            return;
-        const int left = std::max(0, box.left - 1);
-        const int top = std::max(0, box.top - 1);
-        dirty.add(UiScissorRect{left, top, std::min(fw, box.right + 1) - left,
-                                std::min(fh, box.bottom + 1) - top});
-    };
-    const auto mark_prev_changed = [&](std::size_t prev_i) noexcept -> bool {
-        const auto& item = prev_items[prev_i];
-        if (!item.is_composite) {
-            if (!prev.draw_meta[item.index].has_box)
-                return false;
-            include_dirty(prev.draw_meta[item.index].box);
-            return true;
-        }
-        const UiLayerComposite& comp = prev.composites[item.index];
-        if (prev_sum.layers[comp.source].has_nested)
-            return false;
-        if (comp.index_count > 0) {
-            if (item.index >= prev.composite_boxes.size())
-                return false;
-            include_dirty(prev.composite_boxes[item.index]);
-        }
-        return true;
-    };
-    const auto mark_curr_changed = [&](std::size_t ci) noexcept -> bool {
-        const auto& item = curr_items[ci];
-        if (!item.is_composite) {
-            if (!curr_draw_meta[item.index].has_box)
-                return false;
-            include_dirty(curr_draw_meta[item.index].box);
-            return true;
-        }
-        const UiLayerComposite& comp = frame.composites[item.index];
-        if (curr_sum.layers[comp.source].has_nested)
-            return false;
-        if (comp.index_count > 0) {
-            if (item.index >= curr_comp_boxes.size())
-                return false;
-            include_dirty(curr_comp_boxes[item.index]);
-        }
-        return true;
-    };
-
-    std::size_t ps = 0;
-    std::size_t cs = 0;
-    std::size_t pe = prev_items.size();
-    std::size_t ce = curr_items.size();
-    while (ps < pe && cs < ce && item_eq(ps, cs)) {
-        ++ps;
-        ++cs;
-    }
-    while (pe > ps && ce > cs && item_eq(pe - 1, ce - 1)) {
-        --pe;
-        --ce;
-    }
-
-    if (ps < pe || cs < ce) {
-        constexpr std::size_t max_lookahead = 64;
-        std::size_t i = ps;
-        std::size_t j = cs;
-        while (i < pe && j < ce) {
-            if (item_eq(i, j)) {
-                ++i;
-                ++j;
-                continue;
-            }
-            const std::size_t j_limit = std::min(ce, j + max_lookahead);
-            std::size_t match_j = ce;
-            for (std::size_t probe = j + 1; probe < j_limit; ++probe) {
-                if (item_eq(i, probe)) {
-                    match_j = probe;
-                    break;
-                }
-            }
-            const std::size_t i_limit = std::min(pe, i + max_lookahead);
-            std::size_t match_i = pe;
-            for (std::size_t probe = i + 1; probe < i_limit; ++probe) {
-                if (item_eq(probe, j)) {
-                    match_i = probe;
-                    break;
-                }
-            }
-            if (match_j < ce && (match_i == pe || (match_j - j) <= (match_i - i))) {
-                for (std::size_t k = j; k < match_j; ++k) {
-                    if (!mark_curr_changed(k))
-                        return plan;
-                }
-                j = match_j;
-            } else if (match_i < pe) {
-                for (std::size_t k = i; k < match_i; ++k) {
-                    if (!mark_prev_changed(k))
-                        return plan;
-                }
-                i = match_i;
-            } else {
-                if (!mark_prev_changed(i) || !mark_curr_changed(j))
-                    return plan;
-                ++i;
-                ++j;
-            }
-        }
-        for (; i < pe; ++i) {
-            if (!mark_prev_changed(i))
-                return plan;
-        }
-        for (; j < ce; ++j) {
-            if (!mark_curr_changed(j))
-                return plan;
-        }
-    }
-
-    if (dirty.count == 0) {
-        plan.status = UiOverlayPartialPlan::Status::unchanged;
-        return plan;
-    }
-    const std::int64_t viewport_area =
-        static_cast<std::int64_t>(frame.width) * static_cast<std::int64_t>(frame.height);
-    if (viewport_area == 0 || dirty.total_area() * 4 >= viewport_area)
-        return plan;
-
-    plan.status = UiOverlayPartialPlan::Status::partial;
-    plan.dirty_rects = dirty;
-    return plan;
-}
-
-} // namespace detail
 
 struct SpriteUiSdlResources {
     UiBackdropSdlResources backdrop;
@@ -1588,237 +932,234 @@ inline void render_sprite_ui_sdl_gpu_frame(
         }
     };
 
-    const auto record_frame_segments =
-        [&](SDL_GPUTexture* segment_root, std::optional<SDL_FColor> segment_clear,
-            std::size_t segment_start, bool has_external, bool clear_root,
-            bool skip_backdrops = false, UiOverlayDirtyRects* dirty_rects = nullptr,
-            const std::vector<SpriteUiOverlaySnapshot::DrawMeta>* draw_meta = nullptr) {
-            bool root_cleared = !clear_root || !segment_clear.has_value();
-            const auto ensure_root_cleared = [&] {
-                if (root_cleared)
-                    return;
-                root_cleared = true;
-                clear_target_pass(segment_root, *segment_clear);
-            };
-            ui.filters.begin_frame();
-            auto& layer_remaining_uses = ui.layer_remaining_uses;
-            layer_remaining_uses.assign(frame.layer_count + 1, 0);
-            for (std::size_t i = segment_start; i < frame.draws.size(); ++i) {
-                const std::uint32_t lid = frame.draws[i].layer;
-                if (lid > 0 && lid < layer_remaining_uses.size())
-                    ++layer_remaining_uses[lid];
-            }
-            for (const UiRenderOperation& op : frame.operations) {
-                if (op.kind != UiRenderOperation::Kind::Composite)
-                    continue;
-                const auto& comp = frame.composites[op.index];
-                if (comp.source > 0 && comp.source < layer_remaining_uses.size())
-                    ++layer_remaining_uses[comp.source];
-                if (comp.destination > 0 && comp.destination < layer_remaining_uses.size())
-                    ++layer_remaining_uses[comp.destination];
-            }
-            UiRunPolicy policy;
-            for_each_ui_segment(
-                frame,
-                [&](std::size_t draw_begin, std::size_t draw_end, std::uint32_t layer) {
-                    if (draw_begin < segment_start)
-                        draw_begin = segment_start;
-                    if (draw_begin >= draw_end)
-                        return;
-                    if (cpu_sample)
-                        ++cpu_sample->segments;
-                    auto* draw_target = ui.filters.target(device, command, segment_root,
-                                                          target_format, frame, layer);
-                    const auto layer_target = ui_layer_target(frame, layer);
-                    const auto& rect = layer_target.rect;
-                    const auto width = static_cast<std::uint32_t>(rect.width);
-                    const auto height = static_cast<std::uint32_t>(rect.height);
-                    const auto projection = ui_ortho_projection(width, height);
-                    const bool bucketed_group = is_bucketed_group_layer(width, height);
-                    ScopedGroupLayer scoped_group{
-                        bucketed_group ? device : nullptr, &ui.filters.pool, {}};
-                    auto& run_layer = bucketed_group ? scoped_group.layer : ui.layer;
-                    const SDL_GPUViewport layer_viewport = sdl_ui_viewport(width, height);
-                    const bool destination_size_matches =
-                        draw_target != target ||
-                        ((destination_width == 0 || destination_width == width) &&
-                         (destination_height == 0 || destination_height == height));
-                    policy.segment(
-                        frame, draw_begin, draw_end, layer_samples.has_value(),
-                        draw_target == segment_root, segment_clear.has_value(), has_external,
-                        ui.textures,
-                        [&](std::size_t run, std::size_t run_end, UiRunComposition composition) {
-                            if (composition == UiRunComposition::direct &&
-                                !destination_size_matches)
-                                composition = UiRunComposition::layered;
-                            const bool layered = composition == UiRunComposition::layered;
-                            SDL_GPUGraphicsPipeline* const texture_pipeline =
-                                composition == UiRunComposition::blend ? target_pipeline
-                                                                       : ui.texture_pipeline;
-                            SDL_GPUColorTargetInfo color_target{};
-                            if (composition != UiRunComposition::blend)
-                                ensure_sprite_ui_sdl_gpu_layer(device, ui, run_layer, target_format,
-                                                               *layer_samples, composition, width,
-                                                               height, bucketed_group);
-                            const auto targets =
-                                ui_run_targets(composition, draw_target, run_layer.texture,
-                                               run_layer.multisample, segment_clear);
-                            std::optional<SDL_FColor> run_clear = targets.clear;
-                            if (draw_target == segment_root && !root_cleared) {
-                                if (composition == UiRunComposition::layered) {
-                                    ensure_root_cleared();
-                                } else {
-                                    if (!run_clear)
-                                        run_clear = segment_clear;
-                                    root_cleared = true;
-                                }
-                            }
-                            color_target.texture = targets.draw;
-                            color_target.resolve_texture = targets.resolve;
-                            color_target.load_op =
-                                run_clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
-                            color_target.store_op =
-                                targets.resolve ? SDL_GPU_STOREOP_RESOLVE : SDL_GPU_STOREOP_STORE;
-                            color_target.clear_color = run_clear.value_or(SDL_FColor{});
-                            SdlRenderPass pass{
-                                SDL_BeginGPURenderPass(command, &color_target, 1, nullptr)};
-                            if (!pass)
-                                gpu_error("SDL_BeginGPURenderPass UI");
-                            SDL_SetGPUViewport(pass, &layer_viewport);
-                            SDL_BindGPUVertexBuffers(pass, 0, &vertex_binding, 1);
-                            SDL_BindGPUIndexBuffer(pass, &index_binding,
-                                                   SDL_GPU_INDEXELEMENTSIZE_32BIT);
-                            SdlGpuWriteDevice{}.write_vertex_uniform(command, 0, projection.data(),
-                                                                     sizeof(projection));
-                            SdlGpuWriteDevice{}.write_vertex_uniform(command, 1, translation.data(),
-                                                                     sizeof(translation));
-                            UiReachedRect reached;
-                            SpriteUiDrawBinder binder(pass, ui, texture_pipeline, ui.color_pipeline,
-                                                      cpu_sample);
-                            for (std::size_t draw_index = run; draw_index < run_end; ++draw_index) {
-                                const UiRenderDraw& draw = frame.draws[draw_index];
-                                const std::optional<UiScissorRect> scissor =
-                                    clamped_ui_scissor(draw, width, height);
-                                if (!scissor)
-                                    continue;
-                                if (layered)
-                                    reached.add(frame, draw, *scissor);
-                                SDL_GPUTexture* texture = nullptr;
-                                if (!binder.resolve(draw, drawn_texture, texture))
-                                    continue;
-                                if (dirty_rects && draw_target == segment_root) {
-                                    // A draw's box is what `ui_draw_clipped_box` finds for it.
-                                    const auto* meta =
-                                        draw_meta ? &(*draw_meta)[draw_index] : nullptr;
-                                    if (const auto clipped =
-                                            meta && meta->has_box
-                                                ? std::optional<detail::UiPixelBox>(meta->box)
-                                                : detail::ui_draw_clipped_box(frame, draw)) {
-                                        dirty_rects->add(
-                                            UiScissorRect{clipped->left, clipped->top,
-                                                          clipped->right - clipped->left,
-                                                          clipped->bottom - clipped->top});
-                                    } else {
-                                        dirty_rects->add(*scissor);
-                                    }
-                                }
-                                binder.emit(draw,
-                                            SDL_Rect{scissor->left, scissor->top, scissor->width,
-                                                     scissor->height},
-                                            texture);
-                            }
-                            pass.end();
-                            const std::optional<UiScissorRect> composited = reached.rect();
-                            if (!layered || !composited)
-                                return;
-
-                            SDL_GPUColorTargetInfo composite_target{};
-                            composite_target.texture = draw_target;
-                            composite_target.load_op = SDL_GPU_LOADOP_LOAD;
-                            composite_target.store_op = SDL_GPU_STOREOP_STORE;
-                            SdlRenderPass composite_pass{
-                                SDL_BeginGPURenderPass(command, &composite_target, 1, nullptr)};
-                            if (!composite_pass)
-                                gpu_error("SDL_BeginGPURenderPass UI composite");
-                            SDL_SetGPUViewport(composite_pass, &layer_viewport);
-                            SDL_BindGPUGraphicsPipeline(composite_pass, target_pipeline);
-                            SDL_BindGPUVertexBuffers(composite_pass, 0, &vertex_binding, 1);
-                            SDL_BindGPUIndexBuffer(composite_pass, &index_binding,
-                                                   SDL_GPU_INDEXELEMENTSIZE_32BIT);
-                            // The composite covers only what the run's draws reached.
-                            const SDL_Rect composite_clip{composited->left, composited->top,
-                                                          composited->width, composited->height};
-                            SDL_SetGPUScissor(composite_pass, &composite_clip);
-                            const SDL_GPUTextureSamplerBinding layer_binding{run_layer.texture,
-                                                                             ui.sampler};
-                            SDL_BindGPUFragmentSamplers(composite_pass, 0, &layer_binding, 1);
-                            SdlGpuWriteDevice{}.write_vertex_uniform(command, 0, projection.data(),
-                                                                     sizeof(projection));
-                            SdlGpuWriteDevice{}.write_vertex_uniform(command, 1, translation.data(),
-                                                                     sizeof(translation));
-                            count_gpu_draw(SDL_DrawGPUIndexedPrimitives, composite_pass, 6, 1,
-                                           layer_target.composite_first_index, 0, 0);
-                            composite_pass.end();
-                        });
-                    consume_layer_uses(layer, static_cast<std::uint32_t>(draw_end - draw_begin));
-                },
-                [&](const UiRenderOperation& operation) {
-                    policy.operation(frame, operation);
-                    if (operation.kind == UiRenderOperation::Kind::ResetLayer) {
-                        ui.filters.reset_layer(operation.index);
-                    } else if (operation.kind == UiRenderOperation::Kind::Backdrop) {
-                        if (!skip_backdrops) {
-                            if (dirty_rects) {
-                                const auto& backdrop = frame.backdrops[operation.index];
-                                const int bl =
-                                    std::clamp(backdrop.left, 0, static_cast<int>(frame.width));
-                                const int bt =
-                                    std::clamp(backdrop.top, 0, static_cast<int>(frame.height));
-                                const int br =
-                                    std::clamp(backdrop.left + static_cast<int>(backdrop.width), 0,
-                                               static_cast<int>(frame.width));
-                                const int bb =
-                                    std::clamp(backdrop.top + static_cast<int>(backdrop.height), 0,
-                                               static_cast<int>(frame.height));
-                                dirty_rects->add(UiScissorRect{bl, bt, br - bl, bb - bt});
-                            }
-                            ensure_root_cleared();
-                            render_ui_backdrop_sdl_gpu(device, command, segment_root, target_format,
-                                                       ui.vertices, ui.indices, ui.sampler,
-                                                       target_pipeline, ui.backdrop, frame,
-                                                       operation.index);
-                        }
-                    } else {
-                        const auto& composite = frame.composites[operation.index];
-                        if (dirty_rects && composite.destination == 0 &&
-                            composite.index_count > 0) {
-                            if (const auto box = detail::ui_indexed_vertex_box(
-                                    frame, composite.first_index, composite.index_count)) {
-                                dirty_rects->add(UiScissorRect{box->left, box->top,
-                                                               box->right - box->left,
-                                                               box->bottom - box->top});
-                            } else {
-                                dirty_rects->add(UiScissorRect{0, 0, static_cast<int>(frame.width),
-                                                               static_cast<int>(frame.height)});
-                            }
-                        }
-                        if (composite.destination == 0 || composite.reads_layer(0))
-                            ensure_root_cleared();
-                        if (composite.blend == UiBlendMode::Multiply)
-                            ensure_multiply_pipelines();
-                        render_ui_composite_sdl_gpu(
-                            device, command, segment_root, target_format, ui.vertices, ui.indices,
-                            ui.sampler,
-                            ui_composite_passes(composite, target_pipeline, ui.multiply_pipelines),
-                            ui.filters, frame, operation.index);
-                        consume_layer_uses(composite.source, 1);
-                        consume_layer_uses(composite.destination, 1);
-                    }
-                });
-            ensure_root_cleared();
-            ui.filters.finish_frame(device, frame.composites.size());
-            ui.profile.composed(policy.counts);
+    const auto record_frame_segments = [&](SDL_GPUTexture* segment_root,
+                                           std::optional<SDL_FColor> segment_clear,
+                                           std::size_t segment_start, bool has_external,
+                                           bool clear_root, bool skip_backdrops = false,
+                                           UiOverlayDirtyRects* dirty_rects = nullptr,
+                                           const std::vector<UiOverlayFrameMeta::Draw>* draw_meta =
+                                               nullptr) {
+        bool root_cleared = !clear_root || !segment_clear.has_value();
+        const auto ensure_root_cleared = [&] {
+            if (root_cleared)
+                return;
+            root_cleared = true;
+            clear_target_pass(segment_root, *segment_clear);
         };
+        ui.filters.begin_frame();
+        auto& layer_remaining_uses = ui.layer_remaining_uses;
+        layer_remaining_uses.assign(frame.layer_count + 1, 0);
+        for (std::size_t i = segment_start; i < frame.draws.size(); ++i) {
+            const std::uint32_t lid = frame.draws[i].layer;
+            if (lid > 0 && lid < layer_remaining_uses.size())
+                ++layer_remaining_uses[lid];
+        }
+        for (const UiRenderOperation& op : frame.operations) {
+            if (op.kind != UiRenderOperation::Kind::Composite)
+                continue;
+            const auto& comp = frame.composites[op.index];
+            if (comp.source > 0 && comp.source < layer_remaining_uses.size())
+                ++layer_remaining_uses[comp.source];
+            if (comp.destination > 0 && comp.destination < layer_remaining_uses.size())
+                ++layer_remaining_uses[comp.destination];
+        }
+        UiRunPolicy policy;
+        for_each_ui_segment(
+            frame,
+            [&](std::size_t draw_begin, std::size_t draw_end, std::uint32_t layer) {
+                if (draw_begin < segment_start)
+                    draw_begin = segment_start;
+                if (draw_begin >= draw_end)
+                    return;
+                if (cpu_sample)
+                    ++cpu_sample->segments;
+                auto* draw_target =
+                    ui.filters.target(device, command, segment_root, target_format, frame, layer);
+                const auto layer_target = ui_layer_target(frame, layer);
+                const auto& rect = layer_target.rect;
+                const auto width = static_cast<std::uint32_t>(rect.width);
+                const auto height = static_cast<std::uint32_t>(rect.height);
+                const auto projection = ui_ortho_projection(width, height);
+                const bool bucketed_group = is_bucketed_group_layer(width, height);
+                ScopedGroupLayer scoped_group{
+                    bucketed_group ? device : nullptr, &ui.filters.pool, {}};
+                auto& run_layer = bucketed_group ? scoped_group.layer : ui.layer;
+                const SDL_GPUViewport layer_viewport = sdl_ui_viewport(width, height);
+                const bool destination_size_matches =
+                    draw_target != target ||
+                    ((destination_width == 0 || destination_width == width) &&
+                     (destination_height == 0 || destination_height == height));
+                policy.segment(
+                    frame, draw_begin, draw_end, layer_samples.has_value(),
+                    draw_target == segment_root, segment_clear.has_value(), has_external,
+                    ui.textures,
+                    [&](std::size_t run, std::size_t run_end, UiRunComposition composition) {
+                        if (composition == UiRunComposition::direct && !destination_size_matches)
+                            composition = UiRunComposition::layered;
+                        const bool layered = composition == UiRunComposition::layered;
+                        SDL_GPUGraphicsPipeline* const texture_pipeline =
+                            composition == UiRunComposition::blend ? target_pipeline
+                                                                   : ui.texture_pipeline;
+                        SDL_GPUColorTargetInfo color_target{};
+                        if (composition != UiRunComposition::blend)
+                            ensure_sprite_ui_sdl_gpu_layer(device, ui, run_layer, target_format,
+                                                           *layer_samples, composition, width,
+                                                           height, bucketed_group);
+                        const auto targets =
+                            ui_run_targets(composition, draw_target, run_layer.texture,
+                                           run_layer.multisample, segment_clear);
+                        std::optional<SDL_FColor> run_clear = targets.clear;
+                        if (draw_target == segment_root && !root_cleared) {
+                            if (composition == UiRunComposition::layered) {
+                                ensure_root_cleared();
+                            } else {
+                                if (!run_clear)
+                                    run_clear = segment_clear;
+                                root_cleared = true;
+                            }
+                        }
+                        color_target.texture = targets.draw;
+                        color_target.resolve_texture = targets.resolve;
+                        color_target.load_op =
+                            run_clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+                        color_target.store_op =
+                            targets.resolve ? SDL_GPU_STOREOP_RESOLVE : SDL_GPU_STOREOP_STORE;
+                        color_target.clear_color = run_clear.value_or(SDL_FColor{});
+                        SdlRenderPass pass{
+                            SDL_BeginGPURenderPass(command, &color_target, 1, nullptr)};
+                        if (!pass)
+                            gpu_error("SDL_BeginGPURenderPass UI");
+                        SDL_SetGPUViewport(pass, &layer_viewport);
+                        SDL_BindGPUVertexBuffers(pass, 0, &vertex_binding, 1);
+                        SDL_BindGPUIndexBuffer(pass, &index_binding,
+                                               SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                        SdlGpuWriteDevice{}.write_vertex_uniform(command, 0, projection.data(),
+                                                                 sizeof(projection));
+                        SdlGpuWriteDevice{}.write_vertex_uniform(command, 1, translation.data(),
+                                                                 sizeof(translation));
+                        UiReachedRect reached;
+                        SpriteUiDrawBinder binder(pass, ui, texture_pipeline, ui.color_pipeline,
+                                                  cpu_sample);
+                        for (std::size_t draw_index = run; draw_index < run_end; ++draw_index) {
+                            const UiRenderDraw& draw = frame.draws[draw_index];
+                            const std::optional<UiScissorRect> scissor =
+                                clamped_ui_scissor(draw, width, height);
+                            if (!scissor)
+                                continue;
+                            if (layered)
+                                reached.add(frame, draw, *scissor);
+                            SDL_GPUTexture* texture = nullptr;
+                            if (!binder.resolve(draw, drawn_texture, texture))
+                                continue;
+                            if (dirty_rects && draw_target == segment_root) {
+                                // A draw's box is what `ui_draw_clipped_box` finds for it.
+                                const auto* meta = draw_meta ? &(*draw_meta)[draw_index] : nullptr;
+                                if (const auto clipped =
+                                        meta && meta->has_box
+                                            ? std::optional<detail::UiPixelBox>(meta->box)
+                                            : detail::ui_draw_clipped_box(frame, draw)) {
+                                    dirty_rects->add(UiScissorRect{clipped->left, clipped->top,
+                                                                   clipped->right - clipped->left,
+                                                                   clipped->bottom - clipped->top});
+                                } else {
+                                    dirty_rects->add(*scissor);
+                                }
+                            }
+                            binder.emit(draw,
+                                        SDL_Rect{scissor->left, scissor->top, scissor->width,
+                                                 scissor->height},
+                                        texture);
+                        }
+                        pass.end();
+                        const std::optional<UiScissorRect> composited = reached.rect();
+                        if (!layered || !composited)
+                            return;
+
+                        SDL_GPUColorTargetInfo composite_target{};
+                        composite_target.texture = draw_target;
+                        composite_target.load_op = SDL_GPU_LOADOP_LOAD;
+                        composite_target.store_op = SDL_GPU_STOREOP_STORE;
+                        SdlRenderPass composite_pass{
+                            SDL_BeginGPURenderPass(command, &composite_target, 1, nullptr)};
+                        if (!composite_pass)
+                            gpu_error("SDL_BeginGPURenderPass UI composite");
+                        SDL_SetGPUViewport(composite_pass, &layer_viewport);
+                        SDL_BindGPUGraphicsPipeline(composite_pass, target_pipeline);
+                        SDL_BindGPUVertexBuffers(composite_pass, 0, &vertex_binding, 1);
+                        SDL_BindGPUIndexBuffer(composite_pass, &index_binding,
+                                               SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                        // The composite covers only what the run's draws reached.
+                        const SDL_Rect composite_clip{composited->left, composited->top,
+                                                      composited->width, composited->height};
+                        SDL_SetGPUScissor(composite_pass, &composite_clip);
+                        const SDL_GPUTextureSamplerBinding layer_binding{run_layer.texture,
+                                                                         ui.sampler};
+                        SDL_BindGPUFragmentSamplers(composite_pass, 0, &layer_binding, 1);
+                        SdlGpuWriteDevice{}.write_vertex_uniform(command, 0, projection.data(),
+                                                                 sizeof(projection));
+                        SdlGpuWriteDevice{}.write_vertex_uniform(command, 1, translation.data(),
+                                                                 sizeof(translation));
+                        count_gpu_draw(SDL_DrawGPUIndexedPrimitives, composite_pass, 6, 1,
+                                       layer_target.composite_first_index, 0, 0);
+                        composite_pass.end();
+                    });
+                consume_layer_uses(layer, static_cast<std::uint32_t>(draw_end - draw_begin));
+            },
+            [&](const UiRenderOperation& operation) {
+                policy.operation(frame, operation);
+                if (operation.kind == UiRenderOperation::Kind::ResetLayer) {
+                    ui.filters.reset_layer(operation.index);
+                } else if (operation.kind == UiRenderOperation::Kind::Backdrop) {
+                    if (!skip_backdrops) {
+                        if (dirty_rects) {
+                            const auto& backdrop = frame.backdrops[operation.index];
+                            const int bl =
+                                std::clamp(backdrop.left, 0, static_cast<int>(frame.width));
+                            const int bt =
+                                std::clamp(backdrop.top, 0, static_cast<int>(frame.height));
+                            const int br =
+                                std::clamp(backdrop.left + static_cast<int>(backdrop.width), 0,
+                                           static_cast<int>(frame.width));
+                            const int bb =
+                                std::clamp(backdrop.top + static_cast<int>(backdrop.height), 0,
+                                           static_cast<int>(frame.height));
+                            dirty_rects->add(UiScissorRect{bl, bt, br - bl, bb - bt});
+                        }
+                        ensure_root_cleared();
+                        render_ui_backdrop_sdl_gpu(
+                            device, command, segment_root, target_format, ui.vertices, ui.indices,
+                            ui.sampler, target_pipeline, ui.backdrop, frame, operation.index);
+                    }
+                } else {
+                    const auto& composite = frame.composites[operation.index];
+                    if (dirty_rects && composite.destination == 0 && composite.index_count > 0) {
+                        if (const auto box = detail::ui_indexed_vertex_box(
+                                frame, composite.first_index, composite.index_count)) {
+                            dirty_rects->add(UiScissorRect{box->left, box->top,
+                                                           box->right - box->left,
+                                                           box->bottom - box->top});
+                        } else {
+                            dirty_rects->add(UiScissorRect{0, 0, static_cast<int>(frame.width),
+                                                           static_cast<int>(frame.height)});
+                        }
+                    }
+                    if (composite.destination == 0 || composite.reads_layer(0))
+                        ensure_root_cleared();
+                    if (composite.blend == UiBlendMode::Multiply)
+                        ensure_multiply_pipelines();
+                    render_ui_composite_sdl_gpu(
+                        device, command, segment_root, target_format, ui.vertices, ui.indices,
+                        ui.sampler,
+                        ui_composite_passes(composite, target_pipeline, ui.multiply_pipelines),
+                        ui.filters, frame, operation.index);
+                    consume_layer_uses(composite.source, 1);
+                    consume_layer_uses(composite.destination, 1);
+                }
+            });
+        ensure_root_cleared();
+        ui.filters.finish_frame(device, frame.composites.size());
+        ui.profile.composed(policy.counts);
+    };
 
     if constexpr (!std::is_same_v<ExternalTexture, std::nullptr_t>) {
         // Under MSAA (or when canvas-backed backdrops avoid a full-frame readable surface),
@@ -1833,19 +1174,8 @@ inline void render_sprite_ui_sdl_gpu_frame(
             if (resized || upload_geometry || !ui.overlay_valid ||
                 ui.overlay_prefix_end != overlay_plan->prefix_end ||
                 ui.overlay_skip_backdrops != skip_backdrops) {
-                std::vector<SpriteUiOverlaySnapshot::DrawMeta> curr_draw_meta;
-                curr_draw_meta.resize(frame.draws.size());
-                for (std::size_t di = overlay_plan->prefix_end; di < frame.draws.size(); ++di)
-                    curr_draw_meta[di] = detail::ui_overlay_draw_meta(frame, frame.draws[di]);
-                std::vector<std::uint64_t> curr_comp_hashes;
-                std::vector<detail::UiPixelBox> curr_comp_boxes;
-                curr_comp_hashes.reserve(frame.composites.size());
-                curr_comp_boxes.reserve(frame.composites.size());
-                for (const UiLayerComposite& comp : frame.composites) {
-                    const auto [chash, cbox] = detail::ui_overlay_composite_meta(frame, comp);
-                    curr_comp_hashes.push_back(chash);
-                    curr_comp_boxes.push_back(cbox);
-                }
+                UiOverlayFrameMeta frame_meta =
+                    detail::ui_overlay_frame_meta(frame, overlay_plan->prefix_end);
 
                 detail::UiOverlayPartialPlan partial_plan{};
                 if (!resized && upload_geometry && ui.overlay_valid &&
@@ -1854,26 +1184,13 @@ inline void render_sprite_ui_sdl_gpu_frame(
                     ui.clear_vertices && ui.clear_indices) {
                     partial_plan = detail::compute_ui_overlay_partial_plan(
                         ui.prev_overlay, frame, overlay_plan->prefix_end, skip_backdrops,
-                        curr_draw_meta, curr_comp_hashes, curr_comp_boxes);
+                        frame_meta);
                 }
 
                 const auto save_prev_overlay = [&]() {
-                    ui.prev_overlay.valid = true;
-                    ui.prev_overlay.width = frame.width;
-                    ui.prev_overlay.height = frame.height;
-                    ui.prev_overlay.layer_count = frame.layer_count;
-                    ui.prev_overlay.prefix_end = overlay_plan->prefix_end;
-                    ui.prev_overlay.skip_backdrops = skip_backdrops;
-                    ui.prev_overlay.vertices = frame.vertices;
-                    ui.prev_overlay.indices = frame.indices;
-                    ui.prev_overlay.draws = frame.draws;
-                    ui.prev_overlay.draw_meta = std::move(curr_draw_meta);
-                    ui.prev_overlay.composites = frame.composites;
-                    ui.prev_overlay.composite_hashes = std::move(curr_comp_hashes);
-                    ui.prev_overlay.composite_boxes = std::move(curr_comp_boxes);
-                    ui.prev_overlay.operations = frame.operations;
-                    ui.prev_overlay.bounded_layers = frame.bounded_layers;
-                    ui.prev_overlay.layer_summary = std::move(partial_plan.layer_summary);
+                    ui.prev_overlay.retain(frame, overlay_plan->prefix_end, skip_backdrops,
+                                           std::move(frame_meta),
+                                           std::move(partial_plan.layer_summary));
                 };
 
                 if (partial_plan.status == detail::UiOverlayPartialPlan::Status::unchanged) {
@@ -1921,7 +1238,7 @@ inline void render_sprite_ui_sdl_gpu_frame(
                     for (std::size_t ci = 0; ci < frame.composites.size(); ++ci) {
                         const UiLayerComposite& comp = frame.composites[ci];
                         if (comp.destination == 0 && comp.index_count > 0 &&
-                            dirty.overlaps(curr_comp_boxes[ci])) {
+                            dirty.overlaps(frame_meta.composite_boxes[ci])) {
                             any_overlapping_composite = true;
                             if (comp.source > 0 && comp.source < needed_layer.size())
                                 needed_layer[comp.source] = 1;
@@ -1991,11 +1308,12 @@ inline void render_sprite_ui_sdl_gpu_frame(
                             if (op.kind != UiRenderOperation::Kind::Composite)
                                 continue;
                             const UiLayerComposite& comp = frame.composites[op.index];
-                            const bool exec = comp.destination == 0
-                                                  ? (comp.index_count > 0 &&
-                                                     dirty.overlaps(curr_comp_boxes[op.index]))
-                                                  : (comp.destination < needed_layer.size() &&
-                                                     needed_layer[comp.destination] != 0);
+                            const bool exec =
+                                comp.destination == 0
+                                    ? (comp.index_count > 0 &&
+                                       dirty.overlaps(frame_meta.composite_boxes[op.index]))
+                                    : (comp.destination < needed_layer.size() &&
+                                       needed_layer[comp.destination] != 0);
                             if (!exec)
                                 continue;
                             if (comp.source > 0 && comp.source < layer_remaining_uses.size())
@@ -2010,8 +1328,8 @@ inline void render_sprite_ui_sdl_gpu_frame(
                         std::vector<std::size_t> intersecting;
                         for (std::size_t di = overlay_plan->prefix_end; di < frame.draws.size();
                              ++di) {
-                            if (frame.draws[di].layer == 0 && curr_draw_meta[di].has_box &&
-                                dirty.overlaps(curr_draw_meta[di].box)) {
+                            if (frame.draws[di].layer == 0 && frame_meta.draws[di].has_box &&
+                                dirty.overlaps(frame_meta.draws[di].box)) {
                                 intersecting.push_back(di);
                             }
                         }
@@ -2182,8 +1500,8 @@ inline void render_sprite_ui_sdl_gpu_frame(
                                 }
                                 seg_draws.clear();
                                 for (std::size_t di = draw_begin; di < draw_end; ++di) {
-                                    if (curr_draw_meta[di].has_box &&
-                                        dirty.overlaps(curr_draw_meta[di].box)) {
+                                    if (frame_meta.draws[di].has_box &&
+                                        dirty.overlaps(frame_meta.draws[di].box)) {
                                         seg_draws.push_back(di);
                                     }
                                 }
@@ -2301,7 +1619,8 @@ inline void render_sprite_ui_sdl_gpu_frame(
                                 const bool to_root = comp.destination == 0;
                                 const bool exec =
                                     to_root ? (comp.index_count > 0 &&
-                                               dirty.overlaps(curr_comp_boxes[operation.index]))
+                                               dirty.overlaps(
+                                                   frame_meta.composite_boxes[operation.index]))
                                             : (comp.destination < needed_layer.size() &&
                                                needed_layer[comp.destination] != 0);
                                 if (!exec)
@@ -2333,8 +1652,8 @@ inline void render_sprite_ui_sdl_gpu_frame(
                             continue;
                         if (draw.texture_id && !ui.textures.contains(draw.texture_id))
                             continue;
-                        if (curr_draw_meta[di].has_box) {
-                            const auto& b = curr_draw_meta[di].box;
+                        if (frame_meta.draws[di].has_box) {
+                            const auto& b = frame_meta.draws[di].box;
                             ui.overlay_dirty_rects.add(
                                 UiScissorRect{b.left, b.top, b.right - b.left, b.bottom - b.top});
                         } else {
@@ -2372,7 +1691,7 @@ inline void render_sprite_ui_sdl_gpu_frame(
                     clear_pass.end();
                     record_frame_segments(overlay_target, SDL_FColor{0, 0, 0, 0},
                                           overlay_plan->prefix_end, false, false, skip_backdrops,
-                                          &ui.overlay_dirty_rects, &curr_draw_meta);
+                                          &ui.overlay_dirty_rects, &frame_meta.draws);
                     ui.overlay_prefix_end = overlay_plan->prefix_end;
                     ui.overlay_skip_backdrops = skip_backdrops;
                     ui.overlay_valid = true;

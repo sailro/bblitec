@@ -15,23 +15,31 @@ import {
     sameFileClosure,
 } from "./browser-texture-function.js";
 import { runGenerationChild } from "./generation-child.js";
-import type { LoweringServices } from "./lowering-services.js";
+import type { DeploymentOptions } from "./deployment.js";
 import { ModuleJsonDeclined, runModuleJsonSync } from "./module-json-sync.js";
 import { CompilerSymbols } from "./symbols.js";
 import { unwrapExpression, variableKind } from "./syntax.js";
 import { tryResolveFunctionDeclaration } from "./user-functions.js";
 import { parameterIsReadOnly } from "./parameter-effects.js";
-import type { Value } from "./types.js";
 
-interface CanvasReadbackContext extends Pick<
-    LoweringServices,
-    "checker" | "options" | "canvasReadbackFunctions" | "fail"
-> {
+/** What generation knows of a producer's argument. */
+export type ReadbackOperand =
+    | { readonly kind: "engine" | "unknown" }
+    | { readonly kind: "known"; readonly value: unknown };
+
+export interface CanvasReadbackContext {
+    readonly checker: ts.TypeChecker;
+    readonly options: DeploymentOptions & { readonly fileName: string };
+    /** The producers baked, by name. */
+    readonly canvasReadbackFunctions: Set<string>;
+    fail(node: ts.Node, message: string): never;
     /** The one call a producer's bake runs, and its arguments. */
     readonly userFunctions: {
         invocationFor(
             declaration: ts.FunctionDeclaration,
-        ): { call: ts.CallExpression; arguments: readonly Value[] } | undefined;
+        ):
+            | { call: ts.CallExpression; arguments: readonly ReadbackOperand[] }
+            | undefined;
     };
 }
 
@@ -126,12 +134,9 @@ function checkClosedInputs(
 function dataArgument(
     context: CanvasReadbackContext,
     expression: ts.Expression,
-    value: Value,
+    value: ReadbackOperand,
 ): unknown {
-    if (value.staticJson !== undefined) return value.staticJson;
-    if (value.staticString !== undefined) return value.staticString;
-    if (value.staticNumber !== undefined) return value.staticNumber;
-    if (value.staticBoolean !== undefined) return value.staticBoolean;
+    if (value.kind === "known") return value.value;
     const node = unwrapExpression(expression);
     const declaration =
         ts.isCallExpression(node) && ts.isIdentifier(node.expression)

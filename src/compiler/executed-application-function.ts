@@ -47,10 +47,11 @@ import {
     variableKind,
     hasDeclareModifier,
     isDeclaredInside,
+    soleDeclaration,
 } from "./syntax.js";
 import { typeCanCarryReference } from "./type-facts.js";
 import { writesThroughTrackedRoot } from "./user-functions.js";
-import { writtenOnlyInDeadFunctions } from "./string-domain.js";
+import { writtenOnlyInDeadFunctions } from "./dead-functions.js";
 import { pinnedModuleBinding } from "../lowering/pinned-shader-builders.js";
 import { errorMessage } from "../executed-module-graph.js";
 import { syntaxKindName } from "../source-location.js";
@@ -82,9 +83,10 @@ export interface ExecutedFunctionContext {
     /**
      * Whether the program writes through a module constant the run reads,
      * for a run that must describe the constant as its module builds it (a
-     * module constant run at generation); unchecked when absent.
+     * module constant run at generation), or `"not finite"` where it only
+     * replaces numbers not finite; unchecked when absent.
      */
-    writtenThrough?(name: ts.Identifier): boolean;
+    writtenThrough?(name: ts.Identifier): boolean | "not finite";
     /**
      * The deployment constant an expression folds to (`location.origin`,
      * `import.meta.env.BASE_URL`), which the run reads as that literal.
@@ -111,11 +113,6 @@ export interface ExecutedFunctionContext {
      */
     standInText?(expression: ts.Expression): string | undefined;
     /**
-     * The numbers of each argument, by argument index, that generation does
-     * not know: each lane, a key path into that argument, reads as an
-     * accessor that throws `message`.
-     */
-    /**
      * A model run: module state starts as its declarations initialize it and
      * the run's writes to it stay its own, so the run describes the
      * program's first evaluation of the target rather than every one; the
@@ -135,6 +132,11 @@ export interface ExecutedFunctionContext {
      * refuses (a pass over a document the program still holds).
      */
     readonly readOnlyArguments?: boolean;
+    /**
+     * The numbers of each argument, by argument index, that generation does
+     * not know: each lane, a key path into that argument, reads as an
+     * accessor that throws `message`.
+     */
     readonly unreadNumbers?: ReadonlyMap<
         number,
         {
@@ -282,20 +284,81 @@ function runApplicationFunction(
     target: ExecutedTarget,
     args: readonly (ExecutedArgument | undefined)[],
     label: string,
-): ExecutedResult & { readonly parse: (text: string) => unknown } {
-    const closure = new ExecutedClosure(context, target, label);
-    // The first pinned function the run uses, and the first module-scope
-    // write it makes, which a catch in the run cannot hide: the run then
-    // describes no run.
+): ApplicationRun {
+    // The constants whose numbers not finite the program replaces: a run
+    // finds one only by building it, and the next run has it written.
+    const replaced = new Set<ts.Identifier>();
+    for (;;) {
+        const known = replaced.size;
+        const run = attemptApplicationFunction(
+            context,
+            target,
+            args,
+            label,
+            replaced,
+        );
+        if (run) return run;
+        if (replaced.size === known)
+            throw new Error(`${label} settled without a result.`);
+    }
+}
+
+type ApplicationRun = ExecutedResult & {
+    readonly parse: (text: string) => unknown;
+};
+
+/** Whether a value holds, at any depth, a number that is not finite. */
+function holdsNotFinite(value: unknown, seen = new Set<object>()): boolean {
+    if (typeof value === "number") return !Number.isFinite(value);
+    if (
+        value === null ||
+        (typeof value !== "object" && typeof value !== "function") ||
+        seen.has(value)
+    )
+        return false;
+    seen.add(value);
+    const members: unknown[] = Reflect.ownKeys(value).map(
+        (key): unknown => Object.getOwnPropertyDescriptor(value, key)?.value,
+    );
+    // A collection of the run's realm is no instance of this one's.
+    if (types.isMap(value)) members.push(...value.keys(), ...value.values());
+    else if (types.isSet(value)) members.push(...value);
+    return members.some((member) => holdsNotFinite(member, seen));
+}
+
+/** One run of `runApplicationFunction`; undefined where it added a constant to `replaced`. */
+function attemptApplicationFunction(
+    context: ExecutedFunctionContext,
+    target: ExecutedTarget,
+    args: readonly (ExecutedArgument | undefined)[],
+    label: string,
+    replaced: Set<ts.Identifier>,
+): ApplicationRun | undefined {
+    const closure = new ExecutedClosure(context, target, label, replaced);
+    // The first pinned function the run uses, the first constant it reads
+    // that the program writes through, and the first module-scope write it
+    // makes, which a catch in the run cannot hide: the run then describes
+    // no run.
     let pinnedUse: string | undefined;
+    let writtenRead: string | undefined;
     let moduleWrite: string | undefined;
     let unreadField: string | undefined;
+    let mended: ts.Identifier | undefined;
     const program = closure.program(
         (name) => {
             pinnedUse ??= name;
         },
         (where) => {
             moduleWrite ??= where;
+        },
+        (name) => {
+            writtenRead ??= name;
+            throw new Error(`it reads '${name}', which the program writes`);
+        },
+        (name, value) => {
+            if (!holdsNotFinite(value)) return value;
+            mended = name;
+            throw new Error(`the program replaces numbers of '${name.text}'`);
         },
     );
     const refuseEffect = (): never | undefined =>
@@ -311,7 +374,12 @@ function runApplicationFunction(
                       target,
                       `${label} writes a module-scope binding at ${moduleWrite}, so one execution would not describe every call.`,
                   )
-                : undefined;
+                : writtenRead !== undefined
+                  ? context.fail(
+                        target,
+                        `${label} reads '${writtenRead}', which the program writes through.`,
+                    )
+                  : undefined;
     // The realm's global object is this fresh record (`vm.createContext`
     // contextifies it in place), which the realm's own globals extend.
     const globals: Record<string, unknown> = {
@@ -405,6 +473,8 @@ function runApplicationFunction(
                 pinned: program.bindings.pinned,
                 opaque: program.bindings.opaque,
                 written: program.bindings.written,
+                read: program.bindings.read,
+                finite: program.bindings.finite,
                 enclosing: Object.fromEntries(
                     Object.entries(program.bindings.enclosing).map(
                         ([name, value]) => [name, inRealm(value)],
@@ -429,6 +499,10 @@ function runApplicationFunction(
         }
         result = settledResult(realm, result);
     } catch (error: unknown) {
+        if (mended) {
+            replaced.add(mended);
+            return undefined;
+        }
         refuseEffect();
         return context.fail(
             target,
@@ -654,9 +728,7 @@ function soleBinding(
     declaration: ts.Declaration,
 ): boolean {
     return (
-        ts.isVariableStatement(statement) &&
-        statement.declarationList.declarations.length === 1 &&
-        statement.declarationList.declarations[0] === declaration &&
+        soleDeclaration(statement) === declaration &&
         ts.isVariableDeclaration(declaration) &&
         ts.isIdentifier(declaration.name)
     );
@@ -697,6 +769,20 @@ class ExecutedClosure {
      * where it writes (`program`'s `written`), which refuses the run.
      */
     private readonly guardedWrites = new Set<ts.Node>();
+    /**
+     * Scratch of one execution's analysis, discarded with it:
+     * the reads of module constants the program writes through, each run as
+     * a report of the constant (`program`'s `read`), which refuses the run.
+     */
+    private readonly guardedReads = new Set<ts.Identifier>();
+    /**
+     * Scratch of one execution's analysis, discarded with it:
+     * the constants the program only replaces numbers not finite of, each
+     * checked to hold none as it is built (`program`'s `finite`).
+     */
+    private readonly finiteConstants: ts.Identifier[] = [];
+    /** Scratch of one execution's analysis, discarded with it: what `writtenThrough` answered. */
+    private readonly writtenConstants = new Map<ts.Identifier, boolean>();
     /** Scratch of one execution's analysis, discarded with it. */
     private readonly queue: Array<{ root: ts.Node; file: ts.SourceFile }> = [];
     /**
@@ -709,6 +795,7 @@ class ExecutedClosure {
         private readonly context: ExecutedFunctionContext,
         private readonly target: ExecutedTarget,
         private readonly label: string,
+        private readonly replaced: ReadonlySet<ts.Identifier>,
     ) {
         this.symbols = new CompilerSymbols(context.checker);
     }
@@ -716,6 +803,8 @@ class ExecutedClosure {
     public program(
         used: (name: string) => void,
         written: (where: string) => void,
+        read: (name: string) => never,
+        finite: (name: ts.Identifier, value: unknown) => unknown,
     ): {
         javascript: string;
         bindings: {
@@ -723,6 +812,8 @@ class ExecutedClosure {
             opaque: Record<string, unknown>;
             enclosing: Record<string, ExecutedArgument>;
             written: (where: string) => void;
+            read: (name: string) => never;
+            finite: (index: number, value: unknown) => unknown;
         };
     } {
         const targetFile = this.target.getSourceFile();
@@ -844,7 +935,15 @@ return __bblScope(${this.parts.get(targetFile)!.index})[${root}];
         }
         return {
             javascript: compiled.javascript,
-            bindings: { pinned, opaque, enclosing, written },
+            bindings: {
+                pinned,
+                opaque,
+                enclosing,
+                written,
+                read,
+                finite: (index, value) =>
+                    finite(this.finiteConstants[index]!, value),
+            },
         };
     }
 
@@ -931,24 +1030,39 @@ return __bblScope(${this.parts.get(targetFile)!.index})[${root}];
                 `${this.label} reads a module-scope 'let' or 'var', which the scene may reassign after generation ran it.`,
             );
         }
-        if (
-            !this.context.model &&
-            ts.isVariableStatement(statement) &&
-            this.context.writtenThrough
-        )
-            for (const name of statementDeclaredNames(statement))
-                if (
-                    typeCanCarryReference(
-                        this.context.checker.getTypeAtLocation(name),
-                    ) &&
-                    this.context.writtenThrough(name)
-                )
-                    this.context.fail(
-                        name,
-                        `${this.label} reads '${name.text}', which the program writes through.`,
-                    );
+        for (const name of statementDeclaredNames(statement))
+            if (this.writtenThrough(name, statement))
+                this.context.fail(
+                    name,
+                    `${this.label} reads '${name.text}', which the program writes through.`,
+                );
         part.statements.add(statement);
         this.queue.push({ root: statement, file: statement.getSourceFile() });
+    }
+
+    /** Whether `name` declares a module constant the program writes through (`ExecutedFunctionContext.writtenThrough`). */
+    private writtenThrough(
+        name: ts.Identifier,
+        statement: ts.Statement,
+    ): boolean {
+        const known = this.writtenConstants.get(name);
+        if (known !== undefined) return known;
+        const answer =
+            !this.context.model &&
+            ts.isVariableStatement(statement) &&
+            typeCanCarryReference(
+                this.context.checker.getTypeAtLocation(name),
+            ) &&
+            (this.context.writtenThrough?.(name) ?? false);
+        const finite =
+            answer === "not finite" &&
+            !this.replaced.has(name) &&
+            ts.isVariableDeclaration(name.parent) &&
+            name.parent.initializer !== undefined;
+        if (finite) this.finiteConstants.push(name);
+        const written = answer !== false && !finite;
+        this.writtenConstants.set(name, written);
+        return written;
     }
 
     /** Every binding `root` reaches, resolved into the closure or refused. */
@@ -1079,6 +1193,18 @@ return __bblScope(${this.parts.get(targetFile)!.index})[${root}];
         );
     }
 
+    /** Whether a declaration of `statement` names one constant, `writtenThrough`. */
+    private declaresWritten(
+        declaration: ts.Declaration,
+        statement: ts.Statement,
+    ): boolean {
+        return (
+            ts.isVariableDeclaration(declaration) &&
+            ts.isIdentifier(declaration.name) &&
+            this.writtenThrough(declaration.name, statement)
+        );
+    }
+
     /** Whether a model run binds the name to an opaque value (`opaque`). */
     private opaqueBinding(identifier: ts.Identifier): boolean {
         return (
@@ -1156,6 +1282,8 @@ return __bblScope(${this.parts.get(targetFile)!.index})[${root}];
             }
             if (opaque && soleBinding(statement, declaration))
                 this.part(file).opaque.add(identifier.text);
+            else if (this.declaresWritten(declaration, statement))
+                this.guardedReads.add(identifier);
             else this.include(statement);
             return;
         }
@@ -1270,6 +1398,10 @@ return __bblScope(${this.parts.get(targetFile)!.index})[${root}];
                 return;
             }
         }
+        if (this.declaresWritten(declaration, statement)) {
+            this.guardedReads.add(identifier);
+            return;
+        }
         if (
             this.opaqueBinding(identifier) &&
             soleBinding(statement, declaration)
@@ -1311,7 +1443,9 @@ return __bblScope(${this.parts.get(targetFile)!.index})[${root}];
 
     /**
      * A range of `file` as it runs: each deployment constant as its literal,
-     * each guarded write (`guardedWrites`) reporting where it writes first.
+     * each read of a constant the program writes through as its report
+     * (`guardedReads`), each guarded write (`guardedWrites`) reporting where it
+     * writes first, each of `finiteConstants` through its check.
      */
     private sourceText(
         file: ts.SourceFile,
@@ -1340,17 +1474,22 @@ return __bblScope(${this.parts.get(targetFile)!.index})[${root}];
                     rank: 2,
                     order: 0,
                 });
-        for (const node of this.guardedWrites) {
-            if (!within(node)) continue;
+        for (const node of this.guardedReads)
+            if (within(node))
+                edits.push({
+                    from: node.getStart(file),
+                    to: node.end,
+                    text: `${ts.isShorthandPropertyAssignment(node.parent) ? `${node.text}: ` : ""}__bblBindings.read(${JSON.stringify(node.text)})`,
+                    rank: 2,
+                    order: 0,
+                });
+        const wrap = (node: ts.Node, opening: string): void => {
             const from = node.getStart(file);
-            const { line, character } =
-                file.getLineAndCharacterOfPosition(from);
-            const where = `${file.fileName}:${line + 1}:${character + 1}`;
             edits.push(
                 {
                     from,
                     to: from,
-                    text: `(__bblBindings.written(${JSON.stringify(where)}), `,
+                    text: opening,
                     rank: 1,
                     order: -node.end,
                 },
@@ -1363,7 +1502,22 @@ return __bblScope(${this.parts.get(targetFile)!.index})[${root}];
                     order: -from,
                 },
             );
+        };
+        for (const node of this.guardedWrites) {
+            if (!within(node)) continue;
+            const { line, character } = file.getLineAndCharacterOfPosition(
+                node.getStart(file),
+            );
+            const where = `${file.fileName}:${line + 1}:${character + 1}`;
+            wrap(node, `(__bblBindings.written(${JSON.stringify(where)}), `);
         }
+        for (const [index, { parent }] of this.finiteConstants.entries())
+            if (
+                ts.isVariableDeclaration(parent) &&
+                parent.initializer &&
+                within(parent.initializer)
+            )
+                wrap(parent.initializer, `__bblBindings.finite(${index}, `);
         edits.sort(
             (left, right) =>
                 left.from - right.from ||

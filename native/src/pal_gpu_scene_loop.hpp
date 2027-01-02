@@ -1,12 +1,12 @@
 // Backend-agnostic scene frame-loop orchestration shared by `pal_dawn.cpp` and
-// `pal_sdl_gpu.cpp`: coroutine driver loop, text-surface binding, event/input
+// `pal_sdl_gpu.cpp`: coroutine driver loop, event/input
 // replay dispatch, frame-system begin/post-submit hooks, and profile draw-count
 // aggregation.
 #pragma once
 
 #include <bblite/features/compute_frame_graph.hpp>
 #include <bblite/features/frame_post_submit.hpp>
-#include <bblite/features/has_text.hpp>
+#include <bblite/features/has_depth_pyramid.hpp>
 #include <bblite/features/has_ui.hpp>
 #include <bblite/features/offscreen_surfaces.hpp>
 #include <bblite/features/workers.hpp>
@@ -22,9 +22,6 @@
 #if BBLITE_FRAME_POST_SUBMIT
 #include <bblite/pal_frame_post_submit.hpp>
 #endif
-#if BBLITE_HAS_TEXT
-#include <bblite/text.hpp>
-#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -35,6 +32,7 @@
 #include <vector>
 
 #include "pal_camera_controls.hpp"
+#include "pal_composited_scenes.hpp"
 #include "pal_frame_conductor.hpp"
 #include "pal_gpu_materials.hpp"
 #include "pal_platform_events.hpp"
@@ -139,42 +137,23 @@ inline void prepare_scene_draw_pipeline(
     }
 }
 
-#if BBLITE_HAS_TEXT
-/** Bind the scene's default text surface to a backend text renderer. */
-template <class TextRenderer>
-inline void bind_scene_text_surface(Engine& engine, Scene& scene, TextRenderer& text,
-                                    const std::string& color_format, std::uint32_t sample_count) {
-    const auto& text_surface = bbl::text_surface(engine);
-    text_surface->device = text.device;
-    text.scene.bind(scene, text_surface,
-                    TextTargetSignature{.color_format = color_format,
-                                        .depth_format = "depth24plus-stencil8",
-                                        .depth_compare = std::nullopt,
-                                        .sample_count = static_cast<double>(sample_count)});
-}
-#endif
-
 /**
- * Poll platform events with camera pointer dispatch, stop on offscreen exit,
+ * Poll platform events with camera control dispatch, stop on offscreen exit,
  * and replay scripted input for the current frame. Returns false when the
  * offscreen host requested shutdown.
  */
-template <class Offscreen, class ActiveCamera, class PointerState, class SurfacePointerState,
-          class OnUiEvent>
+template <class Offscreen, class OnUiEvent>
 inline bool
 prepare_scene_frame_events(Engine& engine, bool& running, bool hidden_test_pass, long frame,
                            SDL_Window* window, PlatformInputReplay& input_replay,
-                           [[maybe_unused]] const Offscreen& offscreen,
-                           ActiveCamera&& active_camera, PointerState& pointer_state,
-                           SurfacePointerState& surface_pointer_state, OnUiEvent&& on_ui_event) {
-    const auto camera_pointer_hook = [&](const SDL_Event& event) {
+                           [[maybe_unused]] const Offscreen& offscreen, OnUiEvent&& on_ui_event) {
+    const auto camera_control_hook = [&](const SDL_Event& event) {
         if (hidden_test_pass && !is_replayed_ui_event(event)) {
             return;
         }
-        dispatch_surface_camera_pointer(engine, event, active_camera(), pointer_state,
-                                        surface_pointer_state);
+        dispatch_camera_controls(engine, event);
     };
-    poll_platform_events(engine, running, hidden_test_pass, on_ui_event, camera_pointer_hook);
+    poll_platform_events(engine, running, hidden_test_pass, on_ui_event, camera_control_hook);
 #if BBLITE_OFFSCREEN_SURFACES
     if (offscreen && !running) {
         return false;
@@ -192,6 +171,9 @@ template <class Frame, class AfterTiming, class OnUiUpdate>
 inline void begin_scene_frame_systems(Engine& engine, [[maybe_unused]] Frame& frame,
                                       AfterTiming&& after_timing,
                                       [[maybe_unused]] OnUiUpdate&& on_ui_update) {
+#if BBLITE_HAS_DEPTH_PYRAMID
+    read_depth_pyramid_sources(engine);
+#endif
     begin_gpu_task_timing_frame(engine);
     after_timing();
 #if BBLITE_FRAME_POST_SUBMIT

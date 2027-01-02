@@ -6,7 +6,6 @@
  */
 import {
     generationValue,
-    knownMethodCall,
     literalOf,
     localInitializer,
     passedArguments,
@@ -17,6 +16,7 @@ import {
     UNKNOWN_AT_GENERATION,
     type GenerationValue,
 } from "./engine.js";
+import { knownMethodCall } from "./fold.js";
 import type { IrExpression, IrFunction, IrLocal, IrProgram } from "./model.js";
 import { CompileError } from "../compiler/compile-error.js";
 import { walker, walkFunction } from "./walk.js";

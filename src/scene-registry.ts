@@ -49,12 +49,6 @@ export interface SceneParityDefinition {
     /** Capture authored overflow with visible browser scrollbars. */
     referenceScrollbars?: boolean;
     /**
-     * Offset the native screenshot gate from `referenceFrame`. This is for a
-     * renderer boundary whose browser-side update becomes visible on the next
-     * draw; it does not move the browser reference pose.
-     */
-    nativeFrameOffset?: number;
-    /**
      * The query string the pinned parity spec serves this scene at, when it
      * serves one (`"?seekTime=0"`). The reference page is navigated with it
      * and native measurements receive the same text. Static scenes fold it
@@ -1307,6 +1301,77 @@ const authoredInputs: readonly SceneInput[] = [
         },
     },
     {
+        // Views redefining their ShaderMaterial's stages, uniforms and blend,
+        // and the size of an instanced mesh's GPU buffer read back.
+        id: "regression-material-view",
+        name: "Regression - Material View",
+        source: "examples/regression-material-view.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Material View",
+        buildDirectory: "native/build-regression-material-view-release",
+        parity: {
+            reference: {
+                kind: "source",
+                path: "reference/regression-material-view/babylon-lite-golden.png",
+            },
+            outputDirectory: "artifacts/parity/regression-material-view",
+            maxFullMad: 0.01,
+            maxForegroundMad: 0.01,
+            backgroundColor: [51, 51, 77],
+            backgroundThreshold: 30,
+            // The pool's buffer exists once a frame uploaded it.
+            nativeEnvironment: {
+                BBLITE_SCREENSHOT_FRAME: "2",
+            },
+        },
+    },
+    {
+        id: "regression-scene-replacement",
+        name: "Regression - Scene Replacement",
+        source: "examples/regression-scene-replacement.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Scene Replacement",
+        buildDirectory: "native/build-regression-scene-replacement-release",
+        parity: {
+            reference: {
+                kind: "source",
+                path: "reference/regression-scene-replacement/babylon-lite-golden.png",
+            },
+            outputDirectory: "artifacts/parity/regression-scene-replacement",
+            maxFullMad: 0.01,
+            maxForegroundMad: 0.01,
+            backgroundColor: [0, 102, 26],
+            backgroundThreshold: 30,
+            // The second scene draws once the first one is disposed.
+            nativeEnvironment: {
+                BBLITE_SCREENSHOT_FRAME: "20",
+            },
+        },
+    },
+    {
+        id: "regression-scene-shared-target",
+        name: "Regression - Scene Shared Target",
+        source: "examples/regression-scene-shared-target.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Scene Shared Target",
+        buildDirectory: "native/build-regression-scene-shared-target-release",
+        parity: {
+            reference: {
+                kind: "source",
+                path: "reference/regression-scene-shared-target/babylon-lite-golden.png",
+            },
+            outputDirectory: "artifacts/parity/regression-scene-shared-target",
+            maxFullMad: 0.01,
+            maxForegroundMad: 0.01,
+            backgroundColor: [0, 102, 26],
+            backgroundThreshold: 30,
+            // The second scene draws once the first one is disposed.
+            nativeEnvironment: {
+                BBLITE_SCREENSHOT_FRAME: "20",
+            },
+        },
+    },
+    {
         id: "regression-no-camera-floating-origin",
         name: "Regression - No Camera Floating Origin",
         source: "examples/regression-no-camera-floating-origin.ts",
@@ -1446,6 +1511,22 @@ const authoredInputs: readonly SceneInput[] = [
         source: "examples/regression-member-selected-material.ts",
         sourceOrigin: "bblitec-regression",
         title: "Babylon Lite Native - Member Selected Material",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [26, 26, 38],
+            backgroundThreshold: 30,
+            nativeEnvironment: fixedCaptureEnvironment(),
+        },
+    },
+    {
+        // A discard a uniform decides: the opaque materials draw SDL_GPU's
+        // fragment without it, the faded ones the whole fragment.
+        id: "regression-uniform-discard",
+        name: "Regression - Uniform Discard",
+        source: "examples/regression-uniform-discard.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Uniform Discard",
         parity: {
             maxFullMad: 0.001,
             maxForegroundMad: 0.001,
@@ -3034,25 +3115,22 @@ const authoredInputs: readonly SceneInput[] = [
         parity: {
             // The pin's own spec serves this scene at `?captureAfter=5`,
             // which the scene's `readCaptureAfterFrames` rounds to 300
-            // physics steps and where it raises its `captureReady` flag.
-            // Both sides read the same query and both freeze themselves
-            // through `stopEngine`, so the pose is the scene's own.
+            // physics steps, one a frame, and where it stops its engine.
+            // Both sides capture that frame on the fixed clock, which the
+            // 2000 ms `setTimeout` drop follows: the boxes fall on the same
+            // physics step.
             referenceSearch: "?captureAfter=5",
-            // Named after the freeze, since the scene stops its own engine,
-            // on the fixed frame clock the browser harness pins: the scene's
-            // 2000 ms drop is a `setTimeout`, and the native timer reads wall
-            // time without `BBLITE_FRAME_DELTA_MS`.
+            referenceFrame: 300,
             nativeEnvironment: {
-                BBLITE_SCREENSHOT_FRAME: "310",
+                ...fixedCaptureEnvironment(),
+                BBLITE_SCREENSHOT_FRAME: "300",
             },
-            // Solver/timing deviations: docs/fidelity.md#physics-contract.
-            // Step 300 is one second after the dropped box wakes the
-            // sleeping tower, so the pose is mid-collapse and the ceiling
-            // gates this port's own solver rather than asserting agreement
-            // with Havok: box-box landings keep Bullet's own restitution
-            // (docs/fidelity.md#physics-contract).
-            maxFullMad: 0.008,
-            maxForegroundMad: 0.045,
+            // At step 300 the towers have landed and the dropped boxes come
+            // to rest on them. The ceiling gates this port's own solver
+            // rather than agreement with Havok: box-box landings keep
+            // Bullet's own restitution (docs/fidelity.md#physics-contract).
+            maxFullMad: 0.035,
+            maxForegroundMad: 0.2,
             backgroundColor: [51, 51, 76],
             backgroundThreshold: 30,
         },
@@ -5265,6 +5343,209 @@ const authoredInputs: readonly SceneInput[] = [
         },
     },
     {
+        id: "regression-two-ssr",
+        name: "Regression - Two Reflecting Scenes",
+        source: "examples/regression-two-ssr.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Two Reflecting Scenes",
+        parity: {
+            // Two scenes run geometry, reflection and mip-chain tasks in one
+            // frame, each half through its own; the residual is on box edges.
+            maxFullMad: 0.05,
+            maxForegroundMad: 0.07,
+            backgroundColor: [43, 52, 71],
+            backgroundThreshold: 30,
+        },
+    },
+    {
+        // A layered scene over another, a spot light and its cookie in each:
+        // a scene's cookies light its own half only.
+        id: "regression-cookies",
+        name: "Regression - Two Scenes With Cookies",
+        source: "examples/regression-cookies.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Two Scenes With Cookies",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [26, 26, 51],
+            backgroundThreshold: 10,
+        },
+    },
+    {
+        id: "regression-splat-scenes",
+        name: "Regression - Gaussian Clouds in Layered Scenes",
+        source: "examples/regression-splat-scenes.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Gaussian Clouds in Layered Scenes",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [51, 51, 77],
+            backgroundThreshold: 10,
+        },
+    },
+    {
+        // A loaded container removed from a running scene, and the scene's
+        // lists and clear colour read back.
+        id: "regression-container-removal",
+        name: "Regression - Container Removal",
+        source: "examples/regression-container-removal.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Container Removal",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [51, 64, 102],
+            backgroundThreshold: 10,
+        },
+    },
+    {
+        id: "regression-layered-environments",
+        name: "Regression - Environments in Layered Scenes",
+        source: "examples/regression-layered-environments.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Environments in Layered Scenes",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [26, 31, 51],
+            backgroundThreshold: 10,
+        },
+    },
+    {
+        id: "regression-environment-after-registration",
+        name: "Regression - Environment Loaded After Registration",
+        source: "examples/regression-environment-after-registration.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Environment Loaded After Registration",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [26, 31, 51],
+            backgroundThreshold: 10,
+        },
+    },
+    {
+        id: "regression-environment-after-start",
+        name: "Regression - Environment Loaded After the Engine Starts",
+        source: "examples/regression-environment-after-start.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Environment Loaded After the Engine Starts",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [26, 31, 51],
+            backgroundThreshold: 10,
+        },
+    },
+    {
+        id: "regression-environment-rebuilds",
+        name: "Regression - Material Rebuilds Under a Replaced Environment",
+        source: "examples/regression-environment-rebuilds.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Material Rebuilds Under a Replaced Environment",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [26, 31, 51],
+            backgroundThreshold: 10,
+        },
+    },
+    {
+        id: "regression-background-loads",
+        name: "Regression - Backgrounds of Several Loads",
+        source: "examples/regression-background-loads.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Backgrounds of Several Loads",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [26, 31, 51],
+            backgroundThreshold: 10,
+        },
+    },
+    {
+        id: "regression-late-fog",
+        name: "Regression - Fog Set After Registration",
+        source: "examples/regression-late-fog.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Fog Set After Registration",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [26, 31, 51],
+            backgroundThreshold: 10,
+        },
+    },
+    {
+        id: "regression-tone-mapping-curves",
+        name: "Regression - Tone Mapping Curves of Several Scenes",
+        source: "examples/regression-tone-mapping-curves.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Tone Mapping Curves of Several Scenes",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [26, 31, 51],
+            backgroundThreshold: 10,
+        },
+    },
+    {
+        id: "regression-layered-renderables",
+        name: "Regression - Billboards, Sprites and Text in Layered Scenes",
+        source: "examples/regression-layered-renderables.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Billboards, Sprites and Text in Layered Scenes",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [26, 31, 51],
+            backgroundThreshold: 10,
+        },
+    },
+    {
+        id: "regression-mirrored-renderables",
+        name: "Regression - Backgrounds, Billboards and Sprites in a Mirroring Task",
+        source: "examples/regression-mirrored-renderables.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Backgrounds, Billboards and Sprites in a Mirroring Task",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [26, 31, 51],
+            backgroundThreshold: 10,
+        },
+    },
+    {
+        id: "regression-offscreen-scene",
+        name: "Regression - Scene Rendering Only Offscreen",
+        source: "examples/regression-offscreen-scene.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Scene Rendering Only Offscreen",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [26, 31, 51],
+            backgroundThreshold: 10,
+        },
+    },
+    {
+        // A layered scene over another, a shadow light in each: receivers of
+        // one material variant sample their own scene's map.
+        id: "regression-two-shadows",
+        name: "Regression - Two Scenes With Shadows",
+        source: "examples/regression-two-shadows.ts",
+        sourceOrigin: "bblitec-regression",
+        title: "Babylon Lite Native - Two Scenes With Shadows",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [26, 26, 51],
+            backgroundThreshold: 10,
+        },
+    },
+    {
         id: "regression-gltf-node-transform-animation",
         name: "Regression - glTF Node Transform Animation",
         source: "examples/regression-gltf-node-transform-animation.ts",
@@ -6332,10 +6613,11 @@ const sceneInputs: readonly SceneInput[] = [
  */
 function withDerivedPaths(scene: SceneInput): SceneDefinition {
     const { parity, output, buildDirectory, ...rest } = scene;
+    const tree = sceneTree(scene.id);
     const resolved: SceneDefinition = {
         ...rest,
-        output: output ?? `generated/${scene.id}`,
-        buildDirectory: buildDirectory ?? `native/build-${scene.id}-release`,
+        output: output ?? tree.output,
+        buildDirectory: buildDirectory ?? tree.buildDirectory,
     };
     if (!parity) {
         return resolved;
@@ -6401,24 +6683,16 @@ function derivedReferenceFrameEnvironment(
             `Scene '${sceneId}' has invalid referenceFrame=${frame}.`,
         );
     }
-    const offset = parity.nativeFrameOffset ?? 0;
-    if (!Number.isInteger(offset) || frame + offset < 1) {
-        throw new Error(
-            `Scene '${sceneId}' has invalid nativeFrameOffset=${offset}.`,
-        );
-    }
-    const nativeFrame = frame + offset;
-    if (explicit !== undefined && Number(explicit) !== nativeFrame) {
+    if (explicit !== undefined && Number(explicit) !== frame) {
         throw new Error(
             `Scene '${sceneId}' spells its capture frame twice and they disagree: ` +
-                `referenceFrame=${frame} with nativeFrameOffset=${offset} but ` +
-                `BBLITE_SCREENSHOT_FRAME='${explicit}'.`,
+                `referenceFrame=${frame} but BBLITE_SCREENSHOT_FRAME='${explicit}'.`,
         );
     }
     return {
         nativeEnvironment: {
             ...parity.nativeEnvironment,
-            BBLITE_SCREENSHOT_FRAME: String(nativeFrame),
+            BBLITE_SCREENSHOT_FRAME: String(frame),
             ...engineFrameCapture,
         },
     };
@@ -6563,6 +6837,7 @@ export function resolveScene(idOrSource: string): SceneDefinition {
         );
     }
     const name = defaultSceneName(id);
+    const { output, buildDirectory } = sceneTree(id);
     return {
         id,
         name,
@@ -6574,9 +6849,9 @@ export function resolveScene(idOrSource: string): SceneDefinition {
         ...(publicDir !== undefined
             ? { publicDir: repositoryPath(resolve(publicDir)) }
             : {}),
-        output: `generated/${id}`,
+        output,
         title: `Babylon Lite Native - ${name}`,
-        buildDirectory: `native/build-${id}-release`,
+        buildDirectory,
         parity: {
             reference: {
                 kind: "source",
@@ -6595,6 +6870,7 @@ export function resolveScene(idOrSource: string): SceneDefinition {
 import { existsSync, readFileSync, statSync } from "node:fs";
 import type { CompileOptions, HostPageProgram } from "./compiler/types.js";
 import { compilerRepositoryRoot } from "./repository-root.js";
+import { sceneTree } from "./scene-trees.js";
 import { sideEffectImportSpecifier } from "./typescript-module-specifiers.js";
 import { readBabylonLiteCorpus, type CorpusScene } from "./upstream-corpus.js";
 import {

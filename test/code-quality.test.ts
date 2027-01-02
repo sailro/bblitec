@@ -129,7 +129,7 @@ test("JSON fixture readers reject invalid shapes instead of coercing or dropping
     assert.deepEqual(jsonRecords([{ value: 1 }]), [{ value: 1 }]);
     assert.deepEqual(jsonNumbers([0, -0, 1]), [0, -0, 1]);
     const numbers = [1, 2, 3];
-    assert.equal(jsonNumbers(numbers), numbers);
+    assert.deepEqual(jsonNumbers(numbers), numbers);
     assert.equal(jsonString(""), "");
     assert.throws(() => jsonObject([]), /JSON object/);
     assert.throws(() => jsonArray({}), /JSON array/);

@@ -85,6 +85,7 @@ test("thin material bindings retain source captures across overrides, refresh an
         native,
         "thin-instance-binding-ownership",
         `
+#include <bblite/render_plan_types.hpp>
 #include <bblite/runtime.hpp>
 #include <cassert>
 namespace bbl::upstream {
@@ -92,7 +93,7 @@ struct NodeAttribute { std::string_view name; };
 struct NodeVariant { std::size_t first_attribute, attribute_count; bool uses_instance_index; };
 constexpr std::array<NodeAttribute,3> node_variant_attributes{{{"world1"},{"world0"},{"position"}}};
 constexpr std::array<NodeVariant,3> node_variants{{{0,1,false},{1,1,false},{2,1,true}}};
-${cppSection(renderer.header, "enum class RenderMaterialKind", "struct RenderDrawCommand")}
+${cppSection(renderer.header, "struct RenderItem {", "struct RenderDrawCommand")}
 ${cppSection(renderer.header, "enum class ShaderSystemMatrix", "constexpr std::uint32_t shader_variant_count()")}
 const ShaderVariantInfo& shader_variant_info(std::uint32_t variant) {
     static const auto variants=[] {

@@ -1,4 +1,4 @@
-import type { LoweringServices } from "./lowering-services.js";
+import type { ReachServices } from "./reach-services.js";
 // Shared option-lowering helpers.
 //
 // The option compilers agree on three small contracts: an options
@@ -9,21 +9,18 @@ import type { LoweringServices } from "./lowering-services.js";
 // same rule instead of carrying its own copy.
 import ts from "typescript";
 
-export interface ObjectValidationContext extends Pick<
-    LoweringServices,
-    "propertyName" | "fail"
-> {}
+export interface ObjectValidationContext extends Pick<ReachServices, "fail"> {}
 
 /** What evaluating an option the pin never reads needs. */
 export interface DiscardOptionContext extends Pick<
-    LoweringServices,
-    "evaluationOrder" | "compileValue" | "fail"
+    ReachServices,
+    "evaluationOrder" | "fail"
 > {}
 
-/** What the static folds read, as a lowering context carries it. */
+/** What the static folds read. */
 export interface PositiveIntegerContext extends Pick<
-    LoweringServices,
-    "resolveStaticExpression" | "libraryGlobal" | "fail" | "checker"
+    ReachServices,
+    "libraryGlobal" | "fail" | "checker"
 > {}
 
 /** The sample counts WebGPU takes, as the pin types them (`1 | 4`). */
@@ -46,10 +43,7 @@ export function positiveCountLiteral(
     return `${value}u`;
 }
 
-export interface StaticBooleanContext extends Pick<
-    LoweringServices,
-    "resolveStaticExpression" | "fail"
-> {}
+export interface StaticBooleanContext extends Pick<ReachServices, "fail"> {}
 
 /** A value an option needs static that is not, by its `label`. */
 export const STATIC_NUMBER_REFUSAL = (label: string): string =>

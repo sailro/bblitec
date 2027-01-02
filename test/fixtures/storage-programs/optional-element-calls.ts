@@ -73,3 +73,8 @@ class Counter {
 const counter = (full: boolean): Counter | undefined =>
     full ? new Counter() : undefined;
 console.log(counter(true)?.calls[0]!(6), counter(false)?.calls[0]!(7));
+
+// A list read past the elements its literal gives calls none of them.
+const only: ((n: number) => string)[] = [(n) => `only ${n}`];
+const absent = only[2];
+console.log(only[0]?.(1), only[1]?.(2), absent?.(3));

@@ -415,6 +415,8 @@ test("native weighted source bodies match Float32 stores, masks, bone overrides 
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <bblite/units/gltf_animation.hpp>
+using bbl::gltf_detail::weighted_mask_name_index;
 using Json = nlohmann::json;
 struct Sampler { std::vector<float> input, output; double interpolation = 0; };
 struct Channel { double nodeIdx, samplerIdx, path; };

@@ -11,7 +11,7 @@ import {
 } from "./pinned-body-lowerer.js";
 import { type PinnedBinding } from "./pinned-numeric-lowerer.js";
 import { pinnedRecordLiteral } from "./pinned-record-literal.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../compiler/syntax.js";
 
 const helpers = [
     ["texture", "Texture", "ComputeTextureResource", "resource"],
@@ -117,13 +117,8 @@ function resolverScope(
             return undefined;
         },
         statement(node, lowerer, indent) {
-            if (
-                !ts.isVariableStatement(node) ||
-                node.declarationList.declarations.length !== 1
-            )
-                return undefined;
-            const decl = node.declarationList.declarations[0]!;
-            if (!ts.isIdentifier(decl.name) || !decl.initializer)
+            const decl = soleDeclaration(node);
+            if (!decl || !ts.isIdentifier(decl.name) || !decl.initializer)
                 return undefined;
             const name = decl.name.text;
             if (name === local) {
@@ -201,11 +196,8 @@ function registrySource(context: LoweringContext): string {
                     return undefined;
                 },
                 statement(node, lowerer, indent) {
-                    if (
-                        ts.isVariableStatement(node) &&
-                        node.declarationList.declarations.length === 1
-                    ) {
-                        const decl = node.declarationList.declarations[0]!;
+                    const decl = soleDeclaration(node);
+                    if (decl) {
                         if (sameSource(decl.name, "resolvers")) {
                             context.assertExpressionShape(
                                 decl.initializer!,

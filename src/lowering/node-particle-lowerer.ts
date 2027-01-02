@@ -21,7 +21,6 @@ import {
     pinnedDefaultNumber,
     pinnedDefaultVec2,
 } from "./pinned-material-defaults.js";
-import { sprite2DLayerDefaults } from "./pinned-factory-defaults.js";
 import { pixelsTextureOptionsCpp } from "../pinned-address-modes.js";
 import type { NodeParticleSystemBake } from "../pinned-node-particle.js";
 import {
@@ -32,7 +31,6 @@ import {
     NodeParticleLiveLowerer,
 } from "./node-particle-live-lowerer.js";
 import type { CompileAsset, PixelsTextureSource } from "../compiler/types.js";
-import { recordAt } from "../compiler/record-access.js";
 import {
     particleBillboardPresentation,
     particleBillboardSync,
@@ -41,6 +39,10 @@ import {
     particleRenderColumnsCpp,
     particleSpriteSync,
 } from "./particle-sprite-sync.js";
+import {
+    particleOpsDeclaration,
+    particleSprite2DRegistration,
+} from "./node-particle-sprite-2d.js";
 
 const billboardModule = "src/particle/particle-billboard.ts";
 const blendModule = "src/particle/particle-blend.ts";
@@ -111,6 +113,8 @@ export interface NodeParticleSprite2DEmit extends NodeParticleRegistrationEmit {
     exact: boolean;
     /** Frozen simulation whose shared sprite-sheet cells remain live. */
     retainFrozen?: true;
+    /** Scene code reaches the binding's bridges. */
+    bridges?: true;
     /**
      * `options.autoStart ?? true`: whether the registrar starts each
      * system. The frozen registrar replays it in the driver; the live one
@@ -225,16 +229,6 @@ export class NodeParticleLowerer {
     }
 
     /**
-     * `createParticleBlend`, as the C++ the five-arm mapping is.
-     *
-     * This is the second mapping in the family and the exact one: the plain
-     * builder's `blendForMode` names three public descriptors, while the
-     * enabler resolves a private descriptor per mode -- including the two
-     * Babylon.js modes the plain path degrades to Add. Both are read from
-     * their own declarations rather than tabulated here, so a factor the pin
-     * edits changes what we emit and a sixth arm refuses.
-     */
-    /**
      * How many render passes each serialized blend mode draws, read off the
      * pin's own arms.
      *
@@ -293,6 +287,16 @@ export class NodeParticleLowerer {
         };
     }
 
+    /**
+     * `createParticleBlend`, as the C++ the five-arm mapping is.
+     *
+     * This is the second mapping in the family and the exact one: the plain
+     * builder's `blendForMode` names three public descriptors, while the
+     * enabler resolves a private descriptor per mode -- including the two
+     * Babylon.js modes the plain path degrades to Add. Both are read from
+     * their own declarations rather than tabulated here, so a factor the pin
+     * edits changes what we emit and a sixth arm refuses.
+     */
     private particleBlendCpp(): string {
         const { file, declaration, arms } = this.createBlendArms();
         const factory = this.context.functionDeclaration(
@@ -533,76 +537,6 @@ export class NodeParticleLowerer {
     }
 
     /**
-     * `createParticleSprite2DBridge`'s own rules: the atlas it grids, and
-     * the layer it makes.
-     *
-     * The mirror of `assertBillboardRules`, and needed for the same reason:
-     * the bridge has its OWN cell rule and its OWN layer options, so a port
-     * that reused the billboard's answers would keep agreeing only while the
-     * two pinned expressions happened to match. Returns the depth and pivot
-     * the bridge's own layer literal names, which the generated registrar
-     * emits rather than restating.
-     */
-    private sprite2dBridgeRules(): {
-        depth: string;
-        pivot: readonly [number, number];
-    } {
-        const { declaration } = this.context.functionDeclaration(
-            sprite2dModule,
-            "createParticleSprite2DBridge",
-        );
-        this.assertSprite2dDefaults(declaration);
-        const call = (name: string): ts.CallExpression =>
-            this.context.callExpression(declaration, name);
-        const atlasOptions = call("createGridSpriteAtlas").arguments[1];
-        if (!atlasOptions || !ts.isObjectLiteralExpression(atlasOptions)) {
-            this.context.contractError(
-                declaration,
-                "The pure-2D bridge's atlas options changed.",
-            );
-        }
-        // The same cell rule the billboard bridge states, which is what lets
-        // one baked cell size serve both.
-        this.assertAtlasCellRule(atlasOptions, "pure-2D bridge atlas");
-        const layerOptions = call("createSprite2DLayer").arguments[1];
-        if (!layerOptions || !ts.isObjectLiteralExpression(layerOptions)) {
-            this.context.contractError(
-                declaration,
-                "The pure-2D bridge's layer options changed.",
-            );
-        }
-        this.context.assertExpressionShape(
-            this.context.propertyInitializer(layerOptions, "capacity"),
-            "system.buffer.capacity",
-            "pure-2D bridge layer capacity",
-        );
-        const file = declaration.getSourceFile();
-        const depth = this.context.stringValue(
-            this.context.propertyInitializer(layerOptions, "depth"),
-            file,
-        );
-        const pivot = this.context.unwrapExpression(
-            this.context.propertyInitializer(layerOptions, "pivot"),
-        );
-        if (
-            !ts.isArrayLiteralExpression(pivot) ||
-            pivot.elements.length !== 2
-        ) {
-            this.context.contractError(
-                pivot,
-                "The pure-2D bridge's layer pivot changed.",
-            );
-        }
-        return {
-            depth,
-            pivot: [
-                this.context.numericValue(pivot.elements[0]!, file),
-                this.context.numericValue(pivot.elements[1]!, file),
-            ],
-        };
-    }
-
-    /**
      * The pure-2D bridge's mapping defaults, asserted against the table
      * the intrinsic resolves them from (`pinned-material-defaults.ts`).
      *
@@ -612,7 +546,11 @@ export class NodeParticleLowerer {
      * table entry, which makes the intrinsic's resolved value and the
      * pin's own fallback one number with one guard.
      */
-    private assertSprite2dDefaults(declaration: ts.FunctionDeclaration): void {
+    private assertSprite2dDefaults(): void {
+        const { declaration } = this.context.functionDeclaration(
+            sprite2dModule,
+            "createParticleSprite2DBridge",
+        );
         this.context.assertExpressionShape(
             this.context.variableInitializer(declaration, "pixelsPerUnit"),
             `options.pixelsPerUnit ?? ${pinnedDefaultNumber(
@@ -684,47 +622,6 @@ export class NodeParticleLowerer {
         return this.context.pinnedString(
             sprite2dBlendModule,
             "MULTIPLY_FRAGMENT_WGSL",
-        );
-    }
-
-    /**
-     * The exact bridge's own rules: which descriptor replaces the layer's,
-     * and that a two-pass mode adds a second layer over the SAME atlas
-     * rather than a second system.
-     */
-    private assertSprite2dExactRules(): void {
-        const { declaration } = this.context.functionDeclaration(
-            sprite2dBlendModule,
-            "createParticleSprite2DBridgeWithBlendModes",
-        );
-        this.context.assertExpressionShape(
-            this.context.variableInitializer(declaration, "blendMode"),
-            "createParticleBlend(system.blendMode)",
-            "exact pure-2D bridge blend",
-        );
-        for (const name of [
-            "setLayerBlendMode",
-            "attachMultiplyShader",
-            "createAdditionalPass",
-        ]) {
-            if (!this.context.hasCall(declaration, name)) {
-                this.context.contractError(
-                    declaration,
-                    `The exact pure-2D bridge no longer calls '${name}'.`,
-                );
-            }
-        }
-        const additional = this.context.functionDeclaration(
-            sprite2dBlendModule,
-            "createAdditionalPass",
-        );
-        this.context.assertExpressionShape(
-            this.context.callExpression(
-                additional.declaration,
-                "createSprite2DLayer",
-            ).arguments[0]!,
-            "source.atlas",
-            "exact pure-2D second pass atlas",
         );
     }
 
@@ -826,12 +723,10 @@ export class NodeParticleLowerer {
             );
         }
         // The exact blend table is reached by either half: the billboard
-        // enabler, or a pure-2D binding. EVERY pure-2D registrar references
-        // it, because the emitted body carries both arms of its own
-        // `bridge.exact ? …` fork, so the table's presence follows the
-        // registrar rather than the binding's mode.
+        // enabler, or an exact pure-2D binding.
         const exact =
-            systems.some((entry) => entry.exactBlend) || sprite2d.length > 0;
+            systems.some((entry) => entry.exactBlend) ||
+            sprite2d.some((binding) => binding.exact);
         const registered = registrations.length > 0;
         if (exact) {
             this.assertParticleBlendRegistrar();
@@ -839,32 +734,18 @@ export class NodeParticleLowerer {
         if (registered) {
             this.assertRegistrationRules();
         }
-        const sprite2dLayer =
-            sprite2d.length > 0 ? this.sprite2dBridgeRules() : undefined;
-        if (sprite2d.some((binding) => binding.exact)) {
-            this.assertSprite2dExactRules();
+        if (sprite2d.length > 0) {
+            this.assertSprite2dDefaults();
         }
-        // The live half: every system a live binding walks is lowered from
-        // its graph, and the registrar for such a binding is the pin's own
-        // per-frame animate-and-sync rather than a one-time fill.
+        // The live half: every system a binding animates is lowered from its
+        // graph, and simulated by the pin's own per-frame animate-and-sync
+        // rather than filled once.
         const liveSystems = systems.filter((entry) => entry.live);
-        const liveRequests = new Set<number>();
-        sprite2d.forEach((binding, request) => {
-            const walked = binding.systems.map(nodeParticleKey);
-            const live = walked.filter((key) =>
-                liveSystems.some(
-                    (entry) => nodeParticleKey(entry.bake) === key,
-                ),
-            );
-            if (live.length === 0) return;
-            if (live.length !== walked.length) {
-                throw new Error(
-                    "A pure-2D node-particle binding walks both live and " +
-                        `frozen systems; the registrar takes one kind.${refusalSite}`,
-                );
-            }
-            liveRequests.add(request);
-        });
+        const simulated = new Set(
+            liveSystems
+                .map((entry) => nodeParticleKey(entry.bake))
+                .filter((key) => hooked.has(key)),
+        );
         const liveLowerer = new NodeParticleLiveLowerer(this.context);
         const nativeSystems = systems.filter(
             (entry) => entry.live || entry.continuation,
@@ -884,14 +765,10 @@ export class NodeParticleLowerer {
             nativeSystems.length > 0
                 ? `${liveLowerer.sharedSource()}\n${[...lowered.values()].map((system) => system.source).join("\n\n")}`
                 : "";
-        const live =
-            liveRequests.size > 0
-                ? this.liveSectionCpp(lowered, sprite2d, liveRequests)
-                : undefined;
         const providers = liveSystems.filter((entry) => entry.live!.provider);
         const native =
             providers.length > 0
-                ? this.nativeSectionCpp(providers, lowered, registrations)
+                ? this.nativeSectionCpp(providers, lowered)
                 : undefined;
         const retained = sprite2d.some((binding) => binding.retainFrozen);
         const frozen =
@@ -899,7 +776,26 @@ export class NodeParticleLowerer {
             systems.some((entry) => entry.bake.bufferColumns !== undefined)
                 ? this.frozenSectionCpp(systems, sprite2d, lowered)
                 : undefined;
-        if (retained) this.assertLiveRules();
+        const live =
+            simulated.size > 0
+                ? liveSimulationsCpp(lowered, sprite2d, simulated)
+                : undefined;
+        const registration =
+            sprite2d.length > 0
+                ? particleSprite2DRegistration(
+                      this.context,
+                      sprite2d.map((binding) => ({
+                          ...binding,
+                          retained: !!binding.retainFrozen,
+                          systems: binding.systems.map((entry) => ({
+                              ...entry,
+                              ...(simulated.has(nodeParticleKey(entry))
+                                  ? { simulation: simulationSymbol(entry) }
+                                  : {}),
+                          })),
+                      })),
+                  )
+                : undefined;
         const billboard = systems.some(usesBillboard);
         const provenance = this.context.provenance(
             billboardModule,
@@ -913,72 +809,17 @@ export class NodeParticleLowerer {
 
 // ${provenance}
 #include <bblite/runtime.hpp>
+#include <bblite/units/node_particles_api.hpp>
 ${frozen || native ? "#include <bblite/js_data.hpp>\n" : ""}\
 
 namespace bbl::upstream {
 
-${
-    !billboard
-        ? ""
-        : `/**
- * The billboard createParticleBillboard builds for one frozen node-particle
- * system: the pin's grid atlas over the texture the graph loaded, at the
- * buffer's capacity, on the blend its mode selects.
- */
-BillboardSystemHandle create_node_particle_billboard(
-    Engine& engine,
-    int set_index,
-    int system_index);
-
-/**
- * syncParticleBillboard over the baked buffer: one
- * addBillboardSpriteIndex per live particle, in buffer order.
- */
-void sync_node_particle_billboard(
-    Engine& engine,
-    int set_index,
-    int system_index,
-    BillboardSystemHandle billboard);`
-}
-${
-    !registered
-        ? ""
-        : `
-/**
- * registerNodeParticleSet over a set the scene froze: one billboard per
- * system, in \`set.systems\` order, each synced once and added to the scene.
- *
- * The pin's per-frame callback animates and re-synchronizes, and both are
- * the identity here: generation measured a further step against the baked
- * state and refused the registration when anything moved.
- */
-void register_node_particle_set(
-    Engine& engine,
-    Scene& scene,
-    int request);
-`
-}
-${
-    sprite2d.length === 0
-        ? ""
-        : `
-/**
- * registerNodeParticleSet2D over a set the scene froze: one bridge-owned
- * Sprite2D layer per system, packed from the baked columns and attached to
- * the renderer in the pin's own order. The exact binding adds the Multiply
- * fragment and, for mode 4, the second Add layer over the same atlas.
- */
-void register_node_particle_set_2d(
-    Engine& engine,
-    SpriteRendererHandle renderer,
-    int request, std::optional<std::array<double, 2>> origin = {});
-`
-}${live?.header ?? ""}${native?.header ?? ""}${frozen?.header ?? ""}
 }  // namespace bbl::upstream
 `,
             source: `// ${provenance}
 #include <bblite/pal.hpp>
 #include <bblite/pal_image.hpp>
+#include <bblite/units/node_particles.hpp>
 ${
     billboard
         ? `#include <bblite/upstream/billboard_system.hpp>
@@ -996,15 +837,17 @@ ${
 #include <optional>
 #include <span>
 ${frozen ? "#include <string_view>\n" : ""}\
+${(registration?.includes ?? []).map((path) => `#include <${path}>\n`).join("")}\
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
 namespace bbl::upstream {
+using namespace node_particles_detail;
 namespace {
 
 ${particleRenderColumnsDeclaration()}
-
+${sprite2d.length > 0 || frozen ? `\n${particleOpsDeclaration}\n` : ""}
 ${billboard ? `${particleBillboardPresentation(this.context)}\n\n${particleBillboardSync(this.context)}` : ""}
 
 ${sprite2d.length > 0 ? particleSpriteSync(this.context) : ""}
@@ -1019,6 +862,8 @@ struct BakedSystem {
     // reading the mode differently.
     bool exact_blend{};
     const char* texture_asset{};
+    double texture_width{};
+    double texture_height{};
     // createParticleBillboard's own cell rule, resolved: the sprite sheet's
     // cell size, or the texture's own.
     double cell_width_px{};
@@ -1130,14 +975,6 @@ ${
     !registered
         ? ""
         : `
-/** Which systems one registerNodeParticleSet call walked, as it walked them. */
-struct RegisteredSystem {
-    int request;
-    int set_index;
-    int system_index;
-    bool auto_start;
-};
-
 const RegisteredSystem registered_systems[] = {
 ${registrations
     .flatMap((binding, request) =>
@@ -1148,47 +985,6 @@ ${registrations
     )
     .join("\n")}
 };
-`
-}
-${
-    sprite2d.length === 0
-        ? ""
-        : `
-/** One pure-2D binding's mapping, per system it walks. */
-struct Sprite2DBridge {
-    int request;
-    int set_index;
-    int system_index;
-    bool exact;
-    bool auto_start;
-    double pixels_per_unit;
-    double origin_x;
-    double origin_y;
-    double y_sign;
-    float opacity;
-    bool has_opacity;
-    bool visible;
-    bool has_visible;
-    float order;
-    bool has_order;
-};
-
-const Sprite2DBridge sprite_2d_bridges[] = {
-${sprite2d
-    .flatMap((binding, request) =>
-        binding.systems.map((entry) =>
-            sprite2dBridgeRowCpp(binding, request, entry),
-        ),
-    )
-    .join("\n")}
-};
-Sprite2DBridge bridge_with_origin(Sprite2DBridge bridge, std::optional<std::array<double, 2>> origin) {
-    if (origin) {
-        bridge.origin_x = (*origin)[0];
-        bridge.origin_y = (*origin)[1];
-    }
-    return bridge;
-}
 `
 }
 const BakedSystem& baked(int set_index, int system_index) {
@@ -1203,7 +999,8 @@ const BakedSystem& baked(int set_index, int system_index) {
 }
 
 /**
- * The atlas createParticleBillboard grids, for one system.
+ * createGridSpriteAtlas over one system's texture, at the cells its bridge
+ * names.
  *
  * The pin is handed the Texture2D itself, so which loader produced it
  * decides the sampler and the mip chain; this dispatch is that fork, one arm
@@ -1211,86 +1008,49 @@ const BakedSystem& baked(int set_index, int system_index) {
  */
 SpriteAtlasHandle particle_atlas(
     Engine& engine,
-    int set_index,
-    int system_index) {
-    const BakedSystem& system = baked(set_index, system_index);
-${
-    frozen
-        ? `    const FrozenSystem* retained = frozen_system(set_index, system_index);
-    const double cell_width = retained && retained->has_sheet
-        ? (retained->cell_width > 0 ? retained->cell_width : retained->texture_width)
-        : system.cell_width_px;
-    const double cell_height = retained && retained->has_sheet
-        ? (retained->cell_height > 0 ? retained->cell_height : retained->texture_height)
-        : system.cell_height_px;
-`
-        : ""
-}\
+    const BakedSystem& system,
+    double cell_width,
+    double cell_height) {
 ${systems
     .filter((entry) => entry.texturePixels)
     .map(
-        (entry) => `    if (set_index == ${entry.bake.set} &&
-        system_index == ${entry.bake.system}) {
+        (entry) => `    if (system.set_index == ${entry.bake.set} &&
+        system.system_index == ${entry.bake.system}) {
         return grid_atlas_from_pixels(
             engine,
             ${pixelsTextureCpp(entry.texturePixels!)},
-            ${frozen ? "cell_width" : "system.cell_width_px"},
-            ${frozen ? "cell_height" : "system.cell_height_px"});
+            cell_width,
+            cell_height);
     }`,
     )
     .join("\n")}
     return load_particle_atlas(
         engine,
         asset_path(system.texture_asset),
-        ${frozen ? "cell_width" : "system.cell_width_px"},
-        ${frozen ? "cell_height" : "system.cell_height_px"});
+        cell_width,
+        cell_height);
 }
 
 ${
-    sprite2d.length === 0
-        ? ""
-        : `
-/**
- * The layer options a bridge builds its layer with. The bridge owns
- * capacity, depth, blend and pivot; only the presentation fields come from
- * the caller, and an unnamed one takes createSprite2DLayer's own default,
- * as does the layer depth the bridge leaves out. Modes 3 and 4 draw the
- * pin's own Multiply fragment on the primary layer; mode 4's second layer
- * keeps the stock one.
- */
-Sprite2DLayerOptions bridge_layer_options(
-    const Sprite2DBridge& bridge,
-    const BakedSystem& system) {
-    const SpriteBlendDescriptor blend = bridge.exact
-        ? create_particle_blend(system.blend_mode)
-        : sprite_2d_blend_for_mode(system.blend_mode);
-    return Sprite2DLayerOptions{
-        .capacity = static_cast<double>(system.capacity),
-        .blend_mode = blend,
-        .opacity = bridge.has_opacity ? bridge.opacity : ${floatLiteral(sprite2DLayerDefaults().opacity)},
-        .visible = bridge.has_visible ? bridge.visible : ${String(sprite2DLayerDefaults().visible)},
-        .order = bridge.has_order ? bridge.order : ${floatLiteral(sprite2DLayerDefaults().order)},
-        .depth_mode = Sprite2DDepthMode::${sprite2dDepthMode(sprite2dLayer!.depth)},
-        .layer_z = ${doubleLiteral(sprite2DLayerDefaults().layerZ)},
-        .pivot = Vec2d{${doubleLiteral(sprite2dLayer!.pivot[0])}, ${doubleLiteral(sprite2dLayer!.pivot[1])}},
-        .custom_shader = blend.particle_passes >= 1,
-        .custom_textures = {},
-        .custom_texture_names = {},
-    };
-}
-
-void write_bridge_sprites(
-    Engine& engine, Sprite2DLayerHandle handle,
-    const Sprite2DBridge& bridge, const BakedSystem& system) {
-    Sprite2DLayerRecord& layer = ${recordAt("engine.sprite_layers", "handle")};
-    const SpriteAtlasRecord& atlas = ${recordAt("engine.sprite_atlases", "layer.atlas")};
-    sync_particle_sprite_2d_bridge(layer, atlas, bridge.pixels_per_unit,
-        {bridge.origin_x, bridge.origin_y}, bridge.y_sign < 0,
-        static_cast<double>(system.particle_count), system.render_columns, system.cells, system.has_cells);
-}
-
+    billboard
+        ? `
+/** createParticleBillboard's atlas: a frozen system's retained sheet, or the baked cells. */
+SpriteAtlasHandle billboard_atlas(Engine& engine, const BakedSystem& system) {
+${
+    frozen
+        ? `    const FrozenSystem* retained = frozen_system(system.set_index, system.system_index);
+    if (retained && retained->has_sheet)
+        return particle_atlas(engine, system,
+            retained->cell_width > 0 ? retained->cell_width : system.texture_width,
+            retained->cell_height > 0 ? retained->cell_height : system.texture_height);
 `
-}${simulation}${live?.anonymous ?? ""}${native?.anonymous ?? ""}${frozen?.registrar ?? ""}
+        : ""
+}\
+    return particle_atlas(engine, system, system.cell_width_px, system.cell_height_px);
+}
+`
+        : ""
+}${simulation}${live ?? ""}${native?.anonymous ?? ""}
 }  // namespace
 
 ${
@@ -1302,7 +1062,7 @@ ${
     int system_index) {
     const BakedSystem& system = baked(set_index, system_index);
     const SpriteAtlasHandle atlas =
-        particle_atlas(engine, set_index, system_index);
+        billboard_atlas(engine, system);
     // The plain builder maps three modes and degrades the rest to Add; the
     // enabler resolves all five exactly. Which one this system took is the
     // set's own answer, recorded at its build.
@@ -1374,78 +1134,9 @@ void sync_node_particle_billboard(
         system.render_columns, system.cells, system.has_cells);
 }`
 }
-${
-    !registered || native
-        ? ""
-        : `
-void register_node_particle_set(
-    Engine& engine,
-    Scene& scene,
-    int request) {
-    for (const RegisteredSystem& entry : registered_systems) {
-        if (entry.request != request) continue;
-        const BillboardSystemHandle billboard =
-            create_node_particle_billboard(
-                engine, entry.set_index, entry.system_index);
-        sync_node_particle_billboard(
-            engine, entry.set_index, entry.system_index, billboard);
-        add_billboard_system(scene, billboard);
-    }
-}
-`
-}${
-                sprite2d.length === 0
-                    ? ""
-                    : `
-void register_node_particle_set_2d(
-    Engine& engine,
-    SpriteRendererHandle renderer,
-    int request, std::optional<std::array<double, 2>> origin) {
-    if (origin && (!std::isfinite((*origin)[0]) || !std::isfinite((*origin)[1])))
-        throw std::runtime_error("Particle origin must be finite.");${
-            retained
-                ? `
-    if (retained_frozen_request[request]) {
-        register_retained_frozen_node_particle_set_2d(engine, renderer, request, origin);
-        return;
-    }`
-                : ""
-        }${
-            live
-                ? `
-    if (live_request[request]) {
-        register_live_node_particle_set_2d(engine, renderer, request, origin);
-        return;
-    }`
-                : ""
-        }
-    for (const Sprite2DBridge& row : sprite_2d_bridges) {
-        if (row.request != request) continue;
-        const Sprite2DBridge bridge = bridge_with_origin(row, origin);
-        const BakedSystem& system =
-            baked(bridge.set_index, bridge.system_index);
-        const SpriteAtlasHandle atlas =
-            particle_atlas(engine, bridge.set_index, bridge.system_index);
-        const Sprite2DLayerOptions options =
-            bridge_layer_options(bridge, system);
-        const Sprite2DLayerHandle layer =
-            create_sprite_2d_layer(engine, atlas, options);
-        write_bridge_sprites(engine, layer, bridge, system);
-        add_sprite_renderer_layer(engine, renderer, layer);
-        if (options.blend_mode.particle_passes != 2) continue;
-        Sprite2DLayerOptions add = options;
-        add.blend_mode = create_particle_blend(2);
-        add.custom_shader = false;
-        const Sprite2DLayerHandle second =
-            create_sprite_2d_layer(engine, atlas, add);
-        write_bridge_sprites(engine, second, bridge, system);
-        add_sprite_renderer_layer(engine, renderer, second);
-    }
-}
-`
-            }${live?.publicFunctions ?? ""}${native?.publicFunctions ?? ""}${frozen?.publicFunctions ?? ""}
+${registered ? sceneRegistrarCpp(native?.frameMs) : ""}${native?.publicFunctions ?? ""}${frozen?.publicFunctions ?? ""}
 }  // namespace bbl::upstream
-`,
+${registration?.source ?? ""}`,
         };
     }
 
@@ -1455,9 +1146,7 @@ void register_node_particle_set_2d(
         bindings: readonly NodeParticleSprite2DEmit[],
         lowered: ReadonlyMap<string, LoweredLiveSystem>,
     ): {
-        header: string;
         state: string;
-        registrar: string;
         publicFunctions: string;
     } {
         const retainedKeys = expandedSystems(
@@ -1468,29 +1157,6 @@ void register_node_particle_set_2d(
                 entry.bake.bufferColumns !== undefined ||
                 retainedKeys.has(nodeParticleKey(entry.bake)),
         );
-        if (bindings.some((binding) => binding.retainFrozen && binding.exact)) {
-            const copy = this.context.functionDeclaration(
-                sprite2dBlendModule,
-                "copyLogicalState",
-            ).declaration;
-            for (const field of [
-                "opacity",
-                "visible",
-                "order",
-                "view.positionPx[0]",
-                "view.positionPx[1]",
-                "view.zoom",
-                "view.rotation",
-                "pivot[0]",
-                "pivot[1]",
-            ]) {
-                this.context.expectShapeCount(
-                    copy,
-                    `target.${field} = source.${field}`,
-                    "exact bridge presentation copy",
-                );
-            }
-        }
         const number = (value: number): string =>
             Object.is(value, -0) ? "-0.0" : doubleLiteral(value);
         const tables: string[] = [];
@@ -1500,7 +1166,6 @@ void register_node_particle_set_2d(
                 "double",
                 values,
                 number,
-                undefined,
                 "span",
             );
             tables.push(...declaration.lines);
@@ -1522,32 +1187,15 @@ void register_node_particle_set_2d(
                     "};",
                 );
             }
-            return `    {${bake.set}, ${bake.system}, ${bake.texture!.width}, ${bake.texture!.height},
+            return `    {${bake.set}, ${bake.system},
         ${columns.length > 0 ? `std::span<const FrozenColumn>(${prefix}_columns)` : "std::span<const FrozenColumn>{}"}, false, 0, 0, {}, ${continuation ? `&runtime_${bake.set}_${bake.system}` : "nullptr"}},`;
         });
         return {
-            header: `
-void set_frozen_node_particle_sheet(
-    int set, int system, double width, double height, bbl::js::I32Array cells);
-double node_particle_frozen_capacity(int set, int system);
-double node_particle_frozen_alive(int set, int system);
-bbl::js::Nullable<double> node_particle_frozen_column(
-    int set, int system, const char* column, double index);
-void write_node_particle_column(int set, int system, const char* column, double index, double value);
-`,
             state: `
-struct FrozenColumn {
-    std::string_view name;
-    std::span<const double> values;
-};
-
 struct FrozenRuntime {
-    double (*alive)();
+    ParticleOps simulation;
     double (*read)(std::string_view, std::size_t);
     void (*write)(std::string_view, std::size_t, double);
-    void (*animate)(double);
-    void (*start)();
-    ParticleRenderColumns (*render_columns)();
 };
 ${continuations
     .map((entry) => {
@@ -1561,15 +1209,13 @@ void start();
 ParticleRenderColumns render_columns();
 }
 const FrozenRuntime runtime_${entry.bake.set}_${entry.bake.system}{
-    &${ns}::alive, &${ns}::read_column, &${ns}::write_column, &${ns}::animate, &${ns}::start, &${ns}::render_columns};`;
+    {&${ns}::alive, &${ns}::animate, &${ns}::start, &${ns}::render_columns}, &${ns}::read_column, &${ns}::write_column};`;
     })
     .join("\n")}
 
 struct FrozenSystem {
     int set{};
     int system{};
-    double texture_width{};
-    double texture_height{};
     std::span<const FrozenColumn> columns;
     bool has_sheet = false;
     double cell_width = 0;
@@ -1593,90 +1239,6 @@ FrozenSystem* frozen_system(int set, int system) {
     return nullptr;
 }
 `,
-            registrar:
-                retainedKeys.size === 0
-                    ? ""
-                    : `
-constexpr bool retained_frozen_request[] = {${bindings.map((binding) => !!binding.retainFrozen).join(", ")}};
-
-void assert_frozen_bridge_ownership(const Sprite2DLayerRecord& layer) {
-    if (layer.next_sprite_id != 1u) {
-        throw std::runtime_error("A particle bridge-owned layer cannot use the Sprite2D Handle API.");
-    }
-}
-
-void sync_frozen_bridge(Engine& engine, Sprite2DLayerHandle handle,
-    const Sprite2DBridge& bridge, const BakedSystem& system, const FrozenSystem& state) {
-    Sprite2DLayerRecord& layer = ${recordAt("engine.sprite_layers", "handle")};
-    const SpriteAtlasRecord& atlas = ${recordAt("engine.sprite_atlases", "layer.atlas")};
-    const double alive = state.runtime ? state.runtime->alive() : static_cast<double>(system.particle_count);
-    const ParticleRenderColumns columns = state.runtime ? state.runtime->render_columns() : system.render_columns;
-    if (state.has_sheet)
-        sync_particle_sprite_2d_bridge(layer, atlas, bridge.pixels_per_unit,
-            {bridge.origin_x, bridge.origin_y}, bridge.y_sign < 0, alive, columns, state.cells, true);
-    else
-        sync_particle_sprite_2d_bridge(layer, atlas, bridge.pixels_per_unit,
-            {bridge.origin_x, bridge.origin_y}, bridge.y_sign < 0, alive, columns, system.cells, !system.cells.empty());
-}
-
-// Retained bridges sync shared sheet cells and any native continuation each frame.
-void register_retained_frozen_node_particle_set_2d(
-    Engine& engine, SpriteRendererHandle renderer, int request, std::optional<std::array<double, 2>> origin) {
-    struct Mapping {
-        Sprite2DBridge bridge;
-        const BakedSystem* system;
-        const FrozenSystem* state;
-        Sprite2DLayerHandle primary;
-        std::optional<Sprite2DLayerHandle> secondary;
-    };
-    std::vector<Mapping> mappings;
-    for (const Sprite2DBridge& row : sprite_2d_bridges) {
-        if (row.request != request) continue;
-        const Sprite2DBridge bridge = bridge_with_origin(row, origin);
-        const BakedSystem& system = baked(bridge.set_index, bridge.system_index);
-        const FrozenSystem& state = *frozen_system(bridge.set_index, bridge.system_index);
-        const SpriteAtlasHandle atlas = particle_atlas(engine, bridge.set_index, bridge.system_index);
-        Sprite2DLayerOptions options = bridge_layer_options(bridge, system);
-        const Sprite2DLayerHandle layer = create_sprite_2d_layer(engine, atlas, options);
-        sync_frozen_bridge(engine, layer, bridge, system, state);
-        Mapping mapping{bridge, &system, &state, layer, {}};
-        if (options.blend_mode.particle_passes == 2) {
-            options.blend_mode = create_particle_blend(2);
-            options.custom_shader = false;
-            const Sprite2DLayerHandle second = create_sprite_2d_layer(engine, atlas, options);
-            sync_frozen_bridge(engine, second, bridge, system, state);
-            mapping.secondary = second;
-        }
-        mappings.push_back(mapping);
-    }
-    for (const Mapping& mapping : mappings) {
-        add_sprite_renderer_layer(engine, renderer, mapping.primary);
-        if (mapping.secondary) add_sprite_renderer_layer(engine, renderer, *mapping.secondary);
-    }
-    for (const Mapping& mapping : mappings) {
-        if (mapping.state->runtime && mapping.bridge.auto_start) mapping.state->runtime->start();
-    }
-    sprite_renderer_before_update(engine, renderer,
-        [&engine, mappings = std::move(mappings)](double delta_ms) {
-            for (const Mapping& mapping : mappings) {
-                if (mapping.state->runtime) mapping.state->runtime->animate(delta_ms > 0 ? delta_ms / ${doubleLiteral(this.context.numericValue(this.context.moduleScopeConstant(this.context.sourceFile(sprite2dModule), "FRAME_MS")!, this.context.sourceFile(sprite2dModule)))} : 1);
-                if (mapping.secondary) assert_frozen_bridge_ownership(${recordAt("engine.sprite_layers", "*mapping.secondary")});
-                const Sprite2DBridge& bridge = mapping.bridge;
-                sync_frozen_bridge(engine, mapping.primary, bridge, *mapping.system, *mapping.state);
-                if (mapping.secondary) {
-                    const Sprite2DLayerRecord& source = ${recordAt("engine.sprite_layers", "mapping.primary")};
-                    Sprite2DLayerRecord& target = ${recordAt("engine.sprite_layers", "*mapping.secondary")};
-                    target.opacity = source.opacity;
-                    target.visible = source.visible;
-                    target.order = source.order;
-                    target.view = source.view;
-                    target.pivot = source.pivot;
-                    sync_frozen_bridge(engine, *mapping.secondary, bridge, *mapping.system, *mapping.state);
-                }
-            }
-        });
-}
-`,
             publicFunctions: `
 void set_frozen_node_particle_sheet(
     int set, int system, double width, double height, bbl::js::I32Array cells) {
@@ -1694,7 +1256,7 @@ double node_particle_frozen_capacity(int set, int system) {
 
 double node_particle_frozen_alive(int set, int system) {
     const FrozenSystem* state = frozen_system(set, system);
-    if (state && state->runtime) return state->runtime->alive();
+    if (state && state->runtime) return state->runtime->simulation.alive();
     return static_cast<double>(baked(set, system).particle_count);
 }
 
@@ -1729,8 +1291,11 @@ void write_node_particle_column(int set, int system, const char* column, double 
     private nativeSectionCpp(
         systems: readonly NodeParticleSystemEmit[],
         lowered: ReadonlyMap<string, LoweredLiveSystem>,
-        registrations: readonly NodeParticleRegistrationEmit[],
-    ): { header: string; anonymous: string; publicFunctions: string } {
+    ): {
+        anonymous: string;
+        publicFunctions: string;
+        frameMs: string;
+    } {
         const { file, declaration } = this.context.functionDeclaration(
             sceneModule,
             "registerNodeParticleSet",
@@ -1903,17 +1468,6 @@ void write_node_particle_column(int set, int system, const char* column, double 
             return `    {${entry.bake.set}, ${entry.bake.system}, &${ops}::init, &${ops}::start, &${ops}::stop, &${ops}::animate, &${ops}::scalar, &${ops}::alive, &${ops}::capacity, &${ops}::started, &${ops}::disposed, &${ops}::sync},`;
         });
         return {
-            header: `
-/** The provider wrapper samples immediately; each started frame samples again. */
-std::array<float, 16> sample_node_particle_emitter(const bbl::js::Callback<bbl::js::F32Array()>& provider);
-void initialize_native_node_particle_set(int set, const bbl::js::Callback<bbl::js::F32Array()>& provider, const std::array<float, 16>& snapshot);
-void start_native_node_particle_system(int set, int system);
-void stop_native_node_particle_system(int set, int system);
-void animate_native_node_particle_system(int set, int system, double ratio);
-void set_native_node_particle_scalar(int set, int system, const char* name, double value);
-double native_node_particle_alive(int set, int system);
-double native_node_particle_capacity(int set, int system);
-`,
             anonymous: `
 // Live particle sheets are outside the admitted live graph surface.
 template <typename State>
@@ -1950,20 +1504,6 @@ struct NativeParticleOps {
     }
 };
 
-struct NativeParticleSystem {
-    int set;
-    int system;
-    void (*init)(const bbl::js::Callback<bbl::js::F32Array()>&, const std::array<float, 16>&);
-    void (*start)();
-    void (*stop)();
-    void (*animate)(double);
-    void (*scalar)(const char*, double);
-    double (*alive)();
-    double (*capacity)();
-    bool (*started)();
-    bool (*disposed)();
-    void (*sync)(Engine&, BillboardSystemHandle);
-};
 const NativeParticleSystem native_particle_systems[] = {
 ${rows.join("\n")}
 };
@@ -1975,36 +1515,8 @@ const NativeParticleSystem& native_particle_system(int set, int system) {
     throw std::runtime_error("No native particle system for this index.");
 }
 `,
+            frameMs,
             publicFunctions: `
-${
-    registrations.length > 0
-        ? `
-void register_node_particle_set(Engine& engine, Scene& scene, int request) {
-    for (const RegisteredSystem& entry : registered_systems) {
-        if (entry.request != request) continue;
-        if (scene.state->disposed) return;
-        const auto& system = native_particle_system(entry.set_index, entry.system_index);
-        if (system.disposed()) continue;
-        const BillboardSystemHandle billboard = create_node_particle_billboard(engine, entry.set_index, entry.system_index);
-        add_billboard_system(scene, billboard);
-        if (scene.state->disposed) return;
-        if (entry.auto_start) system.start();
-        scene.before_render.push_back([&engine, billboard, system = &system](double delta_ms) {
-            if (!system->disposed()) {
-                const double ratio = delta_ms > 0 ? delta_ms / ${frameMs} : 1.0;
-                system->animate(ratio);
-            }
-            if (system->started() && !system->disposed()) {
-                system->sync(engine, billboard);
-            } else {
-                clear_billboard_sprites(engine, billboard);
-            }
-        });
-    }
-}
-`
-        : ""
-}
 std::array<float, 16> sample_node_particle_emitter(const bbl::js::Callback<bbl::js::F32Array()>& provider) {
     const auto provided = npe_sample_provider(provider);
     std::array<float, 16> snapshot{};
@@ -2029,257 +1541,6 @@ double native_node_particle_alive(int set, int system) { return native_particle_
 double native_node_particle_capacity(int set, int system) { return native_particle_system(set, system).capacity(); }
 `,
         };
-    }
-
-    /**
-     * The live half of the pure-2D registrar.
-     *
-     * Each live system's simulation is lowered by
-     * `NodeParticleLiveLowerer` into its own namespace; what this emits
-     * around it is `registerNodeParticleSet2D`'s own sequence -- build and
-     * sync every bridge, attach every layer, start every system, push one
-     * hook that animates and re-synchronizes each frame -- and the two
-     * accessors scene code reaches on a bridge: its `originPx`, which the
-     * demo moves per frame, and its system's live count. The sync is
-     * `syncParticleSprite2DBridge` over the simulated columns instead of a
-     * baked table: the same thirteen writes, saved sizes, count and dirty
-     * range emitted by the shared pinned Sprite2D sync.
-     */
-    private liveSectionCpp(
-        lowered: ReadonlyMap<string, LoweredLiveSystem>,
-        sprite2d: readonly NodeParticleSprite2DEmit[],
-        liveRequests: ReadonlySet<number>,
-    ): { header: string; anonymous: string; publicFunctions: string } {
-        this.assertLiveRules();
-        // One mapping row per bridge of a live binding, naming its row in
-        // the bridge table; both tables list the bindings' systems in the
-        // same nesting order, so the bridge row is the running count.
-        const rows: string[] = [];
-        let bridgeRow = 0;
-        sprite2d.forEach((binding, request) => {
-            binding.systems.forEach((entry, bridge) => {
-                if (liveRequests.has(request)) {
-                    const system = lowered.get(nodeParticleKey(entry));
-                    if (!system) {
-                        throw new Error(
-                            `No live lowering for node-particle system ${nodeParticleKey(entry)}.`,
-                        );
-                    }
-                    const ops = `LiveOps<${system.namespace}::state>`;
-                    rows.push(
-                        `    {&sprite_2d_bridges[${bridgeRow}], ${bridge}, ` +
-                            `${binding.autoStart}, ${binding.originPx[0]}, ` +
-                            `${binding.originPx[1]}, {}, &${ops}::animate, ` +
-                            `&${ops}::sync, &${ops}::start, &${ops}::alive},`,
-                    );
-                }
-                bridgeRow += 1;
-            });
-        });
-        const sprite2dFile = this.context.sourceFile(sprite2dModule);
-        const frameMs = doubleLiteral(
-            this.context.numericValue(
-                this.context.moduleScopeConstant(sprite2dFile, "FRAME_MS")!,
-                sprite2dFile,
-            ),
-        );
-        return {
-            header: `
-/**
- * \`bridge.originPx[axis] = value\` on a live pure-2D binding's bridge: the
- * mapping the per-frame sync reads, moved by scene code.
- */
-void set_node_particle_2d_origin(
-    int request,
-    int bridge,
-    int axis,
-    double value);
-
-/** \`bridge.system.buffer.alive\` on a live pure-2D binding's bridge. */
-double node_particle_2d_alive(int request, int bridge);
-`,
-            anonymous: `
-/**
- * One live bridge, as the pin's ParticleSprite2DBridge record keeps it: its
- * row in the bridge table for the fixed mapping, the origin as its own pair
- * because that is what a scene moves per frame, the layer once built, and
- * the four operations on the system it simulates.
- */
-struct LiveMapping {
-    const Sprite2DBridge* row;
-    int bridge;
-    bool auto_start;
-    double origin_x;
-    double origin_y;
-    Sprite2DLayerHandle layer;
-    void (*animate)(double ratio);
-    void (*sync)(Engine& engine, const LiveMapping& mapping);
-    void (*start)();
-    double (*alive)();
-};
-
-// registerNodeParticleSet2D's hook: \`deltaMs > 0 ? deltaMs / FRAME_MS : 1\`.
-constexpr double live_frame_ms = ${frameMs};
-
-template <typename State>
-void sync_live_bridge(Engine& engine, const LiveMapping& mapping, const State& state) {
-    Sprite2DLayerRecord& layer = ${recordAt("engine.sprite_layers", "mapping.layer")};
-    const SpriteAtlasRecord& atlas = ${recordAt("engine.sprite_atlases", "layer.atlas")};
-    sync_particle_sprite_2d_bridge(layer, atlas, mapping.row->pixels_per_unit,
-        {mapping.origin_x, mapping.origin_y}, mapping.row->y_sign < 0,
-        state.alive, ${particleRenderColumnsCpp("state")}, std::span<const std::int32_t>{}, false);
-}
-
-/**
- * The four operations of one lowered system over its own state; the
- * system's namespace supplies the functions through the state's type.
- */
-template <auto state>
-struct LiveOps {
-    static void animate(double ratio) { animate_particle_system(state(), ratio); }
-    static void sync(Engine& engine, const LiveMapping& mapping) {
-        sync_live_bridge(engine, mapping, state());
-    }
-    static void start() { start_particle_system(state()); }
-    static double alive() { return state().alive; }
-};
-
-LiveMapping live_mappings[] = {
-${rows.join("\n")}
-};
-
-// Which requests the live registrar owns; the frozen fill takes the rest.
-constexpr bool live_request[] = {${sprite2d
-                .map((_, request) => liveRequests.has(request))
-                .join(", ")}};
-
-LiveMapping& live_mapping(int request, int bridge) {
-    for (LiveMapping& mapping : live_mappings) {
-        if (mapping.row->request == request && mapping.bridge == bridge) {
-            return mapping;
-        }
-    }
-    throw std::runtime_error("No live pure-2D bridge for this binding.");
-}
-
-/**
- * registerNodeParticleSet2D over a live set, in the pin's own order: every
- * bridge built and synced, every layer attached, every system started when
- * autoStart holds, and one hook on the renderer that animates and
- * re-synchronizes each bridge with the frame's ratio.
- */
-void register_live_node_particle_set_2d(
-    Engine& engine,
-    SpriteRendererHandle renderer,
-    int request, std::optional<std::array<double, 2>> origin) {
-    for (LiveMapping& mapping : live_mappings) {
-        const Sprite2DBridge& row = *mapping.row;
-        if (row.request != request) continue;
-        if (origin) {
-            mapping.origin_x = (*origin)[0];
-            mapping.origin_y = (*origin)[1];
-        }
-        const BakedSystem& system = baked(row.set_index, row.system_index);
-        const Sprite2DLayerOptions options = bridge_layer_options(row, system);
-        if (options.blend_mode.particle_passes == 2) {
-            throw std::runtime_error(
-                "A live pure-2D binding does not draw the two-pass MultiplyAdd mode.");
-        }
-        mapping.layer = create_sprite_2d_layer(
-            engine,
-            particle_atlas(engine, row.set_index, row.system_index),
-            options);
-        mapping.sync(engine, mapping);
-    }
-    for (const LiveMapping& mapping : live_mappings) {
-        if (mapping.row->request != request) continue;
-        add_sprite_renderer_layer(engine, renderer, mapping.layer);
-    }
-    for (const LiveMapping& mapping : live_mappings) {
-        if (mapping.row->request == request && mapping.auto_start) {
-            mapping.start();
-        }
-    }
-    sprite_renderer_before_update(
-        engine,
-        renderer,
-        [&engine, request](double delta_ms) {
-            const double ratio = delta_ms > 0
-                ? delta_ms / live_frame_ms
-                : 1.0;
-            for (LiveMapping& mapping : live_mappings) {
-                if (mapping.row->request != request) continue;
-                mapping.animate(ratio);
-                mapping.sync(engine, mapping);
-            }
-        });
-}
-`,
-            publicFunctions: `
-void set_node_particle_2d_origin(
-    int request,
-    int bridge,
-    int axis,
-    double value) {
-    LiveMapping& mapping = live_mapping(request, bridge);
-    (axis == 0 ? mapping.origin_x : mapping.origin_y) = value;
-}
-
-double node_particle_2d_alive(int request, int bridge) {
-    return live_mapping(request, bridge).alive();
-}
-`,
-        };
-    }
-
-    /**
-     * What the live registrar restates of `registerNodeParticleSet2D`,
-     * asserted against the pin: the hook's ratio and its animate-then-sync
-     * body, the one sync before attachment, the attach, the start and the
-     * hook push.
-     */
-    private assertLiveRules(): void {
-        const registrar = this.context.functionDeclaration(
-            sprite2dModule,
-            "registerNodeParticleSet2D",
-        ).declaration;
-        this.context.assertExpressionShape(
-            this.context.variableInitializer(registrar, "ratio"),
-            "deltaMs > 0 ? deltaMs / FRAME_MS : 1",
-            "registerNodeParticleSet2D hook ratio",
-        );
-        const hook = this.context.variableInitializer(registrar, "hook");
-        this.context.expectShapeCount(
-            hook,
-            "animateParticleSystem(bridge.system, ratio)",
-            "registerNodeParticleSet2D hook animate",
-        );
-        this.context.expectShapeCount(
-            hook,
-            "syncParticleSprite2DBridge(bridge)",
-            "registerNodeParticleSet2D hook sync",
-        );
-        this.context.expectShapeCount(
-            registrar,
-            "syncParticleSprite2DBridge(bridge)",
-            "registerNodeParticleSet2D sync calls",
-            2,
-        );
-        this.context.expectShapeCount(
-            registrar,
-            "addSpriteRendererLayer(renderer, bridge.layer)",
-            "registerNodeParticleSet2D attach",
-        );
-        this.context.expectShapeCount(
-            registrar,
-            "startParticleSystem(bridge.system)",
-            "registerNodeParticleSet2D start",
-        );
-        this.context.expectShapeCount(
-            registrar,
-            "renderer._beforeUpdate.push(hook)",
-            "registerNodeParticleSet2D hook push",
-        );
     }
 
     /**
@@ -2358,9 +1619,13 @@ double node_particle_2d_alive(int request, int bridge) {
  * fails generation naming it -- the same rule the call site applies.
  */
 function pixelsTextureCpp(texture: PixelsTextureSource): string {
-    const options = pixelsTextureOptionsCpp(texture.options, (message) => {
-        throw new Error(message);
-    });
+    const options = pixelsTextureOptionsCpp(
+        texture.options,
+        (message) => {
+            throw new Error(message);
+        },
+        "createTexture2DFromPixels",
+    );
     return (
         "create_texture_2d_from_pixels(\n                engine," +
         `\n                asset_path(${texture.asset}),` +
@@ -2369,22 +1634,6 @@ function pixelsTextureCpp(texture: PixelsTextureSource): string {
         (options ? `,\n                ${options}` : "") +
         ")"
     );
-}
-
-/** A pinned Sprite2D `depth` string as the native layer's depth mode. */
-function sprite2dDepthMode(depth: string): string {
-    const modes: Readonly<Record<string, string>> = {
-        none: "none",
-        test: "test",
-        "test-write": "test_write",
-    };
-    const mode = modes[depth];
-    if (mode === undefined) {
-        throw new Error(
-            `The pure-2D bridge names Sprite2D depth '${depth}', which is not lowered.`,
-        );
-    }
-    return mode;
 }
 
 /** Preserve finite baked Float32 values through native source-width storage. */
@@ -2448,7 +1697,6 @@ function particleColumnsCpp(
                   "float",
                   values,
                   bakedFloatLiteral,
-                  undefined,
                   "span",
               );
               declarations.push(...declaration.lines);
@@ -2460,30 +1708,89 @@ function particleColumnsCpp(
         "std::int32_t",
         bake.frames ?? [],
         (value) => `${value}`,
-        undefined,
         "span",
     );
     return `\n${declarations.join("\n")}\nconst ParticleRenderColumns render_columns_${index}{${spans.join(", ")}};\n${cells.lines.join("\n")}\nconst auto sprite_cells_${index} = ${cells.expression};\n`;
 }
 
-/** One row of the pure-2D bridge table, per system a binding walks. */
-function sprite2dBridgeRowCpp(
-    binding: NodeParticleSprite2DEmit,
-    request: number,
-    entry: { set: number; system: number },
+/** The `ParticleOps` of one live system of a pure-2D binding. */
+function simulationSymbol(entry: { set: number; system: number }): string {
+    return `live_simulation_${entry.set}_${entry.system}`;
+}
+
+/**
+ * The live simulations the pure-2D bindings walk, each lowered by
+ * `NodeParticleLiveLowerer` into its own namespace.
+ */
+function liveSimulationsCpp(
+    lowered: ReadonlyMap<string, LoweredLiveSystem>,
+    sprite2d: readonly NodeParticleSprite2DEmit[],
+    simulated: ReadonlySet<string>,
 ): string {
-    const optional = (value: number | boolean | undefined, fallback: string) =>
-        value === undefined
-            ? `${fallback}, false`
-            : `${typeof value === "boolean" ? value : bakedFloatLiteral(value)}, true`;
-    return (
-        `    {${request}, ${entry.set}, ${entry.system}, ${binding.exact}, ${binding.autoStart ?? true}, ` +
-        `${binding.pixelsPerUnit}, ${binding.originPx[0]}, ` +
-        `${binding.originPx[1]}, ${binding.invertY ? -1 : 1}, ` +
-        `${optional(binding.opacity, "0.0f")}, ` +
-        `${optional(binding.visible, "false")}, ` +
-        `${optional(binding.order, "0.0f")}},`
+    const rows = new Map(
+        sprite2d
+            .flatMap((binding) => binding.systems)
+            .filter((entry) => simulated.has(nodeParticleKey(entry)))
+            .map((entry) => [
+                simulationSymbol(entry),
+                `live_simulation<${lowered.get(nodeParticleKey(entry))!.namespace}::state>`,
+            ]),
     );
+    return `
+/** One lowered system's operations, over the state its namespace's accessor owns. */
+template <auto state>
+constexpr ParticleOps live_simulation{
+    [] { return state().alive; },
+    [](double ratio) { animate_particle_system(state(), ratio); },
+    [] { start_particle_system(state()); },
+    [] { return ${particleRenderColumnsCpp("state()")}; }};
+${[...rows].map(([symbol, value]) => `constexpr const ParticleOps& ${symbol} = ${value};`).join("\n")}
+`;
+}
+
+/**
+ * `registerNodeParticleSet`, over the systems one call walked. A frozen
+ * system is synced once: its per-frame callback animates and syncs a state
+ * generation measured as still. `frameMs` is a simulated set's frame.
+ */
+function sceneRegistrarCpp(frameMs: string | undefined): string {
+    const simulated = frameMs !== undefined;
+    return `
+void register_node_particle_set(Engine& engine, Scene& scene, int request) {
+    for (const RegisteredSystem& entry : registered_systems) {
+        if (entry.request != request) continue;
+${
+    simulated
+        ? `        if (scene.state->disposed) return;
+        const auto& system = native_particle_system(entry.set_index, entry.system_index);
+        if (system.disposed()) continue;
+`
+        : ""
+}\
+        const BillboardSystemHandle billboard = create_node_particle_billboard(engine, entry.set_index, entry.system_index);
+${simulated ? "" : "        sync_node_particle_billboard(engine, entry.set_index, entry.system_index, billboard);\n"}\
+        add_billboard_system(scene, billboard);
+${
+    simulated
+        ? `        if (scene.state->disposed) return;
+        if (entry.auto_start) system.start();
+        scene.before_render.push_back([&engine, billboard, system = &system](double delta_ms) {
+            if (!system->disposed()) {
+                const double ratio = delta_ms > 0 ? delta_ms / ${frameMs} : 1.0;
+                system->animate(ratio);
+            }
+            if (system->started() && !system->disposed()) {
+                system->sync(engine, billboard);
+            } else {
+                clear_billboard_sprites(engine, billboard);
+            }
+        });
+`
+        : ""
+}\
+    }
+}
+`;
 }
 
 /** One row of the table `baked()` looks a (set, system) pair up in. */
@@ -2504,7 +1811,7 @@ function bakedSystemRowCpp(
     return (
         `    {${bake.set}, ${bake.system}, ${bake.capacity}, ` +
         `${bake.blendMode}, ${entry.exactBlend}, ` +
-        `${JSON.stringify(textureAsset)}, ` +
+        `${JSON.stringify(textureAsset)}, ${bake.texture!.width}, ${bake.texture!.height}, ` +
         `${cellWidth}, ${cellHeight}, ${bake.alive}, render_columns_${index}, sprite_cells_${index}, ${bake.frames !== null}, ` +
         `${doubleLiteral(group)}, ${doubleLiteral(creationOrder)}, ` +
         `Color4{${bakedFloatLiteral(mask[0])}, ${bakedFloatLiteral(mask[1])}, ${bakedFloatLiteral(mask[2])}, ${bakedFloatLiteral(mask[3])}}, ` +

@@ -1,4 +1,3 @@
-import ts from "typescript";
 import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import {
@@ -59,19 +58,11 @@ export function transparentOrderHeader(context: LoweringContext): string {
         },
     );
     const sort = context.functionDeclaration(TASK, "sortTransparentBindings");
-    const assignments = context.findNodes(
+    const assignment = context.soleMemberAssignment(
         sort.declaration,
-        (node): node is ts.BinaryExpression =>
-            ts.isBinaryExpression(node) &&
-            node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-            ts.isPropertyAccessExpression(node.left) &&
-            node.left.name.text === "_sortDistance",
+        "_sortDistance",
+        "Expected one transparent sort distance assignment.",
     );
-    if (assignments.length !== 1)
-        context.contractError(
-            sort.declaration,
-            "Expected one transparent sort distance assignment.",
-        );
     const distance = new PinnedNumericLowerer(sort.file, {
         calls: new Map(),
         bindings: new Map<string, PinnedBinding>([
@@ -93,7 +84,7 @@ export function transparentOrderHeader(context: LoweringContext): string {
                 },
             ],
         ]),
-    }).expression(assignments[0]!.right);
+    }).expression(assignment.right);
     return `#pragma once
 #include <bblite/js_data.hpp>
 #include <array>

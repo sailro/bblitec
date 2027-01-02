@@ -115,6 +115,8 @@ js::Array<UiElementRef> ui_element_children(Engine& engine, UiElementHandle node
                                             bool elements_only = true);
 js::Nullable<UiElementRef> ui_tree_element(Engine& engine, UiElementHandle node, UiTreeRead read);
 std::string ui_text_content(Engine& engine, UiElementHandle node);
+/** Whether `innerHTML` serializes to nothing: no child node but empty text. */
+bool ui_markup_empty(Engine& engine, UiElementHandle node);
 std::string ui_get_form_value(Engine& engine, UiElementHandle element);
 double ui_get_selected_index(Engine& engine, UiElementHandle element);
 std::vector<UiElementRef> ui_select_options(Engine& engine, UiElementHandle element);
@@ -160,21 +162,12 @@ js::Array<UiElementRef> ui_query_markup_all(Engine&, UiElementHandle,
                                             std::initializer_list<UiMarkupNode>,
                                             const UiSelectorTest&);
 std::string ui_get_attribute(Engine& engine, UiElementHandle element, std::string_view name);
-/** The element's lowercase tag name (e.g. "div", "img", "#text"). */
+/** The element's DOM `localName` (e.g. "div", "textPath"), or "#text". */
 std::string ui_tag_name(Engine& engine, UiElementHandle element);
 /** The type IDL value, including input and button keyword defaults. */
 std::string ui_element_type(Engine& engine, UiElementHandle element);
-/** The element's DOM `tagName`/`nodeName`: ASCII-uppercased unless it starts with `#` (e.g. `#text`). */
-[[nodiscard]] inline std::string ui_upper_tag_name(Engine& engine, UiElementHandle element) {
-    std::string tag = ui_tag_name(engine, element);
-    if (!tag.empty() && tag.front() != '#') {
-        for (char& ch : tag) {
-            if (ch >= 'a' && ch <= 'z')
-                ch = static_cast<char>(ch - 'a' + 'A');
-        }
-    }
-    return tag;
-}
+/** The DOM `tagName`/`nodeName`: the name in ASCII uppercase, an SVG element's and `#text` as is. */
+[[nodiscard]] std::string ui_upper_tag_name(Engine& engine, UiElementHandle element);
 /** A URL-reflecting attribute: its value parsed against `base`, the value if that fails, else "". */
 std::string ui_get_url_attribute(Engine& engine, UiElementHandle element, std::string_view name,
                                  std::string_view base);
@@ -214,6 +207,8 @@ void ui_set_boolean_attribute(Engine& engine, UiElementHandle element, std::stri
                               bool present);
 bool ui_toggle_attribute(Engine& engine, UiElementHandle element, std::string name,
                          std::optional<bool> force = std::nullopt);
+/** Whether a text of a markup may hold a tag or a character reference of its own. */
+bool ui_holds_markup(std::string_view text);
 std::string ui_escape_rml(std::string_view text);
 /**
  * A URL as a packaged document names its file: an absolute URL on `deployment`'s origin is its
@@ -294,7 +289,6 @@ void ui_scroll_into_view(Engine& engine, UiElementHandle element, bool align_to_
 double ui_tab_index(Engine& engine, UiElementHandle element);
 /** Writes the tabindex attribute; positive values throw (navigation follows tree order). */
 void ui_set_tab_index(Engine& engine, UiElementHandle element, double value);
-void ui_on_click(Engine& engine, UiElementHandle element, js::Callback<void()> callback);
 /** Programmatic HTMLElement.click(), including reached default actions. */
 void ui_click(Engine& engine, UiElementHandle element, bool trusted = false);
 /** A link's default action: the realm's `location.assign` of its href. */
@@ -610,6 +604,8 @@ void destroy_ui_rml_runtime(UiRmlRuntime* runtime) noexcept;
 
 /** Returns true when the event should continue to the canvas/scene. */
 bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event);
+/** The GPU canvas under the pointer of the last event `handle_ui_rml_event` took, if any. */
+UiElementHandle ui_rml_hit_canvas(const UiRmlRuntime& runtime);
 /** Settles the page's styles and layout; `defer_paint_only` leaves what only paint reads to the next frame. */
 void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint32_t height,
                            bool defer_scroll_dispatch = false, bool defer_paint_only = false);

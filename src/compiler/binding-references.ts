@@ -1,7 +1,7 @@
 import ts from "typescript";
 import { identifiersByName } from "./analysis-walk.js";
 import { resolvedSymbol } from "./symbols.js";
-import { referenceSite, specifierSourceName } from "./syntax.js";
+import { referenceSite } from "./syntax.js";
 
 /** Whether a declaration binds a name of its module's top level. */
 function declaresModuleBinding(declaration: ts.Declaration): boolean {
@@ -65,44 +65,6 @@ export function bindingReferences(
                     resolvedSymbol(checker, identifier) === symbol
                     ? [site]
                     : [];
-            }),
-        );
-    });
-}
-
-/**
- * Whether a module binding leaves a module under a name other than its
- * own: a default export, or an export of one of its local names under
- * another, whose importers read it by a name {@link bindingReferences}
- * does not follow.
- */
-export function exportedUnderAnotherName(
-    program: ts.Program,
-    checker: ts.TypeChecker,
-    symbol: ts.Symbol,
-): boolean {
-    const declaration = symbol.valueDeclaration;
-    if (
-        declaration &&
-        (ts.getCombinedModifierFlags(declaration) &
-            ts.ModifierFlags.Default) !==
-            0
-    )
-        return true;
-    return program.getSourceFiles().some((file) => {
-        if (file.isDeclarationFile) return false;
-        const byName = identifiersByName(file);
-        return [...localNames(byName, symbol.name)].some((name) =>
-            (byName.get(name) ?? []).some((identifier) => {
-                const parent = identifier.parent;
-                const exported = ts.isExportSpecifier(parent)
-                    ? specifierSourceName(parent) === identifier.text &&
-                      parent.name.text !== symbol.name
-                    : ts.isExportAssignment(parent) &&
-                      parent.expression === identifier;
-                return (
-                    exported && resolvedSymbol(checker, identifier) === symbol
-                );
             }),
         );
     });

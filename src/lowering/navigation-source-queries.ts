@@ -1,8 +1,11 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import { jsToUint32Call } from "./pinned-operators.js";
 import type { LoweringContext } from "./context.js";
 import { recordAt } from "../compiler/record-access.js";
+import { PINNED_EXTENTS } from "./navigation-mesh-queries.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
+import { vec3MemberBindings } from "./pinned-function-lowerer.js";
 import {
     collectionBinding,
     type PinnedBinding,
@@ -18,13 +21,8 @@ function mergedStorageStatement(
     lowerer: PinnedNumericLowerer,
     indent: string,
 ): string[] | undefined {
-    if (
-        !ts.isVariableStatement(node) ||
-        node.declarationList.declarations.length !== 1
-    )
-        return undefined;
-    const variable = node.declarationList.declarations[0]!;
-    if (!ts.isIdentifier(variable.name) || !variable.initializer)
+    const variable = soleDeclaration(node);
+    if (!variable || !ts.isIdentifier(variable.name) || !variable.initializer)
         return undefined;
     const name = variable.name.text;
     if (name !== "positions" && name !== "indices") return undefined;
@@ -137,11 +135,6 @@ export function navigationMeshMergeDefinition(
         },
     );
     return `
-static MeshCpuStreamsView navigation_mesh_cpu_streams(const Engine& engine, MeshHandle handle) {
-    const auto& mesh = ${recordAt("engine.meshes", "handle")};
-    const auto* geometry = mesh.geometry < engine.geometries.size() ? &engine.geometries[mesh.geometry] : nullptr;
-    return MeshCpuStreamsView(mesh, geometry);
-}
 // ${context.provenance(modulePath, "_mergeMeshes")}
 static bbl::pal::NavMeshGeometry merge_nav_meshes(Engine& engine, const std::vector<MeshHandle>& meshes) {
 ${body}
@@ -149,17 +142,36 @@ ${body}
 `;
 }
 
-export const navigationSourceQueryDeclarations = `
-struct NavMeshSource {
-    bbl::js::NumericArrayView positions;
-    bbl::js::NumericArrayView indices;
-};
-bbl::pal::NavMeshGeometry merge_nav_mesh_sources(const std::vector<NavMeshSource>& sources, bool doNotReverseIndices);
-void create_nav_mesh_from_sources(bbl::pal::NavigationHandle plugin, const std::vector<NavMeshSource>& sources, const bbl::pal::NavMeshBuildParams& params, bool doNotReverseIndices);
-bool nav_closest_point_within_into(bbl::pal::NavigationHandle plugin, Vec3d position, Vec3d halfExtents, Vec3d& out);
-bool nav_ray_blocked_fast(bbl::pal::NavigationHandle plugin, Vec3d start, Vec3d end);
-void dispose_navigation_plugin(bbl::pal::NavigationHandle plugin);
-`;
+/** `_assertReady`, which every query calls first, over the adapted status test. */
+export function navigationReadyDefinition(context: LoweringContext): string {
+    const ready = context.functionDeclaration(modulePath, "_assertReady");
+    const status = context.functionDeclaration(
+        modulePath,
+        "_statusSucceed",
+    ).declaration;
+    context.assertStatementShapes(
+        status,
+        status.body!.statements,
+        "return (plugin._recast as { Raw: any }).Raw.Detour.statusSucceed(status);",
+        "Detour query status adapter",
+    );
+    return `// ${context.provenance(modulePath, "_assertReady")}
+static void assert_navigation_ready(bbl::pal::NavigationHandle plugin) {
+${lowerPinnedBody(ready.file, ready.declaration.body!.statements, {
+    bindings: new Map([
+        [
+            "plugin._navMesh",
+            { cpp: "bbl::pal::navigation_has_nav_mesh(plugin)", type: "bool" },
+        ],
+        [
+            "plugin._navMeshQuery",
+            { cpp: "bbl::pal::navigation_has_query(plugin)", type: "bool" },
+        ],
+    ]),
+    calls: new Map(),
+})}
+}`;
+}
 
 /** CPU source merging is the pinned two-pass copy, with its typed-array stores. */
 export function navigationSourceQueryDefinitions(
@@ -230,33 +242,7 @@ bbl::pal::NavMeshGeometry merge_nav_mesh_sources(const std::vector<NavMeshSource
 ${mergeBody}
 }`,
     ];
-    const ready = context.functionDeclaration(modulePath, "_assertReady");
-    const status = context.functionDeclaration(
-        modulePath,
-        "_statusSucceed",
-    ).declaration;
-    context.assertStatementShapes(
-        status,
-        status.body!.statements,
-        "return (plugin._recast as { Raw: any }).Raw.Detour.statusSucceed(status);",
-        "Detour query status adapter",
-    );
-    definitions.push(`// ${context.provenance(modulePath, "_assertReady")}
-static void assert_navigation_ready(bbl::pal::NavigationHandle plugin) {
-${lowerPinnedBody(ready.file, ready.declaration.body!.statements, {
-    bindings: new Map([
-        [
-            "plugin._navMesh",
-            { cpp: "bbl::pal::navigation_has_nav_mesh(plugin)", type: "bool" },
-        ],
-        [
-            "plugin._navMeshQuery",
-            { cpp: "bbl::pal::navigation_has_query(plugin)", type: "bool" },
-        ],
-    ]),
-    calls: new Map(),
-})}
-}`);
+    definitions.push(navigationReadyDefinition(context));
     for (const [api, name, parameters] of [
         [
             "findClosestPointWithinInto",
@@ -289,6 +275,7 @@ ${lowerPinnedBody(ready.file, ready.declaration.body!.statements, {
             ["s.polyRef", { cpp: "scratch.poly_ref", type: "opaque" }],
             ["s.polyRef.value", { cpp: "scratch.poly_ref", type: "scalar" }],
             ["s.point", { cpp: "scratch.point", type: "opaque" }],
+            ...vec3MemberBindings("s.point", "scratch.point"),
             ["s.boolRef", { cpp: "scratch.over_poly", type: "opaque" }],
             ["s.hit", { cpp: "scratch.t", type: "opaque" }],
             ["s.hit.t", { cpp: "scratch.t", type: "scalar" }],
@@ -309,16 +296,7 @@ ${lowerPinnedBody(ready.file, ready.declaration.body!.statements, {
                 indexedStore: (owner, index, value) =>
                     `${owner}[static_cast<std::size_t>(${index})] = ${value}`,
             });
-        for (const [index, axis] of ["x", "y", "z"].entries()) {
-            bindings.set(`s.point.${axis}`, {
-                cpp: `scratch.point.${axis}`,
-                type: "scalar",
-            });
-            bindings.set(`_tmpHalfExtents.${axis}`, {
-                cpp: `navigation_query_defaults.half_extents[${index}]`,
-                type: "scalar",
-            });
-        }
+        bindings.set("_tmpHalfExtents", { cpp: PINNED_EXTENTS, type: "vec3" });
         const body = lowerPinnedBody(file, declaration.body!.statements, {
             bindings,
             calls: new Map<string, PinnedCallSpelling>([
@@ -343,13 +321,12 @@ ${lowerPinnedBody(ready.file, ready.declaration.body!.statements, {
                 ],
             ]),
             statement(node) {
+                const variable = soleDeclaration(node);
                 if (
-                    !ts.isVariableStatement(node) ||
-                    node.declarationList.declarations.length !== 1
+                    !variable ||
+                    !ts.isIdentifier(variable.name) ||
+                    !variable.initializer
                 )
-                    return undefined;
-                const variable = node.declarationList.declarations[0]!;
-                if (!ts.isIdentifier(variable.name) || !variable.initializer)
                     return undefined;
                 if (variable.name.text === "s") {
                     context.assertExpressionShape(

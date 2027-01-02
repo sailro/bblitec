@@ -1,14 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import { LoweringContext } from "../src/lowering/context.js";
-import { pinnedDepthStateHeader } from "../src/lowering/pinned-depth-state.js";
 import {
     nativeFixtureVcpkgRoot,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
+    writePinnedDepthState,
 } from "./native-fixture.js";
 
 test("SDL text uniform writes preserve captured group identity and untouched lanes", (t) => {
@@ -21,11 +19,7 @@ test("SDL text uniform writes preserve captured group identity and untouched lan
     }
     const output = resolve("artifacts/test-text-sdl-resources");
     const includes = join(output, "include");
-    mkdirSync(join(includes, "bblite/upstream"), { recursive: true });
-    writeFileSync(
-        join(includes, "bblite/upstream/pinned_depth_state.hpp"),
-        pinnedDepthStateHeader(new LoweringContext()),
-    );
+    writePinnedDepthState(includes);
     const executable = join(output, "check.exe");
     runNativeFixtureCompiler(tools, [
         "/DBBLITE_VISUAL_CAPTURE=0",

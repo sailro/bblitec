@@ -28,7 +28,11 @@ import {
     foldConstantBinary,
     jsTypeofValue,
 } from "./pinned-constant-eval.js";
-import { bindingElementKey, variableKind } from "../compiler/syntax.js";
+import {
+    bindingElementKey,
+    variableKind,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 
 /** A lexical environment: bindings by name, resolved through the parents. */
 export class Env<B> {
@@ -110,6 +114,8 @@ export type Callable<V, B> =
           env: Env<B>;
           file: ts.SourceFile;
           module: string;
+          /** The `this` an arrow function closes over. */
+          thisValue?: V | undefined;
       }
     | FunctionCallable<V>;
 
@@ -178,7 +184,6 @@ export interface ValueModel<V, B> {
         method: string,
         args: () => V[],
         node: ts.CallExpression,
-        frame: Frame<V, B>,
     ): V | undefined;
     /** A call of a value that is neither a closure nor a pinned function. */
     invoke?(target: V, args: V[], site: ts.Node, name: string): V | undefined;
@@ -399,11 +404,8 @@ export class PartialEvaluator<V, B> {
         if (ts.isForOfStatement(statement)) {
             const iterated = this.expression(statement.expression, frame);
             const elements = this.elements(iterated, statement.expression);
-            const initializer = statement.initializer;
-            if (
-                !ts.isVariableDeclarationList(initializer) ||
-                initializer.declarations.length !== 1
-            ) {
+            const declared = soleDeclaration(statement.initializer);
+            if (!declared) {
                 this.fail(statement, "for-of initializer");
             }
             for (const element of elements) {
@@ -411,11 +413,8 @@ export class PartialEvaluator<V, B> {
                     ...frame,
                     env: new Env(frame.env),
                 };
-                this.bindPattern(
-                    initializer.declarations[0]!.name,
-                    element,
-                    scope,
-                    (name, bound) => this.model.declared(name, bound, false),
+                this.bindPattern(declared.name, element, scope, (name, bound) =>
+                    this.model.declared(name, bound, false),
                 );
                 const completion = this.statement(statement.statement, scope);
                 if (completion.kind === "break") break;
@@ -457,6 +456,40 @@ export class PartialEvaluator<V, B> {
         return this.fail(statement, "statement");
     }
 
+    /** A bound value, or its default where the program supplies `undefined`. */
+    private defaulted(
+        value: V,
+        initializer: ts.Expression | undefined,
+        frame: Frame<V, B>,
+    ): V {
+        if (!initializer) return value;
+        return this.typeofName(value) === "undefined"
+            ? this.expression(initializer, frame)
+            : value;
+    }
+
+    /** Bind a call's arguments to the parameters, in order. */
+    private bindParameters(
+        parameters: readonly ts.ParameterDeclaration[],
+        args: readonly V[],
+        frame: Frame<V, B>,
+    ): void {
+        parameters.forEach((parameter, index) => {
+            if (parameter.dotDotDotToken)
+                this.fail(parameter, "rest parameter");
+            this.bindPattern(
+                parameter.name,
+                this.defaulted(
+                    args[index] ?? this.model.raw(undefined),
+                    parameter.initializer,
+                    frame,
+                ),
+                frame,
+                (_name, value) => this.model.parameter(value),
+            );
+        });
+    }
+
     /** Bind a declaration or parameter name, destructuring where the pin does. */
     private bindPattern(
         name: ts.BindingName,
@@ -479,7 +512,11 @@ export class PartialEvaluator<V, B> {
                     element.name.text,
                     bind(
                         element.name.text,
-                        elements[index] ?? this.model.raw(undefined),
+                        this.defaulted(
+                            elements[index] ?? this.model.raw(undefined),
+                            element.initializer,
+                            frame,
+                        ),
                     ),
                 );
             });
@@ -496,7 +533,11 @@ export class PartialEvaluator<V, B> {
                 element.name.text,
                 bind(
                     element.name.text,
-                    this.model.member(value, property, element),
+                    this.defaulted(
+                        this.model.member(value, property, element),
+                        element.initializer,
+                        frame,
+                    ),
                 ),
             );
         }
@@ -755,7 +796,7 @@ export class PartialEvaluator<V, B> {
             const target = bound
                 ? this.model.valueOf(bound)
                 : this.resolveFree(callee, frame.module);
-            return this.invoke(target, args(), node, frame, callee.text);
+            return this.invoke(target, args(), node, callee.text);
         }
         if (ts.isPropertyAccessExpression(callee)) {
             const owner = this.expression(callee.expression, frame);
@@ -766,19 +807,12 @@ export class PartialEvaluator<V, B> {
                 return this.model.raw(undefined);
             }
             const method = callee.name.text;
-            const answered = this.model.methodCall?.(
-                owner,
-                method,
-                args,
-                node,
-                frame,
-            );
+            const answered = this.model.methodCall?.(owner, method, args, node);
             if (answered !== undefined) return answered;
             return this.invoke(
                 this.model.member(owner, method, callee),
                 args(),
                 node,
-                frame,
                 method,
             );
         }
@@ -786,19 +820,12 @@ export class PartialEvaluator<V, B> {
             this.expression(callee, frame),
             args(),
             node,
-            frame,
             callee.getText(frame.file),
         );
     }
 
     /** Call a value: a closure or pinned function runs here, anything else is the model's. */
-    public invoke(
-        target: V,
-        args: V[],
-        site: ts.Node,
-        frame: Frame<V, B>,
-        name: string,
-    ): V {
+    public invoke(target: V, args: V[], site: ts.Node, name: string): V {
         const callable = this.model.callable(target);
         if (callable?.k === "closure") {
             const scope = new Env(callable.env);
@@ -806,17 +833,12 @@ export class PartialEvaluator<V, B> {
                 env: scope,
                 file: callable.file,
                 module: callable.module,
-                thisValue: frame.thisValue,
+                thisValue: ts.isArrowFunction(callable.node)
+                    ? callable.thisValue
+                    : undefined,
                 mode: "inline",
             };
-            callable.node.parameters.forEach((parameter, index) => {
-                this.bindPattern(
-                    parameter.name,
-                    args[index] ?? this.model.raw(undefined),
-                    inner,
-                    (_name, value) => this.model.parameter(value),
-                );
-            });
+            this.bindParameters(callable.node.parameters, args, inner);
             const body = callable.node.body;
             if (!ts.isBlock(body)) return this.expression(body, inner);
             const completion = this.statements(body.statements, inner);
@@ -844,14 +866,7 @@ export class PartialEvaluator<V, B> {
             thisValue: fn.thisValue,
             mode: "inline",
         };
-        fn.declaration.parameters.forEach((parameter, index) => {
-            this.bindPattern(
-                parameter.name,
-                args[index] ?? this.model.raw(undefined),
-                inner,
-                (_name, value) => this.model.parameter(value),
-            );
-        });
+        this.bindParameters(fn.declaration.parameters, args, inner);
         const completion = this.statements(
             fn.declaration.body!.statements,
             inner,

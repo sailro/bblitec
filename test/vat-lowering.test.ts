@@ -72,11 +72,13 @@ test("VAT clip counting executes the pinned body, including changed arithmetic a
         const javascript = ts.transpileModule(declaration.getText(file), {
             compilerOptions: { target: ts.ScriptTarget.ES2022 },
         }).outputText;
-        const durations = [0, 0.125, 1, 1.013, 2.5];
-        const expected = durations.map((duration): number => {
+        const groups = [0, 0.125, 1, 1.013, 2.5].flatMap((duration) =>
+            [0, 24, 60].map((frameRate) => ({ duration, frameRate })),
+        );
+        const expected = groups.map((group): number => {
             const value: unknown = runInNewContext(
-                `${javascript}\nclipFrameCount({ duration });`,
-                { duration, DEFAULT_FRAME_RATE: rate },
+                `${javascript}\nclipFrameCount(group);`,
+                { group, DEFAULT_FRAME_RATE: rate },
             );
             assert.equal(typeof value, "number");
             return value as number;
@@ -90,11 +92,18 @@ test("VAT clip counting executes the pinned body, including changed arithmetic a
             tools,
             `vat-clip-lowering-${index}`,
             `#include <bblite/js_data.hpp>
+#include <bblite/pinned_records.hpp>
 #include <cstdio>
-constexpr double kVatDefaultFrameRate = ${context.doubleLiteral(rate)};
-${cppFunction(emitted, "double vat_clip_frames(")}
+namespace bbl {
+struct GroupRow { double duration, frame_rate; };
+struct VatGroupView {
+    GroupRow row;
+    [[nodiscard]] const GroupRow& record() const { return row; }
+};
+${cppFunction(emitted, "inline double clip_frame_count(bbl::VatGroupView group) {")}
+}
 int main() {
-${durations.map((duration) => `    std::printf("%.17g\\n", vat_clip_frames(${context.doubleLiteral(duration)}));`).join("\n")}
+${groups.map(({ duration, frameRate }) => `    std::printf("%.17g\\n", bbl::clip_frame_count({{${context.doubleLiteral(duration)}, ${context.doubleLiteral(frameRate)}}}));`).join("\n")}
 }
 `,
         );

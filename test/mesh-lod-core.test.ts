@@ -1,17 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import {
-    type MeshoptDecoderValue,
-    pinnedMeshoptDecoder,
-    pinnedMeshoptVersion,
-} from "../src/compressed-geometry.js";
-import { LoweringContext } from "../src/lowering/context.js";
-import {
-    lowerMeshLoDCore,
-    MESH_LOD_CORE_MODULES,
-} from "../src/lowering/mesh-lod-records.js";
+import { compileFunction } from "node:vm";
+import { downloadCached } from "../src/asset-download-cache.js";
+import { pinnedLabPublicUrl } from "../src/pinned-lab-public.js";
+import { MESH_LOD_LIBRARY } from "../src/lowering/mesh-lod-library.js";
+import { MESH_LOD_CORE_MODULES } from "../src/lowering/mesh-lod-records.js";
 import {
     nativeFixtureVcpkgRoot,
     optionalNativeFixtureTools,
@@ -21,13 +16,13 @@ import {
 import {
     type Exports,
     pinnedModules,
-    recordFamilyHeader,
     type Vector,
     viewProjection,
+    writeLibraryModules,
 } from "./pinned-library-fixtures.js";
 
 /**
- * The pinned MeshLoD core lowered by the record model, compiled with the
+ * The pinned MeshLoD core lowered by the library's record model, compiled with the
  * native fixture compiler and run over the statue's three `.mlod`
  * primitives, against the pinned modules executed under Node with the pin's
  * own meshopt decoder on the same scenario: the container parse, page
@@ -44,6 +39,27 @@ const FILES = [0, 1, 2].map(
 const [ERRORS, FORMAT, DECODER, MATH, CPU, CACHE] = MESH_LOD_CORE_MODULES;
 
 type Pinned = Record<string, (...args: never[]) => unknown>;
+
+/** The pin's own `meshopt_decoder.js`. */
+async function pinnedDecoderScript(): Promise<string> {
+    return Buffer.from(
+        await downloadCached(`${pinnedLabPublicUrl()}meshopt_decoder.js`),
+    ).toString("utf8");
+}
+
+/** The decoder it exports as a CommonJS module, ready. */
+async function pinnedDecoder(): Promise<unknown> {
+    const module: { exports: { readonly ready?: Promise<void> } } = {
+        exports: {},
+    };
+    Reflect.apply(
+        compileFunction(await pinnedDecoderScript(), ["module", "exports"]),
+        undefined,
+        [module, module.exports],
+    );
+    await module.exports.ready;
+    return module.exports;
+}
 
 function pinned(modules: Map<string, Exports>, module: string): Pinned {
     const exports = modules.get(module);
@@ -277,7 +293,7 @@ interface Runtime {
 function pinnedRun(
     modules: Map<string, Exports>,
     files: readonly Uint8Array[],
-    decoder: MeshoptDecoderValue,
+    decoder: unknown,
     s: Scenario,
 ): string {
     const format = pinned(modules, FORMAT);
@@ -691,16 +707,26 @@ test("the native meshopt decoder is the release the pinned decoder script is bui
     const manifest = JSON.parse(readFileSync("native/vcpkg.json", "utf8")) as {
         overrides?: { name: string; version: string }[];
     };
+    const release = /Built from meshoptimizer (\d+(?:\.\d+)+)/.exec(
+        await pinnedDecoderScript(),
+    )?.[1];
+    assert.ok(release, "The pinned decoder names no meshoptimizer release.");
     assert.equal(
         manifest.overrides?.find(({ name }) => name === "meshoptimizer")
             ?.version,
-        await pinnedMeshoptVersion(),
+        release,
     );
 });
 
 test("the lowered MeshLoD core parses, decodes, selects and caches the statue as the pin does", async (t) => {
-    const family = lowerMeshLoDCore(new LoweringContext());
-    const header = recordFamilyHeader(family);
+    const directory = resolve("artifacts/test-mesh-lod-core");
+    const { header, includes } = writeLibraryModules(
+        directory,
+        "mesh-lod-core",
+        "loader:mesh-lod",
+        MESH_LOD_LIBRARY,
+        MESH_LOD_CORE_MODULES,
+    );
     // The decoder is the platform's; the error codes stay the pin's strings.
     assert.match(header, /bbl::pal::MeshoptDecoder decoder/);
     assert.match(header, /"MLOD_PAGE_INTEGRITY"/);
@@ -711,25 +737,17 @@ test("the lowered MeshLoD core parses, decodes, selects and caches the statue as
         parseBootstrap(pinned(modules, FORMAT), bytes),
     );
     const values = scenario(parsed);
-    const expected = pinnedRun(
-        modules,
-        files,
-        await pinnedMeshoptDecoder(),
-        values,
-    );
+    const expected = pinnedRun(modules, files, await pinnedDecoder(), values);
     const native = optionalNativeFixtureTools(true);
     if (!native) {
         t.skip("Native fixture compiler unavailable.");
         return;
     }
-    const directory = resolve("artifacts/test-mesh-lod-core");
-    mkdirSync(directory, { recursive: true });
-    writeFileSync(resolve(directory, "mesh-lod-core.hpp"), header);
     const scenarioPath = resolve(directory, "scenario.json");
     writeFileSync(scenarioPath, JSON.stringify(values));
     const exe = resolve(directory, "check.exe");
     runNativeFixtureCompiler(native, [
-        `/I${directory}`,
+        ...includes,
         resolve("test/fixtures/mesh-lod-core-check.cpp"),
         resolve("native/src/pal_meshopt.cpp"),
         `/Fo${directory}/`,
@@ -748,4 +766,81 @@ test("the lowered MeshLoD core parses, decodes, selects and caches the statue as
     writeFileSync(resolve(directory, "expected.txt"), expected);
     writeFileSync(resolve(directory, "printed.txt"), printed);
     assert.equal(printed, expected);
+});
+
+test("the MeshLoD material reads a texture's transform as the pin does", (t) => {
+    const metadata = "src/texture/texture-metadata.ts";
+    const directory = resolve("artifacts/test-mesh-lod-texture-transform");
+    const { header, includes } = writeLibraryModules(
+        directory,
+        "texture-transform",
+        "loader:mesh-lod",
+        MESH_LOD_LIBRARY,
+        [MESH_LOD_LIBRARY.provenance[0]],
+    );
+    for (const name of [
+        "hasTextureTransform",
+        "supportsTransform",
+        "readTransform",
+        "readTransformNumber",
+        "isIdentityTransform",
+    ])
+        assert.match(header, new RegExp(`${metadata}#${name}\\.`));
+    // `uOffset vOffset uScale vScale uAng`, `-` where the wrapper has none.
+    const rows: readonly (readonly (number | undefined)[])[] = [
+        [],
+        [0, 0, 1, 1, 0],
+        [0.5],
+        [undefined, 0.5],
+        [undefined, undefined, 2],
+        [undefined, undefined, undefined, -1],
+        [undefined, undefined, undefined, undefined, 0.1],
+        [undefined, undefined, 0, 0],
+        [NaN],
+        [0.5, Infinity],
+        [undefined, undefined, 2, undefined, -Infinity],
+    ];
+    const transforms = pinned(pinnedModules([metadata]), metadata);
+    const has = transforms.hasTextureTransform as unknown as (
+        texture: object,
+    ) => boolean;
+    const names = ["uOffset", "vOffset", "uScale", "vScale", "uAng"];
+    const expected = rows.map((row) =>
+        has({
+            texture: {},
+            view: {},
+            sampler: {},
+            width: 4,
+            height: 4,
+            ...Object.fromEntries(
+                row.flatMap((value, index) =>
+                    value === undefined ? [] : [[names[index]!, value]],
+                ),
+            ),
+        }),
+    );
+    assert.ok(expected.includes(true) && expected.includes(false));
+    const native = optionalNativeFixtureTools(true);
+    if (!native) {
+        t.skip("Native fixture compiler unavailable.");
+        return;
+    }
+    const exe = resolve(directory, "check.exe");
+    runNativeFixtureCompiler(native, [
+        ...includes,
+        resolve("test/fixtures/texture-transform-check.cpp"),
+        `/Fo${directory}/`,
+        `/Fe${exe}`,
+    ]);
+    const printed = runFixtureExecutable(exe, {
+        cwd: directory,
+        args: rows.flatMap((row) =>
+            names.map((_, index) => String(row[index] ?? "-")),
+        ),
+        env: native.environment,
+    });
+    assert.deepEqual(printed.trim().split(/\r?\n/), [
+        ...expected.map((value) => String(value)),
+        "refused",
+    ]);
 });

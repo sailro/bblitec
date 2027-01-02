@@ -4,6 +4,11 @@
 namespace bbl {
 namespace pal {
 
+static void trace_ui_event(Engine& engine, std::string_view type, UiElementHandle target) {
+    std::cerr << "[bblite trace] ui-event type=" << type << " element=" << target.value
+              << " tag=" << ui_element(engine, target).tag << '\n';
+}
+
 void UiEventListener::ProcessEvent(Rml::Event& event) {
     if (event_type == "focus" || event_type == "blur") {
         // RmlUi notifies every ancestor entering or leaving the focus chain.
@@ -29,9 +34,7 @@ void UiEventListener::ProcessEvent(Rml::Event& event) {
         auto* control = rmlui_dynamic_cast<Rml::ElementFormControl*>(event.GetCurrentElement());
         if (!control)
             throw std::runtime_error("Native input event requires a form control.");
-        if (ui_get_attribute(engine, target, "type") == "checkbox")
-            ui_set_checked(engine, target, control->HasAttribute("checked"));
-        else if (const auto* select = rmlui_dynamic_cast<Rml::ElementFormControlSelect*>(control)) {
+        if (const auto* select = rmlui_dynamic_cast<Rml::ElementFormControlSelect*>(control)) {
             const int index = select->GetSelection();
             const auto& children = ui_element(engine, target).children;
             ui_set_selection(engine, target,
@@ -79,70 +82,60 @@ void UiEventListener::ProcessEvent(Rml::Event& event) {
         dispatch_form_event(engine, target, "search");
         return;
     }
-    if (::bbl::pal::runtime_trace_enabled()) {
-        std::cerr << "[bblite trace] ui-event type=" << event_type << " element=" << target.value
-                  << " tag=" << ui_element(engine, target).tag << '\n';
-    }
-    if (event_type == "click") {
-        if (ui_scrollbar_hit(event.GetTargetElement()))
-            return;
-        if (!ui_needs_click_listener(engine, ui_element(engine, target)))
-            return;
-        bool first_listener = true;
-        for (auto* cursor = event.GetTargetElement(); cursor && cursor != event.GetCurrentElement();
-             cursor = cursor->GetParentNode()) {
-            const auto found = event_targets.find(cursor);
-            if (found != event_targets.end() && found->second.element < engine.ui_elements.size()) {
-                const auto& cursor_rec = engine.ui_elements[found->second.element];
-                if (!cursor_rec.retired && ui_needs_click_listener(engine, cursor_rec)) {
-                    first_listener = false;
-                    break;
-                }
-            }
-        }
-        if (!dispatch_ui_click(engine, target, true, first_listener)) {
-            default_prevented = true;
-            event.StopPropagation();
-        }
-        // RmlUi also uses propagation to gate native default actions.
-        // Keep a permitted click alive so checkboxes toggle and color
-        // controls open; the DOM bridge above runs once for the path.
+    // A click is traced once, where the document takes it (`UiClickListener`).
+    if (runtime_trace_enabled() && event_type != "click")
+        trace_ui_event(engine, event_type, target);
+    const auto& record = ui_element(engine, target);
+    if (!record.event_callbacks.contains(event_type))
         return;
-    } else {
-        const auto& record = ui_element(engine, target);
-        if (!record.event_callbacks.contains(event_type))
-            return;
-        float fallback_x = 0.0f;
-        float fallback_y = 0.0f;
-        const SDL_MouseButtonFlags pressed = SDL_GetMouseState(&fallback_x, &fallback_y);
-        const int source_button = event.GetParameter<int>("button", -1);
-        // RmlUi's coordinates are the context's pixels, SDL's the window's.
-        const auto client = [&](const char* name, float window) {
-            const int position = event.GetParameter<int>(name, std::numeric_limits<int>::min());
-            return position == std::numeric_limits<int>::min()
-                       ? window * engine.canvas_window_to_client_scale
-                       : position / static_cast<double>(event.GetCurrentElement()
-                                                            ->GetContext()
-                                                            ->GetDensityIndependentPixelRatio());
-        };
-        const PlatformMouseEvent pointer{
-            .button = source_button == 1   ? 2.0
-                      : source_button == 2 ? 1.0
-                                           : static_cast<double>(source_button),
-            .buttons = ((pressed & SDL_BUTTON_LMASK) != 0 ? 1.0 : 0.0) +
-                       ((pressed & SDL_BUTTON_RMASK) != 0 ? 2.0 : 0.0) +
-                       ((pressed & SDL_BUTTON_MMASK) != 0 ? 4.0 : 0.0) +
-                       ((pressed & SDL_BUTTON_X1MASK) != 0 ? 8.0 : 0.0) +
-                       ((pressed & SDL_BUTTON_X2MASK) != 0 ? 16.0 : 0.0),
-            .client_x = client("mouse_x", fallback_x),
-            .client_y = client("mouse_y", fallback_y),
-        };
-        dispatch_ui_listeners(record, event_type, pointer);
-        if (pointer.default_prevented) {
-            default_prevented = true;
-        }
+    float fallback_x = 0.0f;
+    float fallback_y = 0.0f;
+    const SDL_MouseButtonFlags pressed = SDL_GetMouseState(&fallback_x, &fallback_y);
+    const int source_button = event.GetParameter<int>("button", -1);
+    // RmlUi's coordinates are the context's pixels, SDL's the window's.
+    const auto client = [&](const char* name, float window) {
+        const int position = event.GetParameter<int>(name, std::numeric_limits<int>::min());
+        return position == std::numeric_limits<int>::min()
+                   ? window * engine.canvas_window_to_client_scale
+                   : position / static_cast<double>(event.GetCurrentElement()
+                                                        ->GetContext()
+                                                        ->GetDensityIndependentPixelRatio());
+    };
+    const PlatformMouseEvent pointer{
+        .button = source_button == 1   ? 2.0
+                  : source_button == 2 ? 1.0
+                                       : static_cast<double>(source_button),
+        .buttons = dom_mouse_buttons(pressed),
+        .client_x = client("mouse_x", fallback_x),
+        .client_y = client("mouse_y", fallback_y),
+    };
+    dispatch_ui_listeners(record, event_type, pointer);
+    if (pointer.default_prevented) {
+        default_prevented = true;
     }
     event.StopPropagation();
+}
+
+void UiClickListener::ProcessEvent(Rml::Event& event) {
+    if (ui_scrollbar_hit(event.GetTargetElement()))
+        return;
+    auto& engine = runtime.engine;
+    const auto path = runtime.event_path(event.GetTargetElement());
+    if (runtime_trace_enabled() && path.front().element < engine.ui_elements.size())
+        trace_ui_event(engine, "click", ui_element_handle_at(engine, path.front().element));
+    const auto click = ui_click_event(path, true);
+    if (!engine.dom_input || !engine.dom_input->native_pointer_default) {
+        const auto batch = std::make_shared<DomEventBatch>();
+        batch->events.push_back(
+            {.payload = click, .controls_default = true, .key = runtime.activation_key});
+        dispatch_dom_batch(engine, batch);
+        if (batch->ready() && batch->default_prevented) {
+            runtime.default_prevented = true;
+            event.StopPropagation();
+        }
+    }
+    if (ui_activation_target(engine, click).kind != UiActivationKind::Inert)
+        event.StopPropagation();
 }
 
 /** A bubbling, non-cancelable event a native edit fires at the control. */
@@ -162,6 +155,15 @@ static UiFontCascade* input_fonts() {
     return active_ui_runtime && active_ui_runtime->system_fonts
                ? active_ui_runtime->system_fonts->cascade()
                : nullptr;
+}
+
+void UiInputElement::OnAttributeChange(const Rml::ElementAttributes& changed) {
+    const auto type = changed.find("type");
+    if (type == changed.end() || !ascii_iequals(type->second.Get<Rml::String>(), "radio"))
+        return Rml::ElementFormControlInput::OnAttributeChange(changed);
+    auto checkbox = changed;
+    checkbox["type"] = "checkbox";
+    Rml::ElementFormControlInput::OnAttributeChange(checkbox);
 }
 
 bool UiInputElement::GetIntrinsicDimensions(Rml::Vector2f& dimensions, float& ratio) {
@@ -224,14 +226,6 @@ UiTextInputProperties ui_text_input_properties(const Rml::Element& control) {
 
 std::vector<DomEventTarget> UiRmlRuntime::event_path(Rml::Element* element) const {
     std::vector<DomEventTarget> path;
-#if BBLITE_UI_INLINE_SVG
-    // An SVG child the hit test found, and its SVG ancestors below the root.
-    if (auto* svg = dynamic_cast<UiSvgRootElement*>(element); svg && svg->hit_child)
-        if (const auto root = event_targets.find(element); root != event_targets.end())
-            for (auto node = *svg->hit_child; node.value != root->second.element;
-                 node = ui_element(engine, node).parent)
-                path.push_back(DomEventTarget::node(node));
-#endif
     for (auto* cursor = element; cursor; cursor = cursor->GetParentNode()) {
         if (const auto found = event_targets.find(cursor); found != event_targets.end())
             path.push_back(found->second);
@@ -241,46 +235,34 @@ std::vector<DomEventTarget> UiRmlRuntime::event_path(Rml::Element* element) cons
     return path;
 }
 
+std::vector<DomEventTarget> UiRmlRuntime::pointer_path(Rml::Element* hit) const {
+    auto path = event_path(hit);
+#if BBLITE_UI_INLINE_SVG
+    if (auto* svg = dynamic_cast<UiSvgRootElement*>(hit); svg && svg->hit_child)
+        if (const auto root = event_targets.find(hit); root != event_targets.end()) {
+            std::vector<DomEventTarget> shapes;
+            for (auto node = *svg->hit_child; node.value != root->second.element;
+                 node = ui_element(engine, node).parent)
+                shapes.push_back(DomEventTarget::node(node));
+            path.insert(path.begin(), shapes.begin(), shapes.end());
+        }
+#endif
+    return path;
+}
+
 bool UiRmlRuntime::sync_control_states(const std::vector<Rml::Element*>* roots,
                                        const std::vector<Rml::Element*>* self_elements,
                                        bool include_scheme) {
     bool changed = false;
-    const auto visit = [&](const auto& self, Rml::Element& element) -> void {
+    // Internal controls inherit the variables but are not scroll owners.
+    visit_ui_elements(*document, roots, self_elements, false, [&](Rml::Element& element) {
         if (sync_ui_scrollbar_element(element, scrollbar_properties)) {
             has_styled_scrollbars = true;
             changed = true;
         }
         if (include_scheme)
             changed = sync_ui_control_scheme_element(element, control_scheme_properties) || changed;
-        // Internal controls inherit the variables but are not scroll owners.
-        for (int index = 0; index < element.GetNumChildren(); ++index) {
-            auto* child = element.GetChild(index);
-            if (!rmlui_dynamic_cast<Rml::ElementText*>(child))
-                self(self, *child);
-        }
-    };
-    if (roots || self_elements) {
-        if (roots) {
-            for (Rml::Element* root : *roots)
-                if (root)
-                    visit(visit, *root);
-        }
-        if (self_elements) {
-            for (Rml::Element* element : *self_elements) {
-                if (!element)
-                    continue;
-                if (sync_ui_scrollbar_element(*element, scrollbar_properties)) {
-                    has_styled_scrollbars = true;
-                    changed = true;
-                }
-                if (include_scheme)
-                    changed = sync_ui_control_scheme_element(*element, control_scheme_properties) ||
-                              changed;
-            }
-        }
-    } else {
-        visit(visit, *document);
-    }
+    });
     return changed;
 }
 
@@ -297,9 +279,15 @@ void UiRmlRuntime::attach_listeners(ProjectedUiElement& projected, UiElementHand
     const bool editable =
         (record.tag == "input" || record.tag == "textarea" || record.tag == "select") &&
         (input_type == record.attributes.end() || input_type->second != "file");
+    // The program's document activates a label: RmlUi's shares its hover and press alone.
+    if (record.tag == "label")
+        if (auto* label = dynamic_cast<Rml::EventListener*>(projected.element))
+            projected.element->RemoveEventListener(Rml::EventId::Click, label, true);
+    const bool checkable = input_type != record.attributes.end() && record.tag == "input" &&
+                           (ascii_iequals(input_type->second, "checkbox") ||
+                            ascii_iequals(input_type->second, "radio"));
     auto* color = dynamic_cast<UiColorInput*>(projected.element);
     if (color) {
-        color->activate = [this, handle] { open_color_picker(handle); };
         for (const char* name : {"input", "change"}) {
             const std::string key = std::string("color-") + name;
             if (projected.event_listeners_attached[key])
@@ -308,7 +296,7 @@ void UiRmlRuntime::attach_listeners(ProjectedUiElement& projected, UiElementHand
             projected.event_listeners_attached[key] = true;
         }
     }
-    if (editable && !color && !projected.event_listeners_attached["form-change"]) {
+    if (editable && !color && !checkable && !projected.event_listeners_attached["form-change"]) {
         add_listener("form-change", "change");
         projected.event_listeners_attached["form-change"] = true;
     }
@@ -321,10 +309,6 @@ void UiRmlRuntime::attach_listeners(ProjectedUiElement& projected, UiElementHand
     if (!projected.event_listeners_attached["focus"]) {
         projected.element->AddEventListener(Rml::EventId::Focus, &focus_listener);
         projected.event_listeners_attached["focus"] = true;
-    }
-    if (!projected.click_listener_attached && ui_needs_click_listener(engine, record)) {
-        projected.element->AddEventListener(Rml::EventId::Click, &click_listener);
-        projected.click_listener_attached = true;
     }
     const auto add_shared_listener = [&](const std::string& type, const std::string& event) {
         auto& slot = shared_event_listeners[type];
@@ -346,13 +330,21 @@ void UiRmlRuntime::attach_listeners(ProjectedUiElement& projected, UiElementHand
     }
 }
 
-void UiRmlRuntime::open_color_picker(UiElementHandle handle) {
-    auto* color = dynamic_cast<UiColorInput*>(handle_at(projected_elements, handle).element);
+bool UiRmlRuntime::sync_color_picker() {
+    const auto& request = engine.ui_control_requests.color_picker;
+    if (projected_control_requests.color_picker.revision == request.revision)
+        return false;
+    projected_control_requests.color_picker = request;
+    auto* color =
+        request.element.value < projected_elements.size()
+            ? dynamic_cast<UiColorInput*>(handle_at(projected_elements, request.element).element)
+            : nullptr;
     if (!color || color->IsDisabled() || (color_popup && !color_popup->closed()))
-        return;
+        return false;
     color_popup = std::make_unique<UiColorPopup>(
         *context, *color, css_font_family,
         [this](std::string source) { return project_css(std::move(source)); });
+    return true;
 }
 
 bool UiRmlRuntime::sync_hover_state_element(std::uint32_t index,
@@ -594,11 +586,13 @@ bool UiRmlRuntime::sync_focus() {
             // RmlUi emits no new focus event when only the input modality changes.
             element->SetPseudoClass("focus-visible", own && engine.ui_focus_visible);
         }
-    } else if (auto* element = context->GetFocusElement()) {
+    } else if (auto* element = context->GetFocusElement();
+               element && element->GetOwnerDocument() == document) {
+        // The focus of a native popup, a document of its own, is not the program's to take.
         element->Blur();
         // RmlUi's Element::Blur() delegates to parent->Focus(), which fails when an ancestor
         // is also visibility:hidden / display:none; fall back to the visible document root.
-        if (context->GetFocusElement() == element && document)
+        if (context->GetFocusElement() == element)
             document->Focus(false);
     }
     // A shape's focus states select its SVG rules: both roots redraw.
@@ -614,10 +608,11 @@ bool UiRmlRuntime::sync_focus() {
 
 /** Applies the latest select() to its projected text control. */
 bool UiRmlRuntime::sync_text_selection() {
-    if (projected_text_selection_revision == engine.ui_text_selection_revision)
+    const auto& request = engine.ui_control_requests.text_selection;
+    if (projected_control_requests.text_selection.revision == request.revision)
         return false;
-    projected_text_selection_revision = engine.ui_text_selection_revision;
-    const auto selected = engine.ui_text_selection;
+    projected_control_requests.text_selection = request;
+    const auto selected = request.element;
     if (selected.value >= projected_elements.size())
         return false;
     auto* element = handle_at(projected_elements, selected).element;
@@ -777,7 +772,25 @@ static bool process_ui_wheel(UiRmlRuntime& runtime, Rml::Element* hover,
                                               RmlSDL::GetKeyModifierState());
 }
 
+UiElementHandle ui_rml_hit_canvas(const UiRmlRuntime& runtime) { return runtime.hit_canvas; }
+
+/** The side of the corner that drags a textarea, and the least one a drag leaves, in CSS pixels. */
+static constexpr float ui_minimum_resized_side = 15.f;
+
+/** `RmlSDL::InputEventHandler` for a key of the tape, whose modifiers no device holds. */
+static bool process_replayed_key(Rml::Context& context, const SDL_KeyboardEvent& key,
+                                 int modifiers) {
+    const auto identifier = RmlSDL::ConvertKey(key.key);
+    if (key.type == SDL_EVENT_KEY_UP)
+        return context.ProcessKeyUp(identifier, modifiers);
+    const bool unhandled = context.ProcessKeyDown(identifier, modifiers);
+    if (key.key != SDLK_RETURN && key.key != SDLK_KP_ENTER)
+        return unhandled;
+    return context.ProcessTextInput('\n') && unhandled;
+}
+
 bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
+    runtime.hit_canvas = {};
     if (event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
         runtime.update_density_ratio();
         return true;
@@ -822,46 +835,55 @@ bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
             runtime.native_touches.insert_or_assign(id, touch);
     }
     if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && event.button.button == SDL_BUTTON_LEFT) {
-        for (std::uint32_t i = 0; i < runtime.projected_elements.size(); ++i) {
-            const auto& record = runtime.engine.ui_elements.at(i);
-            auto* element = runtime.projected_elements[i].element;
-            if (record.retired || !element || record.tag != "textarea")
-                continue;
-            const UiElementHandle handle{i, record.generation};
-            const auto position = element->GetAbsoluteOffset(Rml::BoxArea::Border);
-            const auto dimensions = element->GetBox().GetSize(Rml::BoxArea::Border);
-            const auto pointer = runtime.context_point(event.button.x, event.button.y);
-            const auto grip = 16 * runtime.density_ratio;
-            if (pointer.x < position.x + dimensions.x - grip ||
-                pointer.x > position.x + dimensions.x ||
-                pointer.y < position.y + dimensions.y - grip ||
-                pointer.y > position.y + dimensions.y ||
-                runtime.cascaded_declaration(handle, record, "resize") != "vertical")
-                continue;
-            runtime.resizing = handle;
-            runtime.resize_start_y = pointer.y;
-            const auto area =
-                element->GetComputedValues().box_sizing() == Rml::Style::BoxSizing::BorderBox
-                    ? Rml::BoxArea::Border
-                    : Rml::BoxArea::Content;
-            runtime.resize_start_height = element->GetBox().GetSize(area).y;
-            SDL_CaptureMouse(true);
-            return false;
+        const auto pointer = runtime.context_point(event.button.x, event.button.y);
+        auto* element = runtime.context->GetElementAtPoint(pointer);
+        while (element && !rmlui_dynamic_cast<Rml::ElementFormControlTextArea*>(element))
+            element = element->GetParentNode();
+        const auto target = runtime.event_targets.find(element);
+        if (element && target != runtime.event_targets.end()) {
+            const auto axes = ui_resize_axes(*element, runtime.control_scheme_properties);
+            const auto corner = element->GetAbsoluteOffset(Rml::BoxArea::Padding) +
+                                element->GetBox().GetSize(Rml::BoxArea::Padding) - pointer;
+            const auto side = ui_minimum_resized_side * runtime.density_ratio;
+            if (axes && corner.x > 0 && corner.y > 0 && corner.x <= side && corner.y <= side) {
+                runtime.grip_drag = {ui_element_handle_at(runtime.engine, target->second.element),
+                                     axes, pointer,
+                                     element->GetBox().GetSize(Rml::BoxArea::Border)};
+                SDL_CaptureMouse(true);
+                return false;
+            }
         }
     }
-    if (runtime.resizing.value != invalid_handle) {
+    if (runtime.grip_drag) {
         if (event.type == SDL_EVENT_MOUSE_MOTION) {
-            const auto height =
-                std::max(20.0f * runtime.density_ratio,
-                         runtime.resize_start_height +
-                             runtime.context_point(event.motion.x, event.motion.y).y -
-                             runtime.resize_start_y);
-            ui_set_style_property(runtime.engine, runtime.resizing, "height",
-                                  std::to_string(height / runtime.density_ratio) + "px");
+            const auto& drag = *runtime.grip_drag;
+            auto* element = runtime.projected_elements.at(drag.element.value).element;
+            if (!element)
+                return false;
+            const auto& box = element->GetBox();
+            const auto edges =
+                element->GetComputedValues().box_sizing() == Rml::Style::BoxSizing::BorderBox
+                    ? Rml::Vector2f{}
+                    : box.GetSize(Rml::BoxArea::Border) - box.GetSize(Rml::BoxArea::Content);
+            const auto size =
+                drag.size + runtime.context_point(event.motion.x, event.motion.y) - drag.pointer;
+            const auto resize = [&](const char* property, float side, float edge) {
+                const float pixels =
+                    std::max(ui_minimum_resized_side, side / runtime.density_ratio) -
+                    edge / runtime.density_ratio;
+                const auto value = js::number_to_string(std::round(pixels)) + "px";
+                ui_set_style_property(runtime.engine, drag.element, property, value);
+                if (input && input->style_sink)
+                    input->style_sink(drag.element, property, value);
+            };
+            if (drag.axes.horizontal)
+                resize("width", size.x, edges.x);
+            if (drag.axes.vertical)
+                resize("height", size.y, edges.y);
             return false;
         }
         if (event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
-            runtime.resizing = {};
+            runtime.grip_drag.reset();
             return false;
         }
     }
@@ -889,18 +911,20 @@ bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
     }();
     auto* pointer_target =
         pointer_position ? runtime.context->GetElementAtPoint(*pointer_position) : nullptr;
-    const auto is_canvas_target = [&](Rml::Element* candidate) {
-        const auto target = runtime.event_targets.find(candidate);
-        return target != runtime.event_targets.end() &&
-               target->second.kind == DomEventTargetKind::Element &&
-               target->second.element < runtime.engine.ui_elements.size() &&
-               runtime.engine.ui_elements[target->second.element].external_gpu_canvas;
+    const auto find_hit_canvas = [&]() -> UiElementHandle {
+        const auto target = runtime.event_targets.find(pointer_target);
+        if (target == runtime.event_targets.end() ||
+            target->second.kind != DomEventTargetKind::Element ||
+            target->second.element >= runtime.engine.ui_elements.size() ||
+            !runtime.engine.ui_elements[target->second.element].external_gpu_canvas)
+            return {};
+        return ui_element_handle_at(runtime.engine, target->second.element);
     };
-    bool canvas_target = is_canvas_target(pointer_target);
+    runtime.hit_canvas = find_hit_canvas();
     runtime.default_prevented = false;
     Rml::Element* previous_focus = runtime.context->GetFocusElement();
     const bool replay_key = (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) &&
-                            event.key.which == ~0u;
+                            is_replayed_key(event.key);
     const int replay_modifiers =
         replay_key ? ((event.key.mod & SDL_KMOD_CTRL) ? Rml::Input::KM_CTRL : 0) |
                          ((event.key.mod & SDL_KMOD_SHIFT) ? Rml::Input::KM_SHIFT : 0)
@@ -917,10 +941,15 @@ bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
         ~FocusCause() {
             runtime.tab_direction = 0;
             runtime.pressing = false;
+            runtime.activation_key = UiActivationKey::None;
         }
     } cause{runtime};
     runtime.tab_direction = tab_direction;
     runtime.pressing = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+    if (event.type == SDL_EVENT_KEY_DOWN)
+        // The keys RmlUi clicks the focused element for.
+        runtime.activation_key =
+            event.key.key == SDLK_SPACE ? UiActivationKey::Space : UiActivationKey::Enter;
     // RmlSDL's button/wheel handlers rely on the context's last ProcessMouseMove position.
     // Sync the exact event coordinates first so rapid jump+click or same-frame move+down+up
     // sequences always hit-test the element under the pointer.
@@ -931,7 +960,7 @@ bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
                                           static_cast<int>(std::lround(pointer_position->y)),
                                           RmlSDL::GetKeyModifierState());
         pointer_target = runtime.context->GetElementAtPoint(*pointer_position);
-        canvas_target = is_canvas_target(pointer_target);
+        runtime.hit_canvas = find_hit_canvas();
     }
     // A press of any button moves focus. RmlUi moves it for the primary one alone.
     if (runtime.pressing && event.button.button != SDL_BUTTON_LEFT) {
@@ -943,11 +972,7 @@ bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
     }
     const bool result =
         event.type == SDL_EVENT_MOUSE_WHEEL ? process_ui_wheel(runtime, pointer_target, event.wheel)
-        : replay_key ? event.type == SDL_EVENT_KEY_DOWN
-                           ? runtime.context->ProcessKeyDown(RmlSDL::ConvertKey(event.key.key),
-                                                             replay_modifiers)
-                           : runtime.context->ProcessKeyUp(RmlSDL::ConvertKey(event.key.key),
-                                                           replay_modifiers)
+        : replay_key ? process_replayed_key(*runtime.context, event.key, replay_modifiers)
                      : RmlSDL::InputEventHandler(runtime.context, runtime.window, event);
     runtime.input_pseudo_states_dirty = true;
     if (runtime.default_prevented && event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
@@ -969,6 +994,7 @@ bool handle_ui_rml_event(UiRmlRuntime& runtime, SDL_Event& event) {
     // the scene's camera input. Its canceled defaults still remain canceled.
     // Conversely, a non-canvas UI overlay element (excluding root html/body) occludes
     // the canvas behind it even when RmlUi itself did not stop propagation (e.g. a <div>).
+    const bool canvas_target = runtime.hit_canvas.value != invalid_handle;
     if (pointer_position && pointer_target && !canvas_target) {
         const auto& tag = pointer_target->GetTagName();
         if (tag != "html" && tag != "body" && tag != "#root")

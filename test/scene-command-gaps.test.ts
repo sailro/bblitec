@@ -4,7 +4,6 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import {
     formatStabilityReport,
-    parseParityArguments,
     withoutVariable,
     type StabilityRunComparison,
 } from "../src/parity-scene.js";
@@ -17,6 +16,7 @@ import {
     writeSeekMeta,
 } from "../src/tooling/artifacts.js";
 import { nativeCaptureFrameBudget } from "../src/tooling/native-run.js";
+import { parseParityArguments } from "./parity-arguments.js";
 
 // The diagnosis tools' parseable pieces: the shared native-capture path
 // trio, the seek-bracket plan, the `--without` composition rules, and
@@ -192,7 +192,7 @@ test("stability at a seeked pose suppresses the golden columns and says why", ()
 });
 
 test("capture meta round-trips its provenance and stays readable to the seek reader", () => {
-    const directory = resolve(".cache", "capture-meta-roundtrip");
+    const directory = resolve("artifacts", "capture-meta-roundtrip");
     mkdirSync(directory, { recursive: true });
     const path = join(directory, "capture-meta.json");
     try {

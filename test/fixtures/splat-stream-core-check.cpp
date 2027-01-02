@@ -273,7 +273,7 @@ int main(int argc, char** argv) {
             input.camera_position = bbl::js::Tuple<3>{
                 camera.at(0.0).to_number(), camera.at(1.0).to_number(), camera.at(2.0).to_number()};
             input.target_height = number(frame, "targetHeight");
-            input.near = number(frame, "near");
+            input.near_ = number(frame, "near");
             input.max_splats = number(frame, "maxSplats");
             input.screen_error = number(frame, "screenError");
             input.lod_hysteresis = number(frame, "lodHysteresis");

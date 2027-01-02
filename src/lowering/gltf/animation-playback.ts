@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../../compiler/syntax.js";
 import type { LoweringContext } from "../context.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
 import type {
@@ -188,13 +189,12 @@ export function lowerGltfAnimationPlayback(
         ) {
             const remainder = remainderStore(statement, lowerer, indent);
             if (remainder) return remainder;
+            const variable = soleDeclaration(statement);
             if (
-                !ts.isVariableStatement(statement) ||
-                statement.declarationList.declarations.length !== 1
+                !variable ||
+                !ts.isIdentifier(variable.name) ||
+                !variable.initializer
             )
-                return undefined;
-            const variable = statement.declarationList.declarations[0]!;
-            if (!ts.isIdentifier(variable.name) || !variable.initializer)
                 return undefined;
             if (variable.name.text === "activeEngine")
                 return [
@@ -306,7 +306,7 @@ export function lowerGltfAnimationPlayback(
                     node.operatorToken.kind === ts.SyntaxKind.BarBarToken &&
                     context.expressionMatchesShape(node.left, "group.frameRate")
                 )
-                    return `bbl::js::or_number(${lowerer.expression(node.left)}, ${lowerer.expression(node.right)})`;
+                    return `bbl::js::number_or(${lowerer.expression(node.left)}, ${lowerer.expression(node.right)})`;
                 return undefined;
             },
             calls: new Map([
@@ -332,11 +332,8 @@ export function lowerGltfAnimationPlayback(
                 ],
             ]),
             statement(statement, _lowerer, indent) {
-                if (
-                    ts.isVariableStatement(statement) &&
-                    statement.declarationList.declarations.length === 1
-                ) {
-                    const variable = statement.declarationList.declarations[0]!;
+                const variable = soleDeclaration(statement);
+                if (variable) {
                     if (
                         ts.isIdentifier(variable.name) &&
                         variable.name.text === "ctrl" &&
@@ -435,14 +432,9 @@ export function lowerGltfAnimationPlayback(
                           indent,
                       );
                       if (remainder) return remainder;
+                      const variable = soleDeclaration(statement);
                       if (
-                          !ts.isVariableStatement(statement) ||
-                          statement.declarationList.declarations.length !== 1
-                      )
-                          return undefined;
-                      const variable =
-                          statement.declarationList.declarations[0]!;
-                      if (
+                          !variable ||
                           !ts.isIdentifier(variable.name) ||
                           variable.name.text !== "clip" ||
                           !variable.initializer

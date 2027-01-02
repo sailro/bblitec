@@ -27,7 +27,7 @@ import {
     type PostProcessEffect,
 } from "../../post-process-effects.js";
 import { doubleLiteral, stringLiteral } from "../../cpp-literals.js";
-import type { LoweringServices } from "../lowering-services.js";
+import type { ReachServices } from "../reach-services.js";
 import { tableEntry, type TableOption } from "../table-options.js";
 import type {
     PostProcessCompositeManifest,
@@ -52,7 +52,7 @@ const postProcessSampling: TableOption = {
  * composed pass and its manifest record take; `fail` refuses at a node of
  * it.
  */
-export interface TaskDescriptor extends Pick<LoweringServices, "fail"> {
+export interface TaskDescriptor extends Pick<ReachServices, "fail"> {
     /** The descriptor's own site. */
     readonly site: ts.Node;
     /** Its named properties, in source order. */
@@ -115,6 +115,15 @@ export interface TaskSpellings {
     sampleCount(name: string): string;
     /** A colour property, as a `bbl::Color4`. */
     color4(name: string): string;
+}
+
+/** A task's optional normalized `viewport`, as the two members a native pass keeps it in. */
+export function viewportCpp(given: boolean, spellings: TaskSpellings): string {
+    if (!given) return "false, bbl::NormalizedViewport{}";
+    const fields = ["x", "y", "width", "height"]
+        .map((field) => spellings.number("viewport", field))
+        .join(", ");
+    return `true, bbl::NormalizedViewport{${fields}}`;
 }
 
 /** A pass or a composite: what generation records of it, and its creation's options from what the run spells. */
@@ -187,11 +196,6 @@ export function decidePostProcessTask(
         cpp: (spellings) => {
             const source = spellings.texture("sourceTexture", "pass-source");
             const target = spellings.target("targetTexture");
-            const viewport = hasViewport
-                ? `bbl::NormalizedViewport{${["x", "y", "width", "height"]
-                      .map((field) => spellings.number("viewport", field))
-                      .join(", ")}}`
-                : "bbl::NormalizedViewport{}";
             const clear = descriptor.property("clear")
                 ? spellings.condition("clear")
                 : "true";
@@ -207,8 +211,8 @@ export function decidePostProcessTask(
                 `bbl::PostProcessTaskOptions{${stringLiteral(name)}, ` +
                 `{bbl::PostProcessPassOptions{${stringLiteral(name)}, ` +
                 `${shaderIndex}u, ${source}, ${target}, ${sampling}, ` +
-                `${alphaMode}u, ${hasViewport ? "true" : "false"}, ` +
-                `${viewport}, ${clear}, {${extraTextures.join(", ")}}, ` +
+                `${alphaMode}u, ${viewportCpp(hasViewport, spellings)}, ` +
+                `${clear}, {${extraTextures.join(", ")}}, ` +
                 `${camera}, {${params
                     .map((value) => doubleLiteral(value))
                     .join(", ")}}}}}`

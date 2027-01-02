@@ -21,7 +21,11 @@ import {
     shippingBuildState,
 } from "../src/shipping-iteration.js";
 import { contentDigest } from "../src/tooling/records.js";
-import { installVcpkgManifest } from "../src/vcpkg-install.js";
+import {
+    installVcpkgManifest,
+    vcpkgManifestHash,
+    installVcpkgManifestAsync,
+} from "../src/vcpkg-install.js";
 import { computeBuildStamp } from "../src/build-stamp.js";
 import {
     discoverDevelopmentTools,
@@ -1079,4 +1083,71 @@ test("size report exposes growth and shrinkage separately for executable and arc
         /growing \| 2\.00 \| \+1\.00 MiB \(100\.0%\) \| 0\.50 \| -0\.50 MiB \(-50\.0%\)/,
     );
     assert.match(report, /new \| 0\.00 \| New \| 0\.00 \| New/);
+});
+
+const sampleScene = applicationScenes[0]!;
+
+test("codec profiles share one RmlUi build, take json from the native feature table and ship without the native cache", () => {
+    const root = resolve("artifacts/shipping-plan-fixture");
+    const plan = shippingPlan(
+        root,
+        [
+            {
+                scene: sampleScene,
+                reached: {
+                    features: ["png", "ui"],
+                    codecs: ["png"],
+                    runtime: ["ui:rml"],
+                },
+            },
+            {
+                scene: { ...sampleScene, id: "second" },
+                reached: {
+                    features: ["webp", "ui", "json"],
+                    codecs: ["webp"],
+                    runtime: ["ui:rml", "loader:gltf"],
+                },
+            },
+        ],
+        undefined,
+        "win32",
+    );
+    assert.equal(plan.profiles.length, 2);
+    assert.notEqual(
+        plan.scenes[0]!.installedDirectory,
+        plan.scenes[1]!.installedDirectory,
+        "different codec sets still keep separate vcpkg profiles",
+    );
+    assert.equal(
+        plan.scenes[0]!.rmlUiDirectory,
+        plan.scenes[1]!.rmlUiDirectory,
+        "RmlUi directory is shared across codec profiles on the same triplet",
+    );
+    assert.equal(plan.profiles[0]!.features.includes("json"), false);
+    assert.equal(plan.profiles[1]!.features.includes("json"), true);
+
+    const winArgs = shippingConfigureArguments(
+        root,
+        plan.scenes[0]!,
+        { compiler: "cl", ninja: "ninja" },
+        "vcpkg.cmake",
+    );
+    assert.ok(winArgs.includes("-DBBLITE_NATIVE_CACHE=OFF"));
+    assert.match(vcpkgManifestHash(), /^[0-9a-f]{12}$/);
+    assert.equal(typeof installVcpkgManifestAsync, "function");
+
+    // The json vcpkg feature selection has a single owner (native/dependency-features.cmake).
+    const shippingDemosSrc = readFileSync("src/shipping-demos.ts", "utf8");
+    assert.doesNotMatch(shippingDemosSrc, /JSON_RUNTIME_FEATURES/);
+    const nativeCmake = readFileSync("native/CMakeLists.txt", "utf8");
+    assert.match(
+        nativeCmake,
+        /if\("json" IN_LIST BBLITE_DEPENDENCIES\)\s*find_package\(nlohmann_json/,
+        "native/CMakeLists.txt links the dependencies dependency-features.cmake selected",
+    );
+    assert.match(
+        nativeCmake,
+        /nlohmann_json::nlohmann_json/,
+        "native/CMakeLists.txt must still link nlohmann_json::nlohmann_json when json runtime features are active",
+    );
 });

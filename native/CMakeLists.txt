@@ -51,6 +51,7 @@ option(BBLITE_VISUAL_CAPTURE "Build screenshot and render-state capture" ${BBLIT
 option(BBLITE_CHECKED_HANDLES "Name the call site in native record handle refusals" OFF)
 
 include("${CMAKE_CURRENT_LIST_DIR}/dependency-features.cmake")
+set(BBLITE_DEPENDENCIES "${BBLITE_DEPENDENCIES}" CACHE INTERNAL "vcpkg.json features this build links")
 
 # A scene reaching a subsystem against a trimmed SDL that omitted it would
 # fail late and opaquely. The builder records capabilities explicitly; load
@@ -247,28 +248,6 @@ else()
 endif()
 include("${CMAKE_CURRENT_LIST_DIR}/backend-sources.cmake")
 
-# Omit pal_image.cpp when neither image codecs nor any runtime caller reaches
-# decode_image / encode_image / encode_image_data_url.
-set(BBLITE_PAL_IMAGE_ACTIVE OFF)
-if(
-    BBLITE_REQUIRED_IMAGE_CODECS
-    OR BBLITE_SDL_GPU_SOURCES
-    OR BBLITE_DAWN_SOURCES
-    OR "ui:rml" IN_LIST BBLITE_RUNTIME_FEATURES
-    OR "canvas:2d" IN_LIST BBLITE_RUNTIME_FEATURES
-    OR "image:canvas-encode" IN_LIST BBLITE_RUNTIME_FEATURES
-    OR "browser:image-bitmap" IN_LIST BBLITE_RUNTIME_FEATURES
-    OR "environment:procedural-sky" IN_LIST BBLITE_RUNTIME_FEATURES
-    OR "export:gltf" IN_LIST BBLITE_RUNTIME_FEATURES
-    OR "loader:gltf" IN_LIST BBLITE_RUNTIME_FEATURES
-    OR "loader:gltf-runtime" IN_LIST BBLITE_RUNTIME_FEATURES
-)
-    set(BBLITE_PAL_IMAGE_ACTIVE ON)
-endif()
-if(NOT BBLITE_PAL_IMAGE_ACTIVE)
-    list(FILTER BBLITE_RUNTIME_SOURCES EXCLUDE REGEX "/src/pal_image\\.cpp$")
-endif()
-
 # The PAL units whose preprocessed text depends on the generated tree only
 # through the activation macros they test (bblite/features/); the two
 # backend families, the window realm, the build stamp and the navigation
@@ -383,6 +362,19 @@ include("${BBLITE_NATIVE_ROOT}/asset-deployment.cmake")
 
 include("${BBLITE_NATIVE_ROOT}/shader-deployment.cmake")
 
+# Maps every consumer configuration onto the one an install carries, whichever
+# it is, so a multi-config generator can generate all of them.
+function(bblite_map_imported_configurations target)
+    set_target_properties(
+        ${target}
+        PROPERTIES
+        MAP_IMPORTED_CONFIG_RELEASE "Release;MinSizeRel;RelWithDebInfo"
+        MAP_IMPORTED_CONFIG_RELWITHDEBINFO "RelWithDebInfo;Release;MinSizeRel"
+        MAP_IMPORTED_CONFIG_MINSIZEREL "MinSizeRel;Release;RelWithDebInfo"
+        MAP_IMPORTED_CONFIG_DEBUG "Debug;Release;MinSizeRel;RelWithDebInfo"
+    )
+endfunction()
+
 if(BBLITE_SDL_DIR)
     # find_package prefers a cached SDL3_DIR from an earlier
     # configure; pin it to the requested install so switching
@@ -400,18 +392,10 @@ if(BBLITE_SDL_DIR)
     # Not REQUIRED: the shared guard below is the one refusal, and its
     # message names both ways to fix a missing SDL3.
     find_package(SDL3 CONFIG QUIET NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH PATHS "${SDL3_DIR}")
-    # Trimmed installs carry a single configuration (MinSizeRel); map
-    # every consumer configuration onto whichever exists.
+    # Trimmed installs carry a single configuration (MinSizeRel).
     foreach(bblite_sdl_target SDL3::SDL3-static SDL3::SDL3-shared)
         if(TARGET ${bblite_sdl_target})
-            set_target_properties(
-                ${bblite_sdl_target}
-                PROPERTIES
-                MAP_IMPORTED_CONFIG_RELEASE "Release;MinSizeRel;RelWithDebInfo"
-                MAP_IMPORTED_CONFIG_RELWITHDEBINFO "RelWithDebInfo;Release;MinSizeRel"
-                MAP_IMPORTED_CONFIG_MINSIZEREL "MinSizeRel;Release;RelWithDebInfo"
-                MAP_IMPORTED_CONFIG_DEBUG "Debug;Release;MinSizeRel;RelWithDebInfo"
-            )
+            bblite_map_imported_configurations(${bblite_sdl_target})
         endif()
     endforeach()
 else()
@@ -478,16 +462,8 @@ if(BBLITE_DAWN_SOURCES)
     find_package(Threads REQUIRED)
     # Installed Dawn packages carry a single configuration (Release for
     # the shared differential-gate library, MinSizeRel for the minimal
-    # static one); map every consumer configuration onto whichever
-    # exists so multi-config generators can generate all of them.
-    set_target_properties(
-        dawn::webgpu_dawn
-        PROPERTIES
-        MAP_IMPORTED_CONFIG_RELEASE "Release;MinSizeRel;RelWithDebInfo"
-        MAP_IMPORTED_CONFIG_RELWITHDEBINFO "RelWithDebInfo;Release;MinSizeRel"
-        MAP_IMPORTED_CONFIG_MINSIZEREL "MinSizeRel;Release;RelWithDebInfo"
-        MAP_IMPORTED_CONFIG_DEBUG "Debug;Release;MinSizeRel;RelWithDebInfo"
-    )
+    # static one).
+    bblite_map_imported_configurations(dawn::webgpu_dawn)
     # The Dawn twins of the selected SDL_GPU units (derived above).
     target_sources(bblite_native PRIVATE ${BBLITE_DAWN_SOURCES})
     target_link_libraries(bblite_core INTERFACE dawn::webgpu_dawn)
@@ -562,12 +538,12 @@ if(SDL3_FOUND AND BBLITE_REQUIRED_IMAGE_CODECS)
     endif()
 endif()
 
-if("text:layout" IN_LIST BBLITE_RUNTIME_FEATURES)
+if("text-layout" IN_LIST BBLITE_DEPENDENCIES)
     find_package(harfbuzz CONFIG REQUIRED)
     target_link_libraries(bblite_features INTERFACE harfbuzz::harfbuzz)
 endif()
 
-if("data:locale" IN_LIST BBLITE_RUNTIME_FEATURES)
+if("locale" IN_LIST BBLITE_DEPENDENCIES)
     if(WIN32)
         target_link_libraries(bblite_features INTERFACE icu)
     else()
@@ -576,7 +552,7 @@ if("data:locale" IN_LIST BBLITE_RUNTIME_FEATURES)
     endif()
 endif()
 
-if("platform:http" IN_LIST BBLITE_RUNTIME_FEATURES)
+if("http" IN_LIST BBLITE_DEPENDENCIES)
     if(WIN32)
         target_link_libraries(bblite_features INTERFACE winhttp)
     else()
@@ -585,7 +561,7 @@ if("platform:http" IN_LIST BBLITE_RUNTIME_FEATURES)
     endif()
 endif()
 
-if("platform:compression" IN_LIST BBLITE_RUNTIME_FEATURES)
+if("compression" IN_LIST BBLITE_DEPENDENCIES)
     find_package(ZLIB REQUIRED)
     target_link_libraries(bblite_features INTERFACE ZLIB::ZLIB)
     find_package(libdeflate CONFIG REQUIRED)
@@ -598,17 +574,14 @@ if("platform:compression" IN_LIST BBLITE_RUNTIME_FEATURES)
     else()
         message(FATAL_ERROR "libdeflate package found but exported no known libdeflate:: target.")
     endif()
-    target_compile_definitions(bblite_features INTERFACE BBLITE_HAS_LIBDEFLATE=1)
-else()
-    target_compile_definitions(bblite_features INTERFACE BBLITE_HAS_LIBDEFLATE=0)
 endif()
 
-if("platform:meshopt" IN_LIST BBLITE_RUNTIME_FEATURES)
+if("meshopt" IN_LIST BBLITE_DEPENDENCIES)
     find_package(meshoptimizer CONFIG REQUIRED)
     target_link_libraries(bblite_features INTERFACE meshoptimizer::meshoptimizer)
 endif()
 
-if("storage:indexeddb" IN_LIST BBLITE_RUNTIME_FEATURES)
+if("indexeddb" IN_LIST BBLITE_DEPENDENCIES)
     find_package(unofficial-sqlite3 CONFIG REQUIRED)
     target_link_libraries(bblite_features INTERFACE unofficial::sqlite3::sqlite3)
 endif()
@@ -737,7 +710,7 @@ endif()
 # The solver is reached only through `bblite/pal_physics.hpp`, whose
 # implementation is one translation unit the feature list selects
 # (`featureSources`). Nothing generated names Bullet.
-if("physics:world" IN_LIST BBLITE_RUNTIME_FEATURES)
+if("physics" IN_LIST BBLITE_DEPENDENCIES)
     find_package(Bullet CONFIG REQUIRED)
     target_compile_definitions(bblite_features INTERFACE BT_THREADSAFE=1)
     if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND
@@ -754,20 +727,20 @@ endif()
 # `bblite/pal_navigation.hpp`, whose implementation is one translation
 # unit the feature list selects (`featureSources`). Nothing generated
 # names Recast.
-if("navigation:recast" IN_LIST BBLITE_RUNTIME_FEATURES)
+if("navigation" IN_LIST BBLITE_DEPENDENCIES)
     find_package(recastnavigation CONFIG REQUIRED)
     target_link_libraries(bblite_features INTERFACE
             RecastNavigation::Recast
             RecastNavigation::Detour
     )
-    if("navigation:crowd" IN_LIST BBLITE_RUNTIME_FEATURES)
+    if("navigation-crowd" IN_LIST BBLITE_DEPENDENCIES)
         target_link_libraries(bblite_features INTERFACE RecastNavigation::DetourCrowd)
     endif()
     # The tile-cache arm's own dependency: the two RecastDemo files the
     # overlay port builds into a library from the same pinned commit. Only
     # a scene that asked for obstacles links it, which is the same fact
     # that decided which build call was emitted.
-    if("navigation:tile-cache" IN_LIST BBLITE_RUNTIME_FEATURES)
+    if("navigation-tile-cache" IN_LIST BBLITE_DEPENDENCIES)
         target_link_libraries(bblite_features INTERFACE RecastNavigation::DetourTileCache RecastNavigation::RecastNavigationTileCache
         )
     endif()
@@ -859,14 +832,7 @@ if("audio:engine" IN_LIST BBLITE_RUNTIME_FEATURES)
     endif()
 endif()
 
-if(
-    "export:gltf" IN_LIST BBLITE_RUNTIME_FEATURES OR
-    "loader:gltf" IN_LIST BBLITE_RUNTIME_FEATURES OR
-    "loader:gltf-runtime" IN_LIST BBLITE_RUNTIME_FEATURES OR
-    "loader:babylon" IN_LIST BBLITE_RUNTIME_FEATURES OR
-    "environment:env" IN_LIST BBLITE_RUNTIME_FEATURES OR
-    "data:json" IN_LIST BBLITE_RUNTIME_FEATURES
-)
+if("json" IN_LIST BBLITE_DEPENDENCIES)
     find_package(nlohmann_json CONFIG REQUIRED)
     target_link_libraries(bblite_features INTERFACE nlohmann_json::nlohmann_json)
     find_package(yyjson CONFIG REQUIRED)
@@ -984,12 +950,12 @@ if(BBLITE_MINSIZE AND BBLITE_MINSIZE_CODE)
     endif()
 elseif(MSVC)
     # Speed builds keep each function and datum in its own section, so the
-    # linker drops what nothing reaches. It folds nothing: identical
-    # read-only data would share one address, and the one-byte type tags
-    # (engine_object_tag, BaseEventRef::type_tag, a closure's tag) are
-    # identities by address. /DEBUG changes both defaults unless they are
-    # stated, also when the LINK environment variable supplies it; dropping
-    # excludes incremental linking.
+    # linker drops what nothing reaches. Folding identical sections is the
+    # size builds' (/OPT:ICF above): the type tags that are identities by
+    # address (engine_object_tag, BaseEventRef::type_tag, a closure's tag)
+    # are writable, which the linker never folds. /DEBUG changes both
+    # defaults unless they are stated, also when the LINK environment
+    # variable supplies it; dropping excludes incremental linking.
     target_compile_options(bblite_core INTERFACE /Gy /Gw)
     target_link_options(
         bblite_native
@@ -1062,7 +1028,7 @@ if(BBLITE_PCH AND (NOT BBLITE_NATIVE_CACHE_ACTIVE OR CMAKE_CXX_COMPILER_ID MATCH
         <sstream>
         <stdexcept>
     )
-    if(BBLITE_PAL_IMAGE_ACTIVE)
+    if("${BBLITE_NATIVE_ROOT}/src/pal_image.cpp" IN_LIST BBLITE_PAL_COMMON_SOURCES)
         list(PREPEND BBLITE_PCH_HEADERS <bblite/pal_image.hpp>)
     endif()
     if(BBLITE_BACKEND_SDL_GPU)

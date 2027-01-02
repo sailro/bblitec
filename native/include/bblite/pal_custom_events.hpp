@@ -42,18 +42,6 @@ create_custom_event(std::string type, js::JsonValue detail = js::JsonValue::null
     return event;
 }
 
-[[nodiscard]] inline PlatformCustomEvent custom_event_from_options(std::string type,
-                                                                   const js::JsonValue& options) {
-    if (options.is_null() || options.is_undefined())
-        return create_custom_event(std::move(type));
-    auto detail = options.get("detail");
-    if (detail.is_undefined())
-        detail = js::JsonValue::null_value();
-    return create_custom_event(std::move(type), std::move(detail), options.get("bubbles").truthy(),
-                               options.get("cancelable").truthy(),
-                               options.get("composed").truthy());
-}
-
 inline bool on_dom_custom(Engine& engine, DomEventTarget target, std::string type,
                           std::size_t identity,
                           DomEventListeners<PlatformCustomEvent>::Callback callback,
@@ -94,16 +82,7 @@ custom_event_target(const PlatformCustomEvent& event, bool current = false) {
     event.dom->path = target.kind == DomEventTargetKind::Document
                           ? std::vector<DomEventTarget>{target, DomEventTarget::window()}
                           : std::vector<DomEventTarget>{target};
-    dom_input(engine).custom.dispatch(
-        event,
-        [](auto& callback, const auto& value) {
-#if BBLITE_WORKERS
-            pal::EventLoop::current().dispatch_synchronous_callback([&] { callback(value); });
-#else
-            callback(value);
-#endif
-        },
-        &engine);
+    dom_input(engine).custom.dispatch(event, &engine);
     return !event.is_default_prevented();
 }
 

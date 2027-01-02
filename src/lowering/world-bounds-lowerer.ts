@@ -6,7 +6,11 @@ import type {
     PinnedNumericLowerer,
 } from "./pinned-numeric-lowerer.js";
 import { lowerObjectComponents } from "./pinned-function-lowerer.js";
-import { variableKind, soleBindingName } from "../compiler/syntax.js";
+import {
+    variableKind,
+    soleBindingName,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 
 const boundsModule = "src/mesh/mesh-world-bounds.ts";
 const thinInstanceBoundsModule =
@@ -50,8 +54,9 @@ export function worldAabbLaneBindings(
  * `src/mesh/mesh-world-bounds.ts` lowered whole for a translation unit that
  * frames or sizes a scene: `emptyWorldAabb`, `addRange` and
  * `expandWorldAabbForMesh`, in JavaScript-number width over the pin's
- * Float32Array boxes and world matrix. `WorldAabbMesh` carries the `Mesh`
- * members the expansion reads; each caller fills it from its native record.
+ * Float32Array boxes and world matrix. `WorldAabbMesh`
+ * (`bblite/units/world_bounds.hpp`, which every such unit includes) carries
+ * the `Mesh` members the expansion reads.
  * Emitted into an anonymous namespace by every unit that needs it;
  * `emptyAccumulator` adds `emptyWorldAabb` for a unit that seeds its own.
  *
@@ -132,12 +137,8 @@ export function lowerWorldAabbHelpers(
             calls: extra.calls ?? new Map(),
 
             statement: (statement, lowerer, indent) => {
-                if (
-                    !ts.isVariableStatement(statement) ||
-                    statement.declarationList.declarations.length !== 1
-                )
-                    return undefined;
-                const [local] = statement.declarationList.declarations;
+                const local = soleDeclaration(statement);
+                if (!local) return undefined;
                 if (
                     local &&
                     ts.isIdentifier(local.name) &&
@@ -150,7 +151,7 @@ export function lowerWorldAabbHelpers(
                         : undefined;
                 if (!literal) return undefined;
                 return [
-                    `${indent}const std::array<double, ${literal.elements.length}> ${soleBindingName(local!.name)}{${literal.elements
+                    `${indent}const std::array<double, ${literal.elements.length}> ${soleBindingName(local.name)}{${literal.elements
                         .map((element) => lowerer.expression(element))
                         .join(", ")}};`,
                 ];
@@ -295,28 +296,6 @@ export function lowerWorldAabbHelpers(
 // ${context.provenance(thinInstanceBoundsModule, "expandThinInstanceWorldBounds")}
 // The accumulator's keys (${lanes.join(", ")}) are lanes of one array.
 using WorldAabb = std::array<double, ${lanes.length}>;
-
-// The Mesh members expandWorldAabbForMesh reads: its object-local
-// Float32Array box, absent for a mesh without bounds, its world matrix, and
-// for a mesh carrying the thin-instance hook its instance matrices and count.
-struct WorldAabbMesh {
-    std::optional<std::array<float, 3>> bound_min;
-    std::optional<std::array<float, 3>> bound_max;
-    std::array<float, 16> world_matrix{};
-    bool thin_instance_world_bounds = false;
-    js::NumericArrayView instance_matrices;
-    double instance_count = 0.0;
-};
-
-// The hook's inputs off one native record: its flag, and the instance
-// retained Float32Array or Float64Array, with no CPU narrowing or copy.
-void read_thin_instance_world_bounds(WorldAabbMesh& target, const MeshRecord& mesh) {
-    target.thin_instance_world_bounds = mesh.thin_instance_world_bounds;
-    if (!target.thin_instance_world_bounds) return;
-    if (!mesh.thin_instances) throw std::runtime_error("Thin-instance world bounds require a pool.");
-    target.instance_matrices = thin_instance_matrix_values(*mesh.thin_instances);
-    target.instance_count = mesh.thin_instances->count;
-}
 
 void expand_thin_instance_world_bounds(WorldAabb& bounds, const WorldAabbMesh& mesh) {
 ${thinInstanceBounds}

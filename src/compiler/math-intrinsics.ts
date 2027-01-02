@@ -51,8 +51,6 @@ interface MathMember {
      * computes the same way ({@link foldMathCall}'s `formatted`).
      */
     readonly formatted?: (...values: number[]) => number;
-    /** The runtime the spelling needs beyond `<cmath>`. */
-    readonly reach?: "js-data" | "js-random";
     /** Whether two calls may answer differently, so the value cannot be folded or hoisted. */
     readonly impure?: true;
 }
@@ -117,7 +115,6 @@ export const MATH_MEMBERS: ReadonlyMap<string, MathMember> = new Map<
             arity: 1,
             cpp: (args) => `bbl::js::math_fround(${args.join(", ")})`,
             fold: Math.fround,
-            reach: "js-data",
         },
     ],
     [
@@ -126,7 +123,6 @@ export const MATH_MEMBERS: ReadonlyMap<string, MathMember> = new Map<
             arity: 1,
             cpp: (args) => `bbl::js::math_clz32(${args.join(", ")})`,
             fold: Math.clz32,
-            reach: "js-data",
         },
     ],
     ["exp", { arity: 1, cpp: cmath("exp"), formatted: Math.exp }],
@@ -137,7 +133,7 @@ export const MATH_MEMBERS: ReadonlyMap<string, MathMember> = new Map<
         {
             arity: 2,
             cpp: (args, statics) =>
-                exponentiationCall(args[0]!, args[1]!, statics?.[1]).cpp,
+                exponentiationCall(args[0]!, args[1]!, statics?.[1]),
             formatted: Math.pow,
         },
     ],
@@ -151,7 +147,6 @@ export const MATH_MEMBERS: ReadonlyMap<string, MathMember> = new Map<
             arity: 1,
             cpp: (args) => `bbl::js::round_js(${args.join(", ")})`,
             fold: Math.round,
-            reach: "js-data",
         },
     ],
     [
@@ -160,7 +155,6 @@ export const MATH_MEMBERS: ReadonlyMap<string, MathMember> = new Map<
             arity: 1,
             cpp: (args) => `bbl::js::math_sign(${args.join(", ")})`,
             fold: Math.sign,
-            reach: "js-data",
         },
     ],
     [
@@ -169,7 +163,6 @@ export const MATH_MEMBERS: ReadonlyMap<string, MathMember> = new Map<
             arity: 2,
             cpp: (args) => `bbl::js::math_imul(${args.join(", ")})`,
             fold: Math.imul,
-            reach: "js-data",
         },
     ],
     // Not `std::hypot`: it is two- or three-argument, so a quaternion
@@ -187,7 +180,6 @@ export const MATH_MEMBERS: ReadonlyMap<string, MathMember> = new Map<
             cpp: (args) => `bbl::js::hypot_js({${args.join(", ")}})`,
             rangeCpp: (range) => `bbl::js::hypot_js(${range})`,
             formatted: Math.hypot,
-            reach: "js-data",
         },
     ],
     [
@@ -195,7 +187,6 @@ export const MATH_MEMBERS: ReadonlyMap<string, MathMember> = new Map<
         {
             arity: 0,
             cpp: () => "bbl::js::random_js()",
-            reach: "js-random",
             impure: true,
         },
     ],
@@ -207,7 +198,6 @@ export const MATH_MEMBERS: ReadonlyMap<string, MathMember> = new Map<
             cpp: (args) => mathExtremeCall(name, args),
             rangeCpp: (range) => mathExtremeCpp(name, range),
             fold: (...values: number[]) => Math[name](...values),
-            reach: "js-data",
         },
     ]),
 ]);
@@ -255,13 +245,6 @@ export function describeMathArity(member: MathMember): string {
 
 interface MathConstant {
     readonly value: number;
-    /**
-     * The single-precision spelling a float sink takes, where the runtime
-     * has one: `bbl::pi`, and the two square roots as `<cmath>` calls over
-     * float literals. A constant without one is read at double width and
-     * narrowed by the sink like any other number.
-     */
-    readonly floatCpp?: string;
 }
 
 /** Every `Math` constant: a numeric reader folds it, and a float sink spells it. */
@@ -269,14 +252,14 @@ export const MATH_CONSTANTS: ReadonlyMap<string, MathConstant> = new Map<
     string,
     MathConstant
 >([
-    ["PI", { value: Math.PI, floatCpp: "bbl::pi" }],
+    ["PI", { value: Math.PI }],
     ["E", { value: Math.E }],
     ["LN2", { value: Math.LN2 }],
     ["LN10", { value: Math.LN10 }],
     ["LOG2E", { value: Math.LOG2E }],
     ["LOG10E", { value: Math.LOG10E }],
-    ["SQRT2", { value: Math.SQRT2, floatCpp: "std::sqrt(2.0f)" }],
-    ["SQRT1_2", { value: Math.SQRT1_2, floatCpp: "std::sqrt(0.5f)" }],
+    ["SQRT2", { value: Math.SQRT2 }],
+    ["SQRT1_2", { value: Math.SQRT1_2 }],
 ]);
 
 /** `Math.<constant>` where `Math` is the library's object, or undefined. */

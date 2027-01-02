@@ -28,7 +28,7 @@ test("native support cleanup expires complete keys and partial files while retai
         utimesSync(path, date, date);
         return path;
     };
-    const header = `headers/${"a".repeat(64)}`;
+    const header = `headers/${"a".repeat(16)}`;
     write(`${header}/bblite/generated.hpp`);
     write(`${header}/complete`);
     utimesSync(join(root, header, "bblite"), old, old);
@@ -78,8 +78,8 @@ test("native support cleanup never follows root, family or nested directory link
     const cache = join(root, "cache");
     mkdirSync(cache);
     link(join(cache, "sources"));
-    mkdirSync(join(cache, "headers", "a".repeat(64)), { recursive: true });
-    link(join(cache, "headers", "a".repeat(64), "linked-input"));
+    mkdirSync(join(cache, "headers", "a".repeat(16)), { recursive: true });
+    link(join(cache, "headers", "a".repeat(16), "linked-input"));
     assert.deepEqual(pruneNativeCache(cache, Number.MIN_VALUE), []);
     assert.ok(existsSync(target));
 });

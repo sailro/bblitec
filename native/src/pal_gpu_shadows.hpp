@@ -188,6 +188,8 @@ struct ShadowRefreshState {
      * last rendered.
      */
     std::vector<upstream::ShadowRefreshGate> gates;
+    /** How often each generator's map or receiver block changed, by handle: what a volume lit through it is reused by. */
+    std::vector<std::uint64_t> revisions;
     /**
      * Frame-graph texture recreation (a resize, a target added) released
      * every rendered map, so what the gate knows is rendered no longer
@@ -198,6 +200,8 @@ struct ShadowRefreshState {
         for (upstream::ShadowRefreshGate& gate : gates) {
             gate.rendered = false;
         }
+        for (std::uint64_t& revision : revisions)
+            ++revision;
     }
 };
 
@@ -254,6 +258,7 @@ inline void refresh_shadow_generators(const Scene& scene, Engine& engine,
         refresh.uploaded.resize(engine.shadow_generators.size(), false);
         refresh.enabled_uploads.resize(engine.shadow_generators.size());
         refresh.gates.resize(engine.shadow_generators.size());
+        refresh.revisions.resize(engine.shadow_generators.size(), 0u);
     }
     // The pin's own floating-origin offset for a shadow map:
     // `renderPcfShadowMap` and `renderEsmShadowMap` each read the active
@@ -349,6 +354,7 @@ inline void refresh_shadow_generators(const Scene& scene, Engine& engine,
                         visit(generator, handle, slot, block, true);
                         handle_at(refresh.blocks, handle) = block;
                         handle_at(refresh.uploaded, handle) = true;
+                        ++handle_at(refresh.revisions, handle);
                     });
             }
             const upstream::CsmCameraKey* csm_camera = nullptr;
@@ -410,6 +416,8 @@ inline void refresh_shadow_generators(const Scene& scene, Engine& engine,
                                plan.static_due.end() ||
                            std::find(plan.dynamic_due.begin(), plan.dynamic_due.end(), true) !=
                                plan.dynamic_due.end();
+                if (gate.due)
+                    ++handle_at(refresh.revisions, handle);
                 if (!published && handle_at(refresh.uploaded, handle))
                     return;
             } else
@@ -426,6 +434,9 @@ inline void refresh_shadow_generators(const Scene& scene, Engine& engine,
                                                               csm_camera, gate, fo_camera);
                 gate.due = due;
                 if (due) {
+                    // A map drawn again without a caster holds what it held,
+                    // but for a spot's, which a refresh clears.
+                    bool redrawn = true;
                     if (generator.filter == ShadowFilter::pcf_spot) {
                         upstream::update_pcf_spot_shadow(generator, light_record, eye);
                     } else {
@@ -436,6 +447,7 @@ inline void refresh_shadow_generators(const Scene& scene, Engine& engine,
                         // what it needs beside them -- the caster fit -- is
                         // the receiver half's, not the ESM's.
                         fitted_shadow_casters(engine, generator, refresh.casters);
+                        redrawn = !refresh.casters.empty();
 #if BBLITE_SHADOWS_ESM
                         if (generator.filter == ShadowFilter::esm_directional) {
                             upstream::update_esm_directional_shadow(generator, light_record,
@@ -444,9 +456,9 @@ inline void refresh_shadow_generators(const Scene& scene, Engine& engine,
 #endif
 #if BBLITE_SHADOWS_CSM
                             if (csm_fit) {
-                            upstream::update_csm_cascades(generator, light_record,
-                                                          handle_at(engine.cameras, scene.camera),
-                                                          aspect, refresh.casters);
+                            upstream::csm_fit_cascades(
+                                generator.csm_cascades, generator, light_record,
+                                handle_at(engine.cameras, scene.camera), aspect, refresh.casters);
                         } else
 #endif
                         {
@@ -454,6 +466,8 @@ inline void refresh_shadow_generators(const Scene& scene, Engine& engine,
                                                                     refresh.casters, eye);
                         }
                     }
+                    if (redrawn)
+                        ++handle_at(refresh.revisions, handle);
                 } else if (handle_at(refresh.uploaded, handle)) {
                     // A gated frame's fit did not run, so the block's bytes
                     // are provably the ones already uploaded: the pack, the
@@ -465,6 +479,8 @@ inline void refresh_shadow_generators(const Scene& scene, Engine& engine,
             notify_receivers(block);
             const bool moved =
                 !handle_at(refresh.uploaded, handle) || block != handle_at(refresh.blocks, handle);
+            if (moved)
+                ++handle_at(refresh.revisions, handle);
             handle_at(refresh.blocks, handle) = block;
             handle_at(refresh.uploaded, handle) = true;
             visit(generator, handle, slot, block, moved);

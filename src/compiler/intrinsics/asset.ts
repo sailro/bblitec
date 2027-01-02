@@ -1,12 +1,7 @@
 import { writable } from "../writable.js";
 import ts from "typescript";
 import { knownCondition } from "../values/model.js";
-import type {
-    CompileAsset,
-    Feature,
-    SplatFragmentManifest,
-    Value,
-} from "../types.js";
+import type { CompileAsset, Feature, SplatFragmentManifest } from "../types.js";
 import type { AssetRegistry } from "../asset-registry.js";
 import type { EntryOptions } from "../entry-options.js";
 import {
@@ -508,9 +503,19 @@ export function registerGltfContainer(
     context: GltfContainerContext,
     call: ts.Node,
     source: string,
-): Pick<Value, "asset" | "assetContainer"> & { asset: CompileAsset } {
+): {
+    readonly asset: CompileAsset;
+    /**
+     * Which of its document's containers this load made, in load order: the
+     * composed rows follow it (`CompileAsset.containerCount`).
+     */
+    readonly assetContainer?: number;
+} {
     const asset = context.assetRegistry.registerAsset(source, "gltf");
-    const container = context.assetRegistry.recordGltfContainerLoad(asset);
+    const container = context.assetRegistry.recordGltfContainerLoad(
+        asset,
+        call,
+    );
     const identity = {
         asset,
         ...(container !== undefined ? { assetContainer: container } : {}),

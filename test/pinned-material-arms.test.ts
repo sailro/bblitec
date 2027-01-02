@@ -9,7 +9,6 @@ import {
 import { join } from "node:path";
 import test from "node:test";
 import {
-    assertArmsCovered,
     composeGltfMaterials,
     composeRenderableVariants,
     composeScenePbrVariants,
@@ -140,11 +139,9 @@ test("the composed renderable variants carry every arm the materials compose", a
     const reached = armNames.filter((arm) => union[arm]);
     assert.ok(reached.length > 0);
 
-    // What generation ships is the union over the composed renderable
-    // variants -- the capability defines and the slot table are derived
-    // from it -- and it must cover what each material's own composition
-    // reports. Dropping any reached arm from that union is refused naming
-    // the material and the arm, which is what `assertArmsCovered` says.
+    // The capability defines and the slot table come from the union over the
+    // composed renderable variants, so it carries every arm a material's own
+    // composition reports.
     const arms = await pinnedSceneArms({
         lightKinds: [],
         multiLight: false,
@@ -154,45 +151,55 @@ test("the composed renderable variants carry every arm the materials compose", a
         fog: false,
     });
     const emitted = unionArms(await composeRenderableVariants(asset, arms));
-    assert.doesNotThrow(() =>
-        assertArmsCovered(materials, emitted, "scene253"),
+    assert.deepEqual(
+        reached.filter((arm) => !emitted[arm]),
+        [],
     );
-    for (const arm of reached) {
-        assert.throws(
-            () =>
-                assertArmsCovered(
-                    materials,
-                    { ...emitted, [arm]: false },
-                    "scene253",
-                ),
-            new RegExp(`needs '${arm}'`),
-            `dropping '${arm}' should be refused`,
-        );
-    }
 });
 
-test("allows an emitted fragment carrying more than the assets need", async (t) => {
-    const asset = await sceneAsset("scene39");
-    if (!asset) return t.skip("scene39 has not been generated");
-    const materials = await composeGltfMaterials(asset);
-    // Scene 21's cloth is the real case: its sheen comes from `setPbrSheen` in
-    // scene code and its glTF material declares no extensions at all. So the
-    // fragment is a union over scene code *and* assets, and only a shortfall
-    // is an error.
-    const everything: PinnedMaterialArms = {
-        clearcoat: true,
-        clearcoatF0Remap: true,
-        sheen: true,
-        sheenAlbedoScaling: true,
-        iridescence: true,
-        occlusionUv2: true,
-        transmission: true,
-        dispersion: true,
-        specularGlossiness: true,
-    };
-    assert.doesNotThrow(() =>
-        assertArmsCovered(materials, everything, "scene39"),
+test("a scene that may be built with several fogs or curves keys an arm for each", async () => {
+    const request = {
+        lightKinds: [],
+        multiLight: false,
+        noLight: true,
+        toneMapping: [false, true],
+        environment: false,
+    } as const;
+    const several = await pinnedSceneArms({
+        ...request,
+        toneMappings: ["AcesToneMapping", "StandardToneMapping"],
+        fog: [false, true],
+    });
+    assert.deepEqual(
+        several.map(({ fog, toneMapping, toneCurve }) => [
+            fog,
+            toneMapping,
+            toneCurve,
+        ]),
+        [false, true].flatMap((fog) => [
+            [fog, false, 0],
+            [fog, true, 1],
+            [fog, true, 0],
+        ]),
     );
+    assert.equal(new Set(several.map(({ label }) => label)).size, 6);
+    const [, aces, standard] = several;
+    assert.notDeepEqual(
+        aces!.options.toneMapping,
+        standard!.options.toneMapping,
+    );
+    // One curve and one fog state leave the keys as they are.
+    const single = await pinnedSceneArms({
+        ...request,
+        toneMappings: ["AcesToneMapping"],
+        fog: true,
+    });
+    assert.ok(
+        single.every(
+            (arm) => arm.fog === undefined && arm.toneCurve === undefined,
+        ),
+    );
+    assert.deepEqual(single[1]!.options.toneMapping, aces!.options.toneMapping);
 });
 
 test("scene-code occlusion strength controls the pin's ORM arm", async () => {

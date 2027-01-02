@@ -19,7 +19,6 @@ import {
     gltfCoreMaterialFields,
     lowerGltfMaterialAssembly,
 } from "../src/lowering/gltf/material-assembly.js";
-import { GltfLowerer } from "../src/lowering/gltf/loader.js";
 import { lowerGltfParserJson } from "../src/lowering/gltf/parser-json.js";
 import { lowerGltfMaterialTextures } from "../src/lowering/gltf/material-textures.js";
 import { lowerGltfFactorBake } from "../src/lowering/gltf/factor-bake.js";
@@ -31,7 +30,6 @@ import {
 } from "../src/typescript-transpile.js";
 import {
     cppFunction,
-    cppRecord,
     optionalNativeFixtureTools,
     runFixtureExecutable,
     runNativeFixtureCompiler,
@@ -128,6 +126,27 @@ test("animated base-color target groups refuse uses beyond captured membership",
         () => lowerGltfMaterialProperties(context),
         /Source base-color target membership/,
     );
+});
+
+test("a refusal inside a selected loader fragment names its pinned line", () => {
+    for (const [module, needle] of [
+        ["src/loader-gltf/load-gltf.ts", "maxAnisotropy: 4"],
+        ["src/loader-gltf/gltf-variants.ts", "maxAnisotropy: 4"],
+        ["src/loader-gltf/gltf-feature-registry.ts", "j.extensionsUsed?."],
+    ] as const) {
+        const unsupported = needle.startsWith("j")
+            ? "new Map(j).extensionsUsed?."
+            : "maxAnisotropy: new Map(4)";
+        const context = doctoredContext(module, needle, unsupported);
+        const text = context.sourceFile(module).text;
+        const line = text
+            .slice(0, text.indexOf(unsupported))
+            .split("\n").length;
+        assert.throws(
+            () => lowerGltfMaterialProperties(context),
+            (error: Error) => error.message.includes(`${module}:${line}:`),
+        );
+    }
 });
 
 function reversedMaterialRegistry(): LoweringContext {
@@ -234,10 +253,24 @@ function executableFunctions(
                     .runGltfMaterialFeatures!(...args),
         },
     };
+    const printer = ts.createPrinter();
     for (const target of functions) {
-        const source = ts.isMethodDeclaration(target.declaration)
-            ? `const selected = { ${target.declaration.getText()} }; exports.selected = selected.${target.name};`
-            : `${target.declaration.getText()}\nexports.selected = ${target.name};`;
+        const body = target.statements
+            .map((statement) =>
+                printer.printNode(
+                    ts.EmitHint.Unspecified,
+                    statement,
+                    target.file,
+                ),
+            )
+            .join("\n");
+        const parameters = target.parameters.map(
+            ({ name, optional }) => `${name}${optional ? "?" : ""}: any`,
+        );
+        const async = target.statements.some((statement) =>
+            new LoweringContext().hasNode(statement, ts.isAwaitExpression),
+        );
+        const source = `exports.selected = ${async ? "async " : ""}function (${parameters.join(", ")}) { ${body} };`;
         const file = ts.createSourceFile(
             target.module,
             source,
@@ -716,9 +749,6 @@ for (const [variant, context] of [
             executable = join(directory, "check.exe");
         const named = (name: string) =>
             lowered.functions.find((target) => target.name === name)!.cpp;
-        const loader = new GltfLowerer(context).lowerLoaderAdapter({
-            animationPointerMaterials: true,
-        }).source;
         writeFileSync(
             source,
             `#include <bblite/ts_runtime.hpp>
@@ -726,6 +756,7 @@ for (const [variant, context] of [
         #include <bblite/js_data.hpp>
         #include <bblite/pal_image_canvas.hpp>
         #include <bblite/runtime.hpp>
+        #include <bblite/units/gltf_materials.hpp>
         #include <array>
         #include <cassert>
         #include <fstream>
@@ -736,23 +767,7 @@ for (const [variant, context] of [
         #include <type_traits>
         namespace bbl {
             void enable_scene_transmission(Scene& scene) { scene.transmission_enabled = true; }
-            using JsonArray = ts::JsonValue::Array;
-            namespace upstream { struct ParsedGlbContainer {}; }
-            ${cppRecord(loader, "struct BufferViewInfo {")}
-            ${[
-                "ts::JsonValue required(",
-                "std::optional<ts::JsonValue> optional(",
-                "std::size_t unsigned_value(",
-                "std::string string_or(",
-                "std::vector<double> double_array(",
-                "std::optional<ts::JsonValue> texture_transform_value(",
-                "template <typename Prepared, typename Compute> auto take_prepared(Prepared* prepared,",
-                "template <typename Prepared, typename Compute> auto take_prepared(std::vector<Prepared>* prepared,",
-                "template <typename Prepared, typename Compute> auto read_prepared(const Prepared* prepared,",
-                "template <typename Prepared, typename Compute> auto read_prepared(const std::vector<Prepared>* prepared,",
-            ]
-                .map((signature) => cppFunction(loader, signature))
-                .join("\n")}
+            using namespace gltf_detail;
             ${lowerGltfParserJson(context)}
             ${lowerGltfMaterialAssembly(context)}
             ${lowerGltfFactorBake(context.sourceFile("src/math/color.ts"))}
@@ -820,7 +835,7 @@ for (const [variant, context] of [
                 const auto array = GltfPbrValue::array({GltfPbrValue{1.0}, GltfPbrValue{2.0}, GltfPbrValue{3.0}});
                 const auto document = ts::json_parse("[1,2,3]");
                 const GltfPbrValue source{document};
-                const auto storage = std::make_shared<std::vector<double>>(std::initializer_list<double>{1.0, 2.0, 3.0});
+                const auto storage = std::make_shared<bbl::js::NumberStorage>(std::initializer_list<double>{1.0, 2.0, 3.0});
                 const GltfPbrValue native{storage};
                 const auto before = allocation_count;
                 for (const auto& values : {array, source, native}) {
@@ -861,6 +876,16 @@ for (const [variant, context] of [
                 });
                 assert(calls == 3 && mapped.size() == 3 && mapped.at(1.0).number() == 20.0);
                 assert(mutable_array.undefined() && retained_array.size() == 4);
+            }
+            {
+                const auto storage = std::make_shared<bbl::js::NumberStorage>();
+                storage->push_back(1.0);
+                const GltfPbrValue numbers{storage};
+                numbers.set_at(0.0, GltfPbrValue{2.0});
+                numbers.set_at(3.0, GltfPbrValue{4.0});
+                assert(numbers.size() == 4 && numbers.at(0.0).number() == 2.0 && numbers.at(3.0).number() == 4.0);
+                assert(numbers.at(1.0).undefined() && numbers.at(2.0).undefined());
+                assert(numbers.elements()[1].undefined() && numbers.elements()[3].number() == 4.0);
             }
             {
                 const auto live = outstanding_allocations;
@@ -965,13 +990,13 @@ for (const [variant, context] of [
                 const auto fetcher = make_gltf_extension_image_fetcher(textures, resolve_image);
                 Engine engine;
                 unsigned decodes = 0;
-                load_material(engine, *core._rawMatDef, core, {}, {}, {}, images, textures,
+                store_material_record(engine, build_gltf_material(core, {}, {}, {}, images, textures,
                     {}, fetcher, false, features, false, false, false, nullptr, nullptr,
                     [&](const TextureData& texture) {
                         ++decodes;
                         return texture.bytes[0] == 1 ? pal::DecodedImage{2, 1, {10,40,60,255, 14,44,66,255}}
                             : pal::DecodedImage{2, 1, {20,3,5,255, 35,9,8,255}};
-                    });
+                    }));
                 assert(decodes == 2);
                 const auto& orm = engine.materials.back().metallic_roughness_texture;
                 assert(orm.rgba_width == 2 && orm.rgba_height == 1);
@@ -989,9 +1014,9 @@ for (const [variant, context] of [
                 const auto unassembled = ts::json_parse(R"({"materials":[{"pbrMetallicRoughness":{"metallicRoughnessTexture":{"index":0}},"occlusionTexture":{"index":1}}],"textures":[{"source":0},{"source":1}],"images":[{}]})");
                 assert(document_pairs(unassembled).empty());
                 const auto load_prepared = [&](GltfPreparedMaterials& prepared) {
-                    load_material(engine, *core._rawMatDef, core, {}, {}, {}, images, textures,
+                    store_material_record(engine, build_gltf_material(core, {}, {}, {}, images, textures,
                         {}, fetcher, false, features, false, false, false, nullptr, nullptr,
-                        [&](const TextureData&) { ++decodes; return pal::DecodedImage{}; }, false, nullptr, false, &prepared);
+                        [&](const TextureData&) { ++decodes; return pal::DecodedImage{}; }, false, nullptr, false, &prepared));
                 };
                 GltfPreparedMaterials prepared;
                 prepared.orm_composites[{0, 1}] = GltfLoadPromise<std::shared_ptr<const pal::DecodedImage>>{
@@ -1113,9 +1138,9 @@ for (const [variant, context] of [
                 const bool use_sampled = variant_material ? (sampled || gltf_pbr_variant_needs_sampler(document_value, GltfPbrValue{sampled}).truthy()) : sampled;
                 GltfSamplerContext sampler_context(source_textures.as_array(), source_samplers);
                 if (variant_material) sampler_context.default_sampler = std::make_shared<const TextureSamplerState>(gltf_variant_sampler_state());
-                load_material(engine, *core._rawMatDef, core, {}, {}, {}, JsonArray(8), source_textures.as_array(),
+                store_material_record(engine, build_gltf_material(core, {}, {}, {}, JsonArray(8), source_textures.as_array(),
                     source_samplers, variant_material ? variant_fetcher : extension_fetcher, false,
-                    features, extended, wrap, use_sampled, nullptr, &sampler_context, {}, variant_material);
+                    features, extended, wrap, use_sampled, nullptr, &sampler_context, {}, variant_material));
                 const auto& record = engine.materials.back();
                 const auto wanted_input = ts::JsonValue::from_native(row.at("expected").at(variant_material ? "variantProps" : "selectedProps"));
                 const GltfPbrValue wanted{wanted_input};
@@ -1123,8 +1148,8 @@ for (const [variant, context] of [
                     const auto expected = object.get(key, true);
                     assert(std::abs(actual - (expected.nullish() ? fallback : static_cast<float>(expected.number()))) < 1e-6f);
                 };
-                numeric(wanted, "metallicFactor", record.metallic_factor, 1);
-                numeric(wanted, "roughnessFactor", record.roughness_factor, 1);
+                numeric(wanted, "metallicFactor", static_cast<float>(record.metallic_factor), 1);
+                numeric(wanted, "roughnessFactor", static_cast<float>(record.roughness_factor), 1);
                 numeric(wanted, "reflectance", record.reflectance, .04f);
                 numeric(wanted, "_metallicF0Factor", record.metallic_f0_factor, 1);
                 numeric(wanted, "_specularWeight", record.specular_weight, 1);

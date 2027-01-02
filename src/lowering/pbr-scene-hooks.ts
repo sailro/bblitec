@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import type { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import type { PinnedBinding } from "./pinned-numeric-lowerer.js";
@@ -49,7 +50,7 @@ ${body}
  * alpha-test as well, matching upstream `setPbrAlphaCutoff`. The registration
  * is composition, done at generation.
  */
-export function lowerPbrAlphaCutoff(context: LoweringContext): string {
+export function assertPbrAlphaCutoff(context: LoweringContext): void {
     const module = "src/material/pbr/set-alpha-cutoff.ts";
     const { declaration } = context.functionDeclaration(
         module,
@@ -61,16 +62,6 @@ export function lowerPbrAlphaCutoff(context: LoweringContext): string {
         "mat._alphaCutOff = alphaCutOff;\n_registerPbrExt(pbrExt);",
         "PBR alpha-cutoff stamp",
     );
-    return `// ${context.provenance(module, "setPbrAlphaCutoff")}
-void set_pbr_alpha_cutoff(Engine& engine, MaterialHandle material, double alpha_cut_off) {
-    MaterialRecord& record = ${recordAt("engine.materials", "material")};
-    record.has_alpha_cutoff = true;
-    if (record.alpha_mode != MaterialAlphaMode::blend) {
-        record.alpha_mode = MaterialAlphaMode::mask;
-    }
-    record.alpha_cutoff = static_cast<float>(alpha_cut_off);
-}
-`;
 }
 
 /** Source-owned selection; frame-graph activation remains a separate adapter. */
@@ -144,13 +135,9 @@ export function lowerPbrTransmissionSelection(
                     );
                 return [`${indent}return false;`];
             }
+            const variable = soleDeclaration(statement);
             if (
-                !ts.isVariableStatement(statement) ||
-                statement.declarationList.declarations.length !== 1
-            )
-                return undefined;
-            const variable = statement.declarationList.declarations[0]!;
-            if (
+                !variable ||
                 !ts.isIdentifier(variable.name) ||
                 variable.name.text !== "mat" ||
                 !variable.initializer
@@ -389,11 +376,6 @@ export function lowerPbrSceneHookRegistry(context: LoweringContext): string {
         },
     );
     return `${lowerPbrTransmissionTransaction(context)}
-using PbrSceneHook = void (*)(Scene&, Engine&, const std::vector<MeshHandle>&);
-struct PbrSceneHookRegistry {
-    std::optional<js::Set<PbrSceneHook>> hooks;
-    std::vector<PbrSceneHook>* capture = nullptr;
-};
 // ${context.provenance(module, "_registerPbrSceneHook")}
 void register_pbr_scene_hook(PbrSceneHook hook) {
     auto& registry = js::realm_scratch<PbrSceneHookRegistry>();
@@ -410,7 +392,7 @@ js::Set<PbrSceneHook> get_pbr_scene_hooks() {
 ${getBody}
 }
 // ${context.provenance(builderModule, "buildPbrRenderables")}
-void run_pbr_scene_hooks_impl(Scene& scene, const std::vector<MeshHandle>& meshes) {
+[[maybe_unused]] void run_pbr_scene_hooks_impl(Scene& scene, const std::vector<MeshHandle>& meshes) {
 ${dispatch}
 }
 ${lowerPbrTransmissionSelection(context)}

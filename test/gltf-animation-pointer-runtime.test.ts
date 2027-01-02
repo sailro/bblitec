@@ -8,9 +8,6 @@ import { LoweringContext } from "../src/lowering/context.js";
 import { gltfAnimationPointerRuntimeCpp } from "../src/lowering/gltf/animation-pointer-runtime.js";
 import { lowerGltfAnimationPointerWriters } from "../src/lowering/gltf/animation-pointer-writers.js";
 import { GltfLowerer } from "../src/lowering/gltf/loader.js";
-import { gltfAnimationPointerOwnersCpp } from "../src/lowering/gltf/animation-pointer-owners.js";
-import { gltfMaterialValueRuntime } from "../src/lowering/gltf/material-value-runtime.js";
-import { gltfMaterialProjection } from "../src/lowering/gltf/material-projection.js";
 import { lowerGltfMaterialProperties } from "../src/lowering/gltf/material-properties.js";
 import {
     transpileCommonJs,
@@ -256,43 +253,22 @@ test("bound source writers retain aliases and refresh independent native materia
             ),
         }),
     );
-    const projection = gltfMaterialProjection(true);
     const file = resolve(directory, "check.cpp"),
         executable = resolve(directory, "check.exe");
     const spot = new LightLowerer(context).lowerSpotFactory().source;
     writeFileSync(
         file,
         `#include <bblite/runtime.hpp>
-#include <bblite/ts_runtime.hpp>
-#include <bblite/js_data.hpp>
+#include <bblite/units/gltf_animation_pointers.hpp>
 #include <bit>
 #include <cassert>
 #include <fstream>
 namespace bbl {
-const ts::JsonValue* optional(const ts::JsonValue::Object& value, std::string_view key) {
-    const auto found = value.find(key); return found == value.end() ? nullptr : &found->second;
-}
-std::size_t gltf_checked_index(double value) {
-    if (!std::isfinite(value) || value < 0 || std::floor(value) != value) throw std::runtime_error("Invalid index.");
-    return static_cast<std::size_t>(value);
-}
-struct GltfPbrObject;
-struct GltfMaterialTexture {
-    struct Identity { std::weak_ptr<GltfPbrObject> value; };
-    std::shared_ptr<Identity> identity = std::make_shared<Identity>();
-    int image = 7;
-    explicit operator bool() const { return true; }
-    GltfMaterialTexture clone() const { auto result = *this; result.identity = std::make_shared<Identity>(); return result; }
-};
-using GltfMaterialImage = std::shared_ptr<int>;
-${gltfMaterialValueRuntime}
-${["void gltf_pbr_number(", "void gltf_pbr_color(", "void gltf_pbr_transform("].map((signature) => cppFunction(projection, signature)).join("\n")}
-${cppFunction(new GltfLowerer(context).lowerLoaderAdapter().source, "ts::JsonValue required(")}
-${gltfAnimationPointerOwnersCpp}
+using namespace gltf_detail;
+const auto source_image = std::make_shared<GltfMaterialImageSource>(GltfMaterialImageSource{7});
 ${lowered.source}
 ${gltfAnimationPointerRuntimeCpp()}
 ${cppFunction(spot, "void refresh_spot_light_cone(")}
-struct GltfPbrContext { bool base_color_definition = false, base_color_module = false; };
 ${materialLowerings
     .map(
         (lowered, index) => `namespace white_${index} {
@@ -341,7 +317,7 @@ int main(int argc, char** argv) {
         }`,
             )
             .join("\n")}
-        auto shared_texture = GltfPbrValue{GltfMaterialTexture{}};
+        auto shared_texture = GltfPbrValue{GltfMaterialTexture{source_image}};
         shared_texture.set("uOffset", GltfPbrValue{11.0}); shared_texture.set("vOffset", GltfPbrValue{12.0});
         const auto private_texture = shared_texture.clone();
         owner.set(${JSON.stringify(path.at(-1))}, private_texture); props.set("_uboVersion", GltfPbrValue{0.0});
@@ -366,11 +342,11 @@ int main(int argc, char** argv) {
         .join("\n")}
     Engine engine; engine.materials.resize(2); engine.lights.resize(1);
     auto& material = engine.materials[0];
-    material.source_base_color_factor = std::make_shared<std::vector<double>>(std::initializer_list<double>{.1, .2, .3, .4});
-    material.roughness_factor = static_cast<float>(.123456789012345);
+    material.source_base_color_factor = std::make_shared<bbl::js::NumberStorage>(std::initializer_list<double>{.1, .2, .3, .4});
+    material.roughness_factor = .123456789012345;
     material.emissive_factor = Color3{.11f, .22f, .33f};
     material.index_of_refraction = 1.5f; material.source_refraction_intensity = 0.0;
-    auto props = GltfPbrValue::object(), texture = GltfPbrValue{GltfMaterialTexture{}}, refraction = GltfPbrValue::object(), subsurface = GltfPbrValue::object();
+    auto props = GltfPbrValue::object(), texture = GltfPbrValue{GltfMaterialTexture{source_image}}, refraction = GltfPbrValue::object(), subsurface = GltfPbrValue::object();
     refraction.set("intensity", GltfPbrValue{0.0}); refraction.set("indexOfRefraction", GltfPbrValue{1.5}); subsurface.set("refraction", refraction);
     props.set("_subsurface", subsurface); props.set("ormTexture", texture); props.set("_uboVersion", GltfPbrValue{1.0});
     props.set("roughnessFactor", GltfPbrValue{.123456789012345});
@@ -383,7 +359,7 @@ int main(int argc, char** argv) {
     assert(material.source_base_color_factor == publicArray && (*publicArray)[2] == .75);
     assert(props.get("baseColorFactor").at(1).number() == .5);
     assert(props.get("roughnessFactor").number() == .123456789012345);
-    assert(material.roughness_factor == static_cast<float>(.123456789012345));
+    assert(material.roughness_factor == .123456789012345);
     material.emissive_factor.g = .875f; material.roughness_factor = .625f; (*publicArray)[0] = .125;
     auto transmission = gltf_bind_animation_pointer(runtime, cases.as_object().at("transmission"));
     transmission(std::vector<float>{.375f}, 0.0);
@@ -413,7 +389,7 @@ int main(int argc, char** argv) {
     assert(!props.get("ormTexture").equals(texture) && props.get("ormTexture").get("uAng").number() == .75);
     const auto patch = ts::JsonValue::from_native(nlohmann::json::parse(R"({"path":["normalTexture"],"operation":"clone"})"));
     props.set("normalTexture", texture); gltf_pointer_material_patch(props, patch);
-    assert(!props.get("normalTexture").equals(texture) && props.get("normalTexture").texture().image == 7);
+    assert(!props.get("normalTexture").equals(texture) && props.get("normalTexture").texture().image == source_image);
     auto& light = engine.lights[0]; light.kind = LightKind::spot; refresh_spot_light_cone(light, .6);
     runtime->add_light(LightHandle{0}, ts::JsonValue::from_native(nlohmann::json::parse(R"({"kind":"spot","intensity":1,"range":1.7976931348623157e308,"diffuse":[0.1,0.2,0.3],"specular":[0.4,0.5,0.6],"spot":{"angle":0.6},"bumpVersion":true})")));
     bool present = false; int reads = 0, bumps = 0;
@@ -425,7 +401,7 @@ int main(int argc, char** argv) {
     animateLight(std::vector<float>{.5f}, 0.0); assert(reads == 1 && bumps == 0 && light.angle == .6);
     present = true; light.intensity = 3.0f;
     animateLight(std::vector<float>{.5f}, 0.0);
-    assert(reads == 2 && bumps == 1 && light.angle == 1.0 && light.cos_half_angle == static_cast<float>(std::cos(.5)) && light.intensity == 3.0f && light.range == std::numeric_limits<float>::max());
+    assert(reads == 2 && bumps == 1 && light.angle == 1.0 && light.cos_half_angle == std::cos(.5) && light.intensity == 3.0 && light.range == std::numeric_limits<double>::max());
     std::weak_ptr<GltfAnimationPointerRuntime> lifetime = runtime;
     base = {}; transmission = {}; uv = {}; animateIor = {}; animateThickness = {}; animateLight = {}; runtime.reset(); assert(lifetime.expired());
 }

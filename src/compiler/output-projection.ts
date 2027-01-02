@@ -1,6 +1,10 @@
 import type { Feature } from "./types.js";
-import { reachesShadowGenerator } from "../shadow-capabilities.js";
+import {
+    reachesShadowGenerator,
+    shadowGeneratorFeatures,
+} from "../shadow-capabilities.js";
 import { reachedGeneratedSources } from "../generated-sources.js";
+import { pinnedVec3Include } from "../lowering/pinned-vec3.js";
 
 /**
  * The output projection: the feature→sources authority and the renders
@@ -35,18 +39,23 @@ export const featureSources: Record<Feature, string[]> = {
     "platform:compression": ["src/pal_compression.cpp"],
     "platform:meshopt": ["src/pal_meshopt.cpp"],
     "platform:web-platform": ["src/pal_web_platform.cpp"],
-    "platform:idle-callbacks": [],
     "platform:media-stream": [],
     "image:runtime-decode": [],
     "browser:image-bitmap": ["src/pal_image.cpp"],
     "image:packaged-bytes": [],
     "image:canvas-encode": ["src/pal_image.cpp"],
-    "platform:window": ["src/pal_window_realm.cpp", "src/pal_media_query.cpp"],
-    "backend:sdl": ["src/pal_sdl.cpp", "src/pal_image.cpp"],
+    // Each GPU unit is named by its SDL_GPU file; CMake compiles the twin of
+    // every selected backend.
+    "platform:window": [
+        "src/pal_window_realm.cpp",
+        "src/pal_media_query.cpp",
+        "src/pal_sdl_gpu_window_presenter.cpp",
+    ],
+    "backend:sdl": ["src/pal_sdl.cpp"],
     "engine:device-recovery": [],
     "engine:dispose": [],
     "engine:gpu-retirement": [],
-    // Each backend binds the device at createEngine; CMake derives the Dawn twin.
+    // Each backend binds the device at createEngine.
     "engine:webgpu-device": ["src/pal_sdl_gpu_webgpu_device.cpp"],
     "engine:gpu-task-timing": [],
     "engine:screenshot": [],
@@ -76,6 +85,8 @@ export const featureSources: Record<Feature, string[]> = {
     "camera:free": [],
     "camera:configurable-free": [],
     "camera:geospatial": [],
+    "camera:geospatial-controls": [],
+    "camera:geospatial-fly": [],
     "camera:orthographic": [],
     "camera:world-matrix-version": [],
     "camera:view-projection": [],
@@ -85,7 +96,7 @@ export const featureSources: Record<Feature, string[]> = {
     "environment:dds": [],
     "environment:sky-atmosphere": [],
     "light:parameters": [],
-    "environment:procedural-sky": [],
+    "environment:procedural-sky": ["src/pal_image.cpp"],
     "background:ground": [],
     "background:dds-environment": [],
     "background:skybox": [],
@@ -101,10 +112,10 @@ export const featureSources: Record<Feature, string[]> = {
     "light:rect-area-lighting": [],
     "light:hierarchy": [],
     "light:rect-area-emission": [],
-    "export:gltf": [],
+    "export:gltf": ["src/pal_image.cpp"],
     "loader:babylon": [],
-    "loader:gltf": [],
-    "loader:gltf-runtime": [],
+    "loader:gltf": ["src/pal_image.cpp"],
+    "loader:gltf-runtime": ["src/pal_image.cpp"],
     "loader:gltf-variants": [],
     "loader:gltf-cameras": [],
     "loader:gltf-cpu-tangents": [],
@@ -128,21 +139,11 @@ export const featureSources: Record<Feature, string[]> = {
     ],
     "material:pbr": [],
     "material:source-texture-read": [],
-    "material:clearcoat": [],
-    "material:sheen": [],
-    "material:sheen-albedo-scaling": [],
-    "material:clearcoat-f0-remap": [],
-    "material:pbr-gamma-albedo": [],
     "material:pbr-alpha-cutoff": [],
-    "material:iridescence": [],
-    "material:lightmap": [],
     "material:bent-normal": [],
     "material:local-cubemap": [],
     "renderer:surface": [],
-    "material:anisotropy": [],
-    "material:metallic-reflectance": [],
     "material:tracking": [],
-    "material:emissive": [],
     "material:no-color-view": [],
     "material:node": [],
     "material:node-inputs": [],
@@ -151,9 +152,6 @@ export const featureSources: Record<Feature, string[]> = {
     "material:shader-declaration-lists": [],
     "material:shader-uniform-creation-lanes": [],
     "material:shader-slot-maps": [],
-    // Storage buffers are owned by the common runtime record and uploaded by
-    // whichever already-reached scene renderer is selected.
-    "material:shader-storage": [],
     "material:shader-external-texture": [],
     "material:standard": [],
     "material:standard-diffuse-render-texture": [],
@@ -194,7 +192,6 @@ export const featureSources: Record<Feature, string[]> = {
     "mesh:morph-targets": [],
     "mesh:visible": [],
     "mesh:opacity": [],
-    "mesh:pickable": [],
     "mesh:vat": [],
     "mesh:vat-instances": [],
     "mesh:vat-time": [],
@@ -221,12 +218,10 @@ export const featureSources: Record<Feature, string[]> = {
     "mesh:torus-knot": [],
     "mesh:tube": [],
     "mesh:parenting": [],
-    "mesh:clone": [],
     "mesh:geometry-access": [],
-    "math:normalize-vec3": [],
+    "math:vec3": [],
     "math:quaternion": [],
     "math:mat4-create": [],
-    "math:mat4-invert": [],
     "math:look-direction": [],
     "picking:ray": [],
     "picking:gpu": [],
@@ -244,10 +239,11 @@ export const featureSources: Record<Feature, string[]> = {
     "gizmo:rotation": [],
     "gizmo:scale": [],
     "gizmo:bounding-box": [],
-    "scene:remove": [],
     "scene:node-transforms": [],
     "scene:node-hierarchy": [],
     "scene:overlay": [],
+    "scene:late-environment": [],
+    "scene:disposal": [],
     "shadow:esm": [],
     "shadow:pcf": [],
     "shadow:pcf-directional": [],
@@ -260,7 +256,6 @@ export const featureSources: Record<Feature, string[]> = {
     "sprite:2d-depth-host": [],
     "sprite:2d-y-sort": [],
     "sprite:uv-scroll": [],
-    "sprite:custom-shader": [],
     "texture:file": [],
     "texture:compressed": [],
     "texture:ktx2": [],
@@ -284,7 +279,6 @@ export const featureSources: Record<Feature, string[]> = {
         "src/pal_physics_bullet_shapes.cpp",
         "src/pal_physics_bullet_bodies.cpp",
     ],
-    "physics:aggregate": [],
     "physics:queries": [],
     "physics:character-controller": [],
     "physics:container": [],
@@ -354,7 +348,6 @@ export const featureSources: Record<Feature, string[]> = {
     "audio:media-element": [],
     "sprite:billboard-axis-locked": [],
     "sprite:billboard-cutout": [],
-    "sprite:billboard-custom-shader": [],
     "renderer:sprite": ["src/pal_sdl_gpu_sprite.cpp"],
     "renderer:canvas": ["src/pal_sdl_gpu_sprite.cpp"],
     // The scene-less fullscreen-effect path: an EffectRenderer is its own
@@ -367,7 +360,6 @@ export const featureSources: Record<Feature, string[]> = {
     "frame-graph:resources": [],
     "frame-graph:surface-target": [],
     "frame-graph:target-disposal": [],
-    "frame-graph:color-view-state": [],
     "frame-graph:task-mesh-removal": [],
     "frame-graph:task-mesh-refresh": [],
     "frame-graph:render-task-transmission": [],
@@ -378,6 +370,7 @@ export const featureSources: Record<Feature, string[]> = {
     "frame-graph:task-build": [],
     "frame-graph:task-disposal": [],
     "frame-graph:task-method-slots": [],
+    "frame-graph:disposal": [],
     "frame-graph:live-task-add": [],
     "frame-graph:task-removal": [],
     // A standalone FrameGraphContext has its own task-only driver. It does
@@ -387,10 +380,18 @@ export const featureSources: Record<Feature, string[]> = {
     "effect:wrapper-disposal": [],
     "effect:task": [],
     "effect:task-scissor": [],
-    "renderer:scene": ["src/pal_sdl_gpu.cpp"],
+    "renderer:scene": [
+        "src/pal_sdl_gpu_scene_meshes.cpp",
+        "src/pal_sdl_gpu_scene_variants.cpp",
+        "src/pal_sdl_gpu_scene_textures.cpp",
+        "src/pal_sdl_gpu_scene_targets.cpp",
+        "src/pal_sdl_gpu.cpp",
+    ],
     "renderer:transmission": [],
     "material:pbr-linear-image-processing": [],
     "renderer:fog": [],
+    "renderer:late-fog": [],
+    "renderer:tone-mapping-curves": [],
     "renderer:clip-plane": [],
     "renderer:geometry-output": [],
     "renderer:post-process": [],
@@ -400,13 +401,7 @@ export const featureSources: Record<Feature, string[]> = {
     "texture:prefilter-cube": [],
     "renderer:ssr": [],
     "renderer:volumetric-fog": [],
-    "renderer:volumetric-fog-self-shadow": [],
-    "renderer:volumetric-fog-volumes": [],
-    "renderer:volumetric-fog-lights": [],
-    "renderer:volumetric-fog-clustered": [],
-    "renderer:volumetric-fog-transparency": [],
     "light:cookie": [],
-    "shadow:pcf-receiver-plane-bias": [],
     "material:standard-linear": [],
     "renderer:geometry-velocity": [],
     "flow-graph:interactivity": [],
@@ -415,6 +410,7 @@ export const featureSources: Record<Feature, string[]> = {
     // Dialogs, selected-path reads, and atomic downloads are isolated in
     // their own PAL unit. Blob/object-URL values stay header-only.
     "browser:file": ["src/pal_file.cpp"],
+    "browser:file-system": ["src/pal_file_system.cpp"],
     // The generated scene talks only to bblite's retained UI IR. RmlUi and
     // its SDL_GPU adapter remain an optional PAL implementation detail.
     "ui:rml": [
@@ -442,9 +438,6 @@ export const featureSources: Record<Feature, string[]> = {
     // Header-only value families: a scene includes each header only when
     // its lowering reaches the family.
     "data:bigint": [],
-    "data:symbol": [],
-    "data:crypto": [],
-    "data:tagged-template": [],
     // Web Storage's platform half. `localStorage` has no Babylon
     // declaration behind it, so like the frame conductor's timers it is a
     // PAL service -- and its own translation unit, so every other
@@ -456,6 +449,66 @@ export const featureSources: Record<Feature, string[]> = {
     // IndexedDB's platform half: SQLite, linked only where it is reached.
     "storage:indexeddb": ["src/pal_indexed_db.cpp"],
 };
+
+/**
+ * The scene driver's optional units, each compiled where a program renders a
+ * scene and reaches one of its features.
+ */
+const optionalSceneSources: readonly {
+    source: string;
+    features: readonly Feature[];
+}[] = [
+    {
+        source: "src/pal_sdl_gpu_scene_shadows.cpp",
+        features: shadowGeneratorFeatures,
+    },
+    {
+        source: "src/pal_sdl_gpu_scene_post_process.cpp",
+        features: ["renderer:post-process", "renderer:screen-space"],
+    },
+    {
+        source: "src/pal_sdl_gpu_scene_ssao.cpp",
+        features: ["renderer:ssao"],
+    },
+    {
+        source: "src/pal_sdl_gpu_scene_ssr.cpp",
+        features: [
+            "renderer:depth-pyramid",
+            "texture:prefilter-cube",
+            "renderer:ssr",
+        ],
+    },
+    {
+        source: "src/pal_sdl_gpu_scene_volumetric_fog.cpp",
+        features: ["renderer:volumetric-fog"],
+    },
+    {
+        source: "src/pal_sdl_gpu_scene_light_cookie.cpp",
+        features: ["light:cookie"],
+    },
+    {
+        source: "src/pal_sdl_gpu_scene_picking.cpp",
+        features: ["picking:gpu"],
+    },
+];
+
+/** The PAL units a feature set compiles, each once. */
+export function reachedRuntimeSources(features: readonly Feature[]): string[] {
+    return [
+        ...new Set([
+            ...features.flatMap((feature) => featureSources[feature]),
+            ...(features.includes("renderer:scene")
+                ? optionalSceneSources
+                      .filter((unit) =>
+                          unit.features.some((feature) =>
+                              features.includes(feature),
+                          ),
+                      )
+                      .map(({ source }) => source)
+                : []),
+        ]),
+    ];
+}
 
 export const featureOrder = Object.keys(featureSources) as Feature[];
 
@@ -476,14 +529,15 @@ export function asFeatures(names: readonly string[]): Feature[] {
  * same site, and its own implications follow in turn.
  */
 const featureImplications: Partial<Record<Feature, readonly Feature[]>> = {
-    "frame-graph:task-method-slots": [
-        "effect:wrapper",
+    "frame-graph:task-method-slots": ["effect:wrapper", "frame-graph:disposal"],
+    "frame-graph:disposal": [
         "frame-graph:task-disposal",
         "frame-graph:target-disposal",
     ],
     // The seam's fetch runs over the native HTTP transport.
     "platform:web-platform": ["platform:http"],
     "browser:image-bitmap": ["platform:web-objects", "image:runtime-decode"],
+    "browser:file-system": ["browser:file", "platform:web-objects"],
     "mesh:thin-instances": ["engine:gpu-retirement"],
     // The stream fetches its sources, decodes WebP images, retires GPU
     // generations behind the queue, parses JSON and collates source URLs.
@@ -545,6 +599,16 @@ const featureImplications: Partial<Record<Feature, readonly Feature[]>> = {
     "mesh:thin-instances-dynamic": ["mesh:thin-instances"],
     "mesh:thin-instance-gpu-culling": ["mesh:thin-instances"],
     "camera:view-projection": ["camera:world-matrix-version"],
+    // The controls listen on the canvas and the window, and pick the globe
+    // through the camera's view-projection matrix.
+    "camera:geospatial-controls": [
+        "camera:geospatial",
+        "camera:view-projection",
+        "input:dom",
+        "math:mat4-create",
+        "picking:ray",
+    ],
+    "camera:geospatial-fly": ["camera:geospatial"],
     "mesh:update-geometry": ["mesh:resize-geometry"],
     "compute:task-execution": [
         "compute:task",
@@ -624,9 +688,7 @@ export function projectFeatures(
     applicationSources: readonly string[],
     generatedSources = reachedGeneratedSources(features),
 ): { runtimeSources: string[]; generatedSources: string[]; cmake: string } {
-    const runtimeSources = [
-        ...new Set(features.flatMap((feature) => featureSources[feature])),
-    ];
+    const runtimeSources = reachedRuntimeSources(features);
     return {
         runtimeSources,
         generatedSources,
@@ -692,9 +754,6 @@ function webPlatformHeaders(
         ...(features.includes("platform:media-stream")
             ? ["pal_media_stream"]
             : []),
-        ...(features.includes("platform:idle-callbacks")
-            ? ["pal_idle_callbacks"]
-            : []),
         ...stored,
     ];
     return headers.filter(
@@ -728,9 +787,6 @@ interface MainCppProjection {
     imageDecodeReached: boolean;
     runtimeMeshProfiles?: boolean;
     jsRandomReached: boolean;
-    continuationStorageReached?: boolean;
-    /** A reached constructed promise can end a synchronous activation at its await. */
-    pendingActivations?: boolean;
     throwReached: boolean;
     postProcessCompositeCount: number;
     screenSpaceTaskCount: number;
@@ -750,8 +806,6 @@ export type MainIncludeProjection = Pick<
     | "imageDecodeReached"
     | "runtimeMeshProfiles"
     | "jsRandomReached"
-    | "continuationStorageReached"
-    | "pendingActivations"
     | "throwReached"
     | "postProcessCompositeCount"
     | "screenSpaceTaskCount"
@@ -864,7 +918,11 @@ export function renderMainIncludes(projection: MainIncludeProjection): string {
     // The geospatial factory, its orientation setter and the pinned
     // recompute both reach live in their own generated translation unit.
     const cameraGeospatialInclude = features.includes("camera:geospatial")
-        ? "#include <bblite/upstream/camera_geospatial.hpp>\n"
+        ? "#include <bblite/upstream/camera_geospatial.hpp>\n" +
+          (features.includes("camera:geospatial-controls") ||
+          features.includes("camera:geospatial-fly")
+              ? "#include <bblite/upstream/geospatial_controls.hpp>\n"
+              : "")
         : "";
     const cameraProjectionInclude =
         (projection.runtimeMeshProfiles &&
@@ -878,22 +936,17 @@ export function renderMainIncludes(projection: MainIncludeProjection): string {
     const clusteredInclude = features.includes("light:clustered")
         ? "#include <bblite/upstream/clustered_light.hpp>\n"
         : "";
-    // The pin's tuple normalization, which scene code calls by name.
-    const normalizeVec3Include = features.includes("math:normalize-vec3")
-        ? "#include <bblite/upstream/pinned_normalize_vec3.hpp>\n"
-        : "";
+    // The pin's Vec3 arithmetic, which scene code calls by name.
+    const vec3Include = features.includes("math:vec3") ? pinnedVec3Include : "";
     const lookDirectionInclude = features.includes("math:look-direction")
         ? "#include <bblite/upstream/pinned_look_direction.hpp>\n"
-        : "";
-    const mat4InvertInclude = features.includes("math:mat4-invert")
-        ? "#include <bblite/upstream/pinned_mat4_invert.hpp>\n"
         : "";
     const jsDataInclude =
         (features.includes("picking:ray")
             ? "#include <bblite/upstream/picking_ray.hpp>\n"
             : "") +
         (features.includes("math:quaternion")
-            ? "#include <bblite/upstream/pinned_quaternion.hpp>\n"
+            ? "#include <bblite/upstream/pinned_world_transform.hpp>\n"
             : "") +
         (features.includes("math:mat4-create")
             ? "#include <bblite/upstream/pinned_mat4_create.hpp>\n"
@@ -912,15 +965,6 @@ export function renderMainIncludes(projection: MainIncludeProjection): string {
             : "") +
         (features.includes("data:bigint")
             ? "#include <bblite/js_bigint.hpp>\n"
-            : "") +
-        (features.includes("data:symbol")
-            ? "#include <bblite/js_symbol.hpp>\n"
-            : "") +
-        (features.includes("data:crypto")
-            ? "#include <bblite/js_crypto.hpp>\n"
-            : "") +
-        (features.includes("data:tagged-template")
-            ? "#include <bblite/js_template.hpp>\n"
             : "") +
         (features.includes("data:json") && features.includes("input:dom")
             ? "#include <bblite/pal_custom_events.hpp>\n#include <bblite/pal_synthetic_events.hpp>\n"
@@ -962,6 +1006,9 @@ export function renderMainIncludes(projection: MainIncludeProjection): string {
             : "") +
         (features.includes("browser:file")
             ? "#include <bblite/js_file.hpp>\n"
+            : "") +
+        (features.includes("browser:file-system")
+            ? "#include <bblite/ir_file_system.hpp>\n"
             : "") +
         (projection.windowStorageReached
             ? "#include <bblite/pal_window_objects.hpp>\n"
@@ -1026,8 +1073,8 @@ ${(
     .filter(([feature]) => features.includes(feature))
     .map(([, header]) => `#include <bblite/${header}.hpp>\n`)
     .join("")}\
-${projection.continuationStorageReached ? "#include <bblite/continuation_storage.hpp>\n" : ""}${projection.pendingActivations ? "#include <bblite/js_synchronous_promise.hpp>\n" : ""}#include <bblite/pal.hpp>
-${features.includes("input:dom") ? "#include <bblite/pal_dom_events.hpp>\n" : ""}${workerInclude}${gamepadInclude}${textInclude}${jsDataInclude}${cameraMathInclude}${cameraGeospatialInclude}${cameraProjectionInclude}${clusteredInclude}${normalizeVec3Include}${lookDirectionInclude}${mat4InvertInclude}${spriteInclude}${billboardInclude}${spriteAnimationInclude}${nodeParticleInclude}${physicsInclude}${navigationInclude}${audioInclude}${imageInclude}${bakedMeshInclude}${uiInclude}${shadowInclude}${postProcessInclude}
+#include <bblite/pal.hpp>
+${features.includes("input:dom") ? "#include <bblite/pal_dom_events.hpp>\n" : ""}${workerInclude}${gamepadInclude}${textInclude}${jsDataInclude}${cameraMathInclude}${cameraGeospatialInclude}${cameraProjectionInclude}${clusteredInclude}${vec3Include}${lookDirectionInclude}${spriteInclude}${billboardInclude}${spriteAnimationInclude}${nodeParticleInclude}${physicsInclude}${navigationInclude}${audioInclude}${imageInclude}${bakedMeshInclude}${uiInclude}${shadowInclude}${postProcessInclude}
 #include <bblite/uncaught_error.hpp>
 #include <cmath>
 #include <exception>
@@ -1043,7 +1090,6 @@ ${features.includes("input:dom") ? "#include <bblite/pal_dom_events.hpp>\n" : ""
 export function standaloneMainCpp(options: {
     readonly body: string;
     readonly extraction?: boolean;
-    readonly pendingActivations?: boolean;
 }): string {
     return `
 int main(${options.extraction ? "int argc, char** argv" : ""}) {
@@ -1059,7 +1105,7 @@ ${
 }\
 ${options.body}
         return 0;
-    }${options.pendingActivations ? ' catch (const bbl::js::PendingActivation&) {\n        std::cerr << "Babylon Lite native error: the entry awaited a constructed promise still pending, which the synchronous lowering cannot resume.\\n";\n        return 1;\n    }' : ""} catch (...) {
+    } catch (...) {
         return bbl::report_uncaught_error(std::current_exception());
     }
 }

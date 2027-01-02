@@ -2,15 +2,18 @@ import ts from "typescript";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import {
+    numericValue,
+    propertyName,
     unwrapExpression,
     variableInitializer,
-    contractError,
 } from "./context.js";
+import { contractError } from "../source-location.js";
 import {
     sameSource,
     propertyPath,
     soleBindingName,
     unwrappedIdentifier,
+    soleDeclaration,
 } from "../compiler/syntax.js";
 
 export const WRAPPER_CORE = "@recast-navigation/core/dist/index.mjs";
@@ -35,7 +38,7 @@ export function wrapperModule(moduleSpecifier: string): ts.SourceFile {
 }
 
 /** The installed version of one `@recast-navigation` package. */
-export function wrapperPackageVersion(name: string): string {
+function wrapperPackageVersion(name: string): string {
     const require = createRequire(import.meta.url);
     const manifest: unknown = JSON.parse(
         readFileSync(require.resolve(`${name}/package.json`), "utf8"),
@@ -87,19 +90,12 @@ export function declarationOf(
     name: string,
     at: ts.Node,
 ): { index: number; declaration: ts.VariableDeclaration } {
-    const found = statements.flatMap((statement, index) =>
-        ts.isVariableStatement(statement) &&
-        statement.declarationList.declarations.length === 1 &&
-        ts.isIdentifier(statement.declarationList.declarations[0]!.name) &&
-        statement.declarationList.declarations[0]!.name.text === name
-            ? [
-                  {
-                      index,
-                      declaration: statement.declarationList.declarations[0]!,
-                  },
-              ]
-            : [],
-    );
+    const found = statements.flatMap((statement, index) => {
+        const declaration = soleDeclaration(statement);
+        return declaration && sameSource(declaration.name, name)
+            ? [{ index, declaration }]
+            : [];
+    });
     if (found.length !== 1 || !found[0]!.declaration.initializer) {
         return contractError(
             at,
@@ -264,4 +260,82 @@ export function provenance(
         `${wrapperPackageVersion(`@recast-navigation/${pack}`)}, lowered from ` +
         "the installed package."
     );
+}
+
+/** One class of the core package. */
+export function wrapperClassDeclaration(name: string): ts.ClassDeclaration {
+    const declaration = wrapperModule(WRAPPER_CORE).statements.find(
+        (statement): statement is ts.ClassDeclaration =>
+            ts.isClassDeclaration(statement) && statement.name?.text === name,
+    );
+    if (!declaration)
+        throw new Error(`${WRAPPER_CORE} no longer declares ${name}.`);
+    return declaration;
+}
+
+/** One method of a core package class, with its body. */
+export function wrapperMethod(
+    className: string,
+    name: string,
+): ts.MethodDeclaration & { body: ts.Block } {
+    const method = wrapperClassDeclaration(className).members.find(
+        (member): member is ts.MethodDeclaration & { body: ts.Block } =>
+            ts.isMethodDeclaration(member) &&
+            member.body !== undefined &&
+            propertyName(member.name) === name,
+    );
+    if (!method)
+        throw new Error(
+            `${WRAPPER_CORE} no longer declares ${className}.${name}.`,
+        );
+    return method;
+}
+
+/** An `{ x, y, z }` record's three numbers, refusing any other key set. */
+export function vectorLanes(
+    lanes: ReadonlyMap<string, number>,
+    label: string,
+): readonly [number, number, number] {
+    const [x, y, z] = (["x", "y", "z"] as const).map((axis) => lanes.get(axis));
+    if (
+        lanes.size !== 3 ||
+        x === undefined ||
+        y === undefined ||
+        z === undefined
+    ) {
+        throw new Error(`${label} is no longer an { x, y, z } of numbers.`);
+    }
+    return [x, y, z];
+}
+
+/** An object literal of plain numeric properties, by key. */
+export function numericObject(
+    initializer: ts.Expression,
+    file: ts.SourceFile,
+    label: string,
+): ReadonlyMap<string, number> {
+    const literal = unwrapExpression(initializer);
+    if (!ts.isObjectLiteralExpression(literal)) {
+        throw new Error(`${label} is no longer an object literal.`);
+    }
+    const defaults = new Map<string, number>();
+    for (const property of literal.properties) {
+        // A table built by spreading another one contributes its OWN keys
+        // here and nothing else, which is what makes the tile-cache arm's
+        // three readable apart from the solo defaults they extend.
+        if (ts.isSpreadAssignment(property)) {
+            continue;
+        }
+        if (
+            !ts.isPropertyAssignment(property) ||
+            !ts.isIdentifier(property.name)
+        ) {
+            throw new Error(`${label} no longer holds plain numeric defaults.`);
+        }
+        defaults.set(
+            property.name.text,
+            numericValue(property.initializer, file),
+        );
+    }
+    return defaults;
 }

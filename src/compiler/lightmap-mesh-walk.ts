@@ -11,6 +11,7 @@ import {
     equalityOperator,
     truthinessSelection,
     unwrapExpression,
+    soleDeclaration,
 } from "./syntax.js";
 import type { SceneMeshNamePredicate } from "./types.js";
 
@@ -210,13 +211,8 @@ export function foldedLightmapMeshWalk(
                 "carries no such proof.",
         );
     }
-    const declarations = ts.isVariableDeclarationList(walk.initializer)
-        ? walk.initializer.declarations
-        : [];
-    const binding =
-        declarations.length === 1 && ts.isIdentifier(declarations[0]!.name)
-            ? declarations[0]!.name.text
-            : undefined;
+    const name = soleDeclaration(walk.initializer)?.name;
+    const binding = name && ts.isIdentifier(name) ? name.text : undefined;
     if (binding === undefined) {
         context.fail(
             walk.initializer,

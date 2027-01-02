@@ -20,6 +20,35 @@
 
 namespace bbl::pal {
 
+/**
+ * `visit(element)` for each of `roots` and every element under it, then for each of
+ * `self_elements` alone, or for all of `document` when neither list is given. Text is skipped;
+ * `internal` includes the elements RmlUi adds to a control.
+ */
+template <typename Visit>
+void visit_ui_elements(Rml::Element& document, const std::vector<Rml::Element*>* roots,
+                       const std::vector<Rml::Element*>* self_elements, bool internal,
+                       const Visit& visit) {
+    const auto walk = [&](const auto& self, Rml::Element& element) -> void {
+        visit(element);
+        for (int index = 0; index < element.GetNumChildren(internal); ++index) {
+            auto* child = element.GetChild(index);
+            if (!rmlui_dynamic_cast<Rml::ElementText*>(child))
+                self(self, *child);
+        }
+    };
+    if (!roots && !self_elements)
+        walk(walk, document);
+    if (roots)
+        for (Rml::Element* root : *roots)
+            if (root)
+                walk(walk, *root);
+    if (self_elements)
+        for (Rml::Element* element : *self_elements)
+            if (element)
+                visit(*element);
+}
+
 inline void register_ui_background_properties() {
     Rml::StyleSheetSpecification::RegisterProperty("bbl-zero-clip", "0", false).AddParser("number");
     // The image longhands the PAL paints as a decorator, at their CSS initial values; the cascade
@@ -511,28 +540,7 @@ public:
             }
             changed = apply_shrink_to_fit_display(element, state, true) || changed;
         };
-        const auto walk = [&](const auto& self, Rml::Element& element) -> void {
-            check_one(element);
-            for (int i = 0; i < element.GetNumChildren(true); ++i) {
-                auto* child = element.GetChild(i);
-                if (!rmlui_dynamic_cast<Rml::ElementText*>(child))
-                    self(self, *child);
-            }
-        };
-        if (roots || self_elements) {
-            if (roots) {
-                for (Rml::Element* root : *roots)
-                    if (root)
-                        walk(walk, *root);
-            }
-            if (self_elements) {
-                for (Rml::Element* element : *self_elements)
-                    if (element)
-                        check_one(*element);
-            }
-        } else {
-            walk(walk, document);
-        }
+        visit_ui_elements(document, roots, self_elements, true, check_one);
         return changed;
     }
 

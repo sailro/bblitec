@@ -4,9 +4,15 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import test from "node:test";
 import { renderLoweredSourceUnits } from "../src/compiler/lowered-source-units.js";
-import { cppTokens } from "../src/compiler/cpp-identifiers.js";
+import {
+    cppTokens,
+    cppWithoutPayloads,
+} from "../src/compiler/cpp-identifiers.js";
 import { scanCode } from "../src/compiler/source-units.js";
 import { outlineLoweredBody } from "../src/compiler/lowered-body.js";
+import { LoweringContext } from "../src/lowering/context.js";
+import { GltfLowerer } from "../src/lowering/gltf-lowerer.js";
+import { lowerGltfRuntimeLoader } from "../src/lowering/gltf-runtime-loader.js";
 import {
     buildNativeFixture,
     optionalNativeFixtureTools,
@@ -33,6 +39,45 @@ test("unit weights count repeated names, not quoted data, comments or numeric su
     const { identifiers, weight } = scanCode(source);
     assert.deepEqual([...identifiers], [...new Set(names)]);
     assert.equal(weight, names.length);
+});
+
+test("quoted payloads are emptied, not what only looks quoted", () => {
+    assert.equal(
+        cppWithoutPayloads(
+            String.raw`f(1'000, "a\"b", '"', "c"); // it's "kept"
+        /* "kept" */ d = u8R"tag(a "quoted" b)tag"; VAR"e";`,
+        ),
+        String.raw`f(1'000, "", '"', ""); // it's "kept"
+        /* "kept" */ d = ""; VAR"";`,
+    );
+});
+
+test("a module that includes its fixed C++ is one unit", () => {
+    const path = "upstream/src/module.cpp";
+    const work = (name: string): string =>
+        `void ${name}() { ${"call();".repeat(13000)} }\n`;
+    const module = `namespace fixture {\nvoid call();\n${work("first")}${work("second")}}\n`;
+    assert.ok(renderLoweredSourceUnits(path, module).size > 1);
+    for (const source of [
+        `#include <bblite/units/fixture.hpp>\n${module}`,
+        `${module}#include <bblite/detail/fixture_impl.inl>\n`,
+    ])
+        assert.deepEqual(
+            [...renderLoweredSourceUnits(path, source)],
+            [[path, source]],
+        );
+});
+
+test("the glTF loaders are one unit each: their code inlines its own helpers", () => {
+    const context = new LoweringContext();
+    for (const { source } of [
+        new GltfLowerer(context).lowerLoaderAdapter({ animationPointer: true }),
+        lowerGltfRuntimeLoader(context),
+    ])
+        assert.deepEqual(
+            [...renderLoweredSourceUnits("upstream/src/loader.cpp", source)],
+            [["upstream/src/loader.cpp", source]],
+        );
 });
 
 test("packed lowered modules share private records, globals, statics and default arguments", (t) => {

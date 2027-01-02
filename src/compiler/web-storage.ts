@@ -1,13 +1,8 @@
-import type { DataType } from "./data-types.js";
-import { type Value } from "./types.js";
-
-const stringType: DataType = { kind: "string" };
-
-/** The reached Web Storage surface. */
-export const STORAGE_METHODS: ReadonlySet<string> = new Set([
-    "getItem",
-    "setItem",
-    "removeItem",
+/** The reached Web Storage methods, each with the area's native operation. */
+export const STORAGE_METHODS: ReadonlyMap<string, string> = new Map([
+    ["getItem", "get_item"],
+    ["setItem", "set_item"],
+    ["removeItem", "remove_item"],
 ]);
 
 /** Each Web Storage area: the native object its methods read, and the feature it reaches. */
@@ -22,35 +17,9 @@ export const WEB_STORAGE_AREAS = {
     },
 } as const;
 
-/**
- * A storage object and its methods. Each method reads the area's own
- * operation from the object, so `cpp` must name an already evaluated area.
- */
-export function storageValue(cpp: string): Value {
-    const method = (
-        name: string,
-        parameters: DataType[],
-        result?: DataType,
-    ): Value => ({
-        kind: "data",
-        cpp: `(${cpp})->${name}`,
-        dataType: {
-            kind: "function",
-            parameters,
-            ...(result ? { result } : {}),
-        },
-    });
-    return {
-        kind: "record",
-        cpp,
-        dataType: { kind: "storage" },
-        recordProperties: {
-            getItem: method("get_item", [stringType], {
-                kind: "optional",
-                inner: stringType,
-            }),
-            setItem: method("set_item", [stringType, stringType]),
-            removeItem: method("remove_item", [stringType]),
-        },
-    };
+/** A Web Storage area held as a value (`storage_value`): one object a realm. */
+export function webStorageAreaCpp(
+    area: keyof typeof WEB_STORAGE_AREAS,
+): string {
+    return `bbl::ir::storage_value(${WEB_STORAGE_AREAS[area].cpp})`;
 }

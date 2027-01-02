@@ -41,6 +41,10 @@ struct NodeMaterialInputsState {
 
 double set_node_input_scalar(const NodeInputHandle& input, double value);
 
+/** The environment a renderable of `material` built now binds; null for a graph that reads none. */
+std::shared_ptr<const SampledEnvironment> sample_node_environment(SceneState& scene,
+                                                                  const MaterialRecord& material);
+
 /** Scene-core keys a group by each material's distinct _buildGroup function. */
 struct NodeMaterialGroupState {
     MaterialHandle initial_material;
@@ -69,12 +73,6 @@ inline js::Nullable<StoredTexture> set_node_input_texture(const NodeInputHandle&
     }
     input->texture = std::move(texture);
     return input->texture;
-}
-
-inline std::string node_input_type(const NodeInputHandle& input) {
-    if (!input)
-        throw std::runtime_error("Node input handle is absent.");
-    return input->type;
 }
 
 } // namespace bbl

@@ -5,14 +5,16 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { LoweringContext } from "../src/lowering/context.js";
 import { GizmoLowerer } from "../src/lowering/gizmo-lowerer.js";
-import { lowerPointerDrag } from "../src/lowering/pointer-drag-lowerer.js";
+import { pinnedVec3Header } from "../src/lowering/pinned-vec3.js";
+import { pinnedWorldTransformHeader } from "../src/lowering/pinned-world-transform.js";
 import { lowerRotationPointerDrag } from "../src/lowering/rotation-pointer-drag-lowerer.js";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
 import {
-    cppFunction,
+    cppRecord,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
+import { nativeUnitSource } from "./unit-native-sources.js";
 
 const tools = optionalNativeFixtureTools();
 test(
@@ -23,6 +25,14 @@ test(
         mkdirSync(output, { recursive: true });
         const context = new LoweringContext();
         const source = join(output, "rotation.cpp");
+        writeFileSync(
+            join(output, "pinned_vec3.hpp"),
+            pinnedVec3Header(context),
+        );
+        writeFileSync(
+            join(output, "pinned_world_transform.hpp"),
+            pinnedWorldTransformHeader(context),
+        );
         const parent = [0, 0, -2, 0, 0, 3, 0, 0, -4, 0, 0, 0, 7, 8, 9, 1];
         writeFileSync(
             source,
@@ -31,14 +41,19 @@ test(
 #include <cmath>
 #include <iostream>
 #include <iomanip>
+#include "pinned_vec3.hpp"
+#include "pinned_world_transform.hpp"
 namespace bbl {
+${cppRecord(nativeUnitSource("units/mat4_decompose.hpp"), "struct PinnedQuat {")}
 ${new GizmoLowerer(context, ["gizmo:plane-rotation"])["mathHelpers"]()}
-${cppFunction(lowerPointerDrag(context), "double drag_dot(")}
 namespace upstream {
 std::array<float,16> mesh_world_matrix(Engine&, const MeshRecord&) { return {1,0,0,0,0,1,0,0,0,0,1,0,2,3,4,1}; }
 std::array<float,16> transform_node_world(Engine&, TransformNodeHandle) { return {${parent.join(",")}}; }
 }
-void set_mesh_rotation_quaternion(Engine& engine, MeshHandle handle, Vec4 q) { engine.meshes[handle.value].rotation_quaternion = q; }
+void set_mesh_rotation_quaternion(Engine& engine, MeshHandle handle, Vec4 q) {
+    engine.meshes[handle.value].rotation_quaternion = q;
+    engine.meshes[handle.value].has_rotation_quaternion = true;
+}
 ${lowerRotationPointerDrag(context)}
 }
 int main() {
@@ -49,7 +64,7 @@ int main() {
     for (const bool parented : {false, true}) {
         engine.meshes[0].transform_parent = parented ? bbl::TransformNodeHandle{0} : bbl::TransformNodeHandle{};
         for (const double angle : {0.0, 0.2, -0.6, 1.1}) {
-            engine.meshes[0].rotation_quaternion = {static_cast<float>(std::sin(.15)),0,0,static_cast<float>(std::cos(.15))};
+            bbl::set_mesh_rotation_quaternion(engine, bbl::MeshHandle{0}, {static_cast<float>(std::sin(.15)),0,0,static_cast<float>(std::cos(.15))});
             bbl::drag_rotate(engine, bbl::MeshHandle{0}, {3,3,4}, {2+std::cos(angle),3+std::sin(angle),4}, {0,0,1});
             const auto q = engine.meshes[0].rotation_quaternion;
             std::cout << q.x << ' ' << q.y << ' ' << q.z << ' ' << q.w << '\\n';

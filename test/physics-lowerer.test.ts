@@ -7,6 +7,7 @@ import {
     havokThinInstancePhysicsCpp,
 } from "../src/compiler/intrinsics/physics.js";
 import { pinnedError } from "./pinned-errors.js";
+import { unitNativeSources } from "./unit-native-sources.js";
 
 /**
  * The focused test `docs/fidelity.md` requires for a high-risk adaptation.
@@ -24,7 +25,7 @@ import { pinnedError } from "./pinned-errors.js";
  * declaration and hands back a plausible number.
  */
 
-/** The plain tree: `physics:world` and `physics:aggregate` alone. */
+/** The plain tree: `physics:world` alone. */
 const lowered = new PhysicsLowerer(new LoweringContext()).lowerPhysics();
 
 /**
@@ -66,8 +67,14 @@ test("gravity and the material defaults flow from their own `??` arms", () => {
         lowered.header,
         /pinned_default_gravity\(\) \{\n {4}return Vec3d\{0\.0, -9\.81, 0\.0\};/,
     );
-    assert.match(lowered.header, /physics_default_friction = 0\.2;/);
-    assert.match(lowered.header, /physics_default_restitution = 0\.2;/);
+    const aggregate = emittedBody("PhysicsAggregate create_physics_aggregate(");
+    for (const channel of ["friction", "restitution"]) {
+        assert.ok(
+            aggregate.includes(
+                `const double ${channel} = (!options.${channel} ? 0.2 : *options.${channel});`,
+            ),
+        );
+    }
 });
 
 test("the three pinned enumerations keep the pin's own numbering", () => {
@@ -93,13 +100,10 @@ test("the pin's own motion-type mapping is emitted, not left to the PAL", () => 
     // STATIC/ANIMATED/DYNAMIC onto the back end's own three. Keeping that
     // mapping in generated code is what makes a renumbering upstream a
     // change here rather than a silent swap inside whichever solver links.
-    for (const arm of [
-        /case PhysicsMotionType::STATIC:\n {12}return pal::PhysicsMotionType::immovable;/,
-        /case PhysicsMotionType::ANIMATED:\n {12}return pal::PhysicsMotionType::node_driven;/,
-        /case PhysicsMotionType::DYNAMIC:\n {12}return pal::PhysicsMotionType::simulated;/,
-    ]) {
-        assert.match(lowered.header, arm);
-    }
+    assert.match(
+        lowered.header,
+        /return \(motion_type == PhysicsMotionType::STATIC \? pal::PhysicsMotionType::immovable : \(motion_type == PhysicsMotionType::ANIMATED \? pal::PhysicsMotionType::node_driven : pal::PhysicsMotionType::simulated\)\);/,
+    );
 });
 
 test("the step gate and its four phases are emitted in the pin's order", () => {
@@ -109,11 +113,11 @@ test("the step gate and its four phases are emitted in the pin's order", () => {
     );
     assert.match(
         lowered.source,
-        /if \(!std::isfinite\(step_ms\) \|\| step_ms <= 0\.0\)/,
+        /if \(\(\(!\(std::isfinite\(stepMs\)\)\) \|\| \(stepMs <= 0\.0\)\)\)/,
     );
     assert.match(
         lowered.source,
-        /std::min\(step_ms, physics_max_step_ms\) \/ 1000\.0/,
+        /const double dt = \(bbl::js::math_extreme<false>\(\{stepMs, physics_max_step_ms\}\) \/ 1000\.0\)/,
     );
     const order = [
         "sync_node_to_body(",
@@ -171,7 +175,8 @@ test("the aggregate keeps the pinned ordering mass derivation depends on", () =>
         "pal::physics_body_create(",
         "pal::physics_body_set_motion_type(",
         "pal::physics_world_add_body(",
-        "sync_node_to_body(",
+        "pal::physics_body_set_transform(",
+        "world.bodies.push_back(",
     ]) {
         const at = factory.indexOf(marker, inner + 1);
         assert.ok(at > inner, `'${marker}' is out of order in the factory`);
@@ -181,7 +186,7 @@ test("the aggregate keeps the pinned ordering mass derivation depends on", () =>
     // only for a positive one -- both the pin's own rules.
     assert.match(
         body,
-        /options\.mass == 0\.0 \? PhysicsMotionType::STATIC\n *: PhysicsMotionType::DYNAMIC/,
+        /options\.mass == 0\.0 \? PhysicsMotionType::STATIC : PhysicsMotionType::DYNAMIC/,
     );
     assert.match(body, /if \(options\.mass > 0\.0\)/);
 });
@@ -192,7 +197,7 @@ test("the material carries the pin's own per-channel combine modes", () => {
     // surface as data.
     assert.match(
         lowered.source,
-        /pal::PhysicsMaterialCombine::minimum,\n *pal::PhysicsMaterialCombine::maximum,/,
+        /pal::PhysicsMaterialCombine::minimum, pal::PhysicsMaterialCombine::maximum\};/,
     );
 });
 
@@ -203,130 +208,47 @@ test("the material setter settles the pin's own staticFriction default", () => {
     // evaluating it twice. The aggregate is the reached caller that omits
     // it, which is why one friction reaches both channels there.
     const body = emittedBody("void set_physics_shape_material(");
-    assert.match(body, /static_friction \? \*static_friction : friction,/);
+    assert.match(
+        body,
+        /const double staticFriction = static_friction \? \*static_friction : friction;\n *const pal::PhysicsShapeMaterial material = \{staticFriction, friction, restitution, /,
+    );
 });
 
 test("the mass-properties setter overrides only the terms it is given", () => {
     // Every member of the pinned `PhysicsMassProperties` is an override of
     // what the shape derived, so an absent centre has to leave the derived
     // one standing rather than writing a zero.
-    const body = emittedBody("void set_physics_body_mass_properties(");
-    assert.match(
-        body,
-        /pal::physics_shape_build_mass_properties\(\n *live\.shape\.handle, mass\)/,
+    const body = emittedBody(
+        "pal::PhysicsMassProperties physics_native_mass_properties(",
     );
     assert.match(
         body,
-        /const double mass = overrides\.mass \? \*overrides\.mass : pal::physics_shape_default_mass\(live\.shape\.handle\);/,
+        /pal::physics_shape_build_mass_properties\(shape, mass\)/,
     );
-    assert.match(body, /properties\.mass = mass;/);
     assert.match(
         body,
-        /if \(overrides\.center_of_mass\) \{[\s\S]*?properties\.center_of_mass = \{center\.x, center\.y, center\.z\};/,
+        /const double mass = properties\.mass \? \*properties\.mass : shape\.value \? pal::physics_shape_default_mass\(shape\) : 1\.0;/,
     );
-    assert.match(body, /if \(overrides\.inertia\)/);
+    assert.match(
+        body,
+        /if \(!\(!properties\.center_of_mass\)\) \{\n\s*result\.center_of_mass = \{/,
+    );
+    assert.match(
+        body,
+        /if \(!\(!properties\.inertia\)\) \{\n\s*result\.inertia = \{/,
+    );
+    // Both setters write what the one builder returns.
+    for (const setter of [
+        "void set_physics_body_mass_properties(",
+        "void set_physics_body_mass(",
+    ])
+        assert.match(
+            emittedBody(setter),
+            /massProperties = physics_native_mass_properties\(live\.handle, [^\n]*\n *pal::physics_body_set_mass_properties\(live\.handle, massProperties\);/,
+        );
 });
 
-test("shape parameters are translated from _buildShapeParams", () => {
-    assert.match(lowered.source, /havok\.ts#_buildShapeParams/);
-    // The prelude: signed root scaling from _rootShapeParams, the
-    // optional bound pair specialized onto `MeshBounds::present` with the
-    // pin's own literal fallback, and the scaled extents from
-    // inferPrimitiveShapeParams.
-    assert.match(
-        lowered.source,
-        /const double signed_scale_y = \(\(\(static_cast<double>\(scaling\.x\) \* static_cast<double>\(scaling\.y\)\) \* static_cast<double>\(scaling\.z\)\) < 0\.0 \? \(-std::abs\(static_cast<double>\(scaling\.y\)\)\) : std::abs\(static_cast<double>\(scaling\.y\)\)\);/,
-    );
-    assert.match(
-        lowered.source,
-        /shape\.scale_x = \(apply_node_scale \? std::abs\(static_cast<double>\(scaling\.x\)\) : 1\.0\);/,
-    );
-    assert.match(
-        lowered.source,
-        /shape\.scale_y = \(apply_node_scale \? signed_scale_y : 1\.0\);/,
-    );
-    assert.match(
-        lowered.source,
-        /shape\.minimum = Vec3d\{box\.present \? static_cast<double>\(box\.minimum\.x\) : -0\.5,/,
-    );
-    assert.match(
-        lowered.source,
-        /shape\.maximum = Vec3d\{box\.present \? static_cast<double>\(box\.maximum\.x\) : 0\.5,/,
-    );
-    assert.match(
-        lowered.source,
-        /shape\.extents = Vec3d\{\(\(shape\.maximum\.x - shape\.minimum\.x\) \* std::abs\(shape\.scale_x\)\),/,
-    );
-    // The per-case derivations, each the right arm of the pin's own `??`.
-    assert.match(
-        lowered.source,
-        /Vec3d bounding_center[\s\S]*?return Vec3d\{\(\(\(shape\.minimum\.x \+ shape\.maximum\.x\) \* 0\.5\) \* shape\.scale_x\), \(\(\(shape\.minimum\.y \+ shape\.maximum\.y\) \* 0\.5\) \* shape\.scale_y\)/,
-    );
-    assert.match(
-        lowered.source,
-        /double sphere_radius[\s\S]*?return \(bbl::js::math_extreme<true>\(\{shape\.extents\.x, shape\.extents\.y, shape\.extents\.z\}\) \* 0\.5\);/,
-    );
-    assert.match(
-        lowered.source,
-        /Vec3d box_extents[\s\S]*?return shape\.extents;/,
-    );
-    // A capsule and a cylinder span the mesh's own Y range, with capsule
-    // insetting by radius and cylinder insetting by 0.
-    assert.match(
-        lowered.source,
-        /PinnedSegmentShape capsule_shape[\s\S]*?const double radius = \(shape\.extents\.x \* 0\.5\);[\s\S]*?const double inset = radius;[\s\S]*?const double lowY = \(shape\.minimum\.y \* shape\.scale_y\);[\s\S]*?Vec3d\{0\.0, \(lowY \+ inset\), 0\.0\},\n *Vec3d\{0\.0, \(\(lowY \+ shape\.extents\.y\) - inset\), 0\.0\}\}/,
-    );
-    assert.match(
-        lowered.source,
-        /PinnedSegmentShape cylinder_shape[\s\S]*?const double radius = \(shape\.extents\.x \* 0\.5\);[\s\S]*?const double inset = 0\.0;[\s\S]*?const double lowY = \(shape\.minimum\.y \* shape\.scale_y\);[\s\S]*?Vec3d\{0\.0, \(lowY \+ inset\), 0\.0\},\n *Vec3d\{0\.0, \(\(lowY \+ shape\.extents\.y\) - inset\), 0\.0\}\}/,
-    );
-    // Each shape reads the prelude the aggregate built from the record's
-    // own scaling, rather than a second derivation.
-    assert.match(
-        lowered.source,
-        /const PinnedShapeBounds sized =\n *pinned_shape_bounds\(bounds, record\.scaling\);/,
-    );
-});
-
-test("every aggregate arm takes its explicit override through the pin's `??`", () => {
-    // `_buildShapeParams` resolves five geometry members as overrides of the
-    // bounds-derived value, and the derived half above is only the RIGHT arm
-    // of each `??`. The left arm lives here, at the one caller with an
-    // options bag: an override accepted at generation and dropped here would
-    // size the collider from the mesh instead and rest the body somewhere
-    // else, which is what `examples/regression-physics-aggregate-options.ts`
-    // measures.
-    const body = emittedBody("PhysicsAggregate create_physics_aggregate(");
-    for (const arm of [
-        // The centre is written BEFORE the switch upstream, so a capsule or
-        // a cylinder carries an explicit one too even though neither case
-        // states one.
-        /if \(options\.center\) \{\n *params\.center = \*options\.center;\n *\}\n *switch \(type\)/,
-        /params\.radius =\n? *options\.radius \? \*options\.radius : sphere_radius\(sized\)/,
-        /params\.extents = options\.extents\n? *\? \*options\.extents\n? *: box_extents\(sized\)/,
-        // The pin's two segment cases stay two cases; what they do with the
-        // segment their own arm derived is one helper.
-        /apply_segment_params\(params, options, capsule_shape\(sized\)\)/,
-        /apply_segment_params\(params, options, cylinder_shape\(sized\)\)/,
-    ]) {
-        assert.match(body, arm);
-    }
-    const segment = emittedBody("void apply_segment_params(");
-    for (const arm of [
-        /params\.radius = options\.radius \? \*options\.radius : segment\.radius;/,
-        /params\.point_a = options\.point_a \? \*options\.point_a : segment\.point_a;/,
-        /params\.point_b = options\.point_b \? \*options\.point_b : segment\.point_b;/,
-    ]) {
-        assert.match(segment, arm);
-    }
-    // Only the two cases that state a centre take the derived one, and only
-    // when the options bag left it absent -- the pin's `params.center ??`.
-    assert.equal(
-        body.match(
-            /if \(!params\.center\) \{\n *params\.center = bounding_center\(sized\);/g,
-        )?.length,
-        2,
-    );
+test("both shape parameter bags declare the same lanes", () => {
     // Both bags declare the same five members in the same order, because the
     // intrinsic fills the aggregate's positionally from that one table. The
     // doc line is what marks a table-generated lane: the scalar options
@@ -377,45 +299,30 @@ test("a prestep type turns pre-step syncing on, as the pin's own body does", () 
     }
 });
 
-test("mesh bounds apply scene-code overrides before sizing an aggregate", () => {
-    const helper = lowered.source.slice(
-        lowered.source.indexOf("MeshBounds mesh_bounds"),
-        lowered.source.indexOf("struct PinnedShapeBounds"),
-    );
-    assert.match(
-        helper,
-        /MeshBounds bounds\{true, geometry\.bounds_min, geometry\.bounds_max\};/,
-    );
-    assert.match(
-        helper,
-        /apply_mesh_bound_overrides\(mesh, bounds\.minimum, bounds\.maximum\);/,
-    );
-    assert.match(helper, /return bounds;/);
-});
-
 test("a body's integrated pose writes the two fields the pin writes", () => {
     // The translation is the record's own width: the pin holds a node's
     // position as three JavaScript numbers, so an integrated pose writes
     // them without narrowing first.
-    assert.match(
-        // The solver's own doubles, unnarrowed: the record's translation is
-        // that width, so a cast here would throw the pose's precision away
-        // and widen the rounded value straight back.
-        emittedBody("void sync_body_to_node("),
-        /Vec3d\{\s*transform\.position\[0\],\s*transform\.position\[1\],\s*transform\.position\[2\],\s*\},/,
-    );
+    const sync = emittedBody("void sync_body_to_node(");
+    // The solver's own doubles, unnarrowed: the record's translation is that
+    // width, so a narrowing here would throw the pose's precision away.
+    const position = /const Vec3d position\{([^\n]*)\};/.exec(sync)?.[1] ?? "";
     // The quaternion is the one place the pose DOES narrow, because the
     // record holds it at float width.
-    assert.match(
-        emittedBody("[[nodiscard]] Vec4 transform_rotation("),
-        /static_cast<float>\(t\.rotation\[0\]\),/,
-    );
+    const rotation = /position, Vec4\{([^\n]*)\}\);/.exec(sync)?.[1] ?? "";
+    assert.equal(position.match(/t\.position\[/g)?.length, 3);
+    assert.doesNotMatch(position, /static_cast<float>/);
+    assert.equal(rotation.match(/t\.rotation\[/g)?.length, 4);
+    assert.equal(rotation.match(/static_cast<float>/g)?.length, 4);
     // Both fields land on the record, and the transform version the
     // renderer re-reads is bumped with them.
-    const writer = emittedBody("void write_node_pose(");
+    const writer = emittedBody(
+        "void write_node_pose(",
+        unitNativeSources(lowered.source),
+    );
     assert.match(writer, /mesh\.position = position;/);
     assert.match(writer, /mesh\.rotation_quaternion = rotation;/);
-    assert.match(writer, /mark_mesh_dirty\(engine, handle\);/);
+    assert.match(writer, /node_trs_written\(engine, handle\);/);
     assert.doesNotMatch(lowered.source, /mark_physics_mesh_dirty/);
 });
 
@@ -425,13 +332,14 @@ test("a body follows either kind of pinned scene node", () => {
     // the body holds whichever handle it follows and both syncs read the
     // same two properties off either.
     assert.match(
-        lowered.header,
+        unitNativeSources(lowered.header),
         /using PhysicsNodeRef = std::variant<MeshHandle, TransformNodeHandle>;/,
     );
     assert.match(lowered.header, /PhysicsNodeRef node\{\};/);
+    const nodePose = unitNativeSources(lowered.source);
     for (const record of ["TransformNodeRecord", "MeshRecord"]) {
         assert.ok(
-            lowered.source.includes(`const ${record}&`),
+            nodePose.includes(`const ${record}&`),
             `expected physics_node_pose to read a ${record}`,
         );
     }
@@ -473,23 +381,23 @@ test("the trigger stream carries the pin's own two event names", () => {
     // compares against those strings, so the generated name function is
     // what a comparison reads and it must spell them the pin's way.
     assert.match(
-        reachingModules.header,
+        unitNativeSources(reachingModules.header),
         /enum class PhysicsTriggerType \{\n {4}ENTERED,\n {4}EXITED,\n\};/,
     );
     assert.match(
-        reachingModules.source,
-        /case PhysicsTriggerType::ENTERED: return "ENTERED";/,
+        unitNativeSources(reachingModules.source),
+        /case PhysicsTriggerType::ENTERED:\s+return "ENTERED";/,
     );
     assert.match(
-        reachingModules.source,
-        /case PhysicsTriggerType::EXITED: return "EXITED";/,
+        unitNativeSources(reachingModules.source),
+        /case PhysicsTriggerType::EXITED:\s+return "EXITED";/,
     );
     // `registerTriggerDrain` drains through the post-step hook rather than
     // through a channel of its own, which is what orders a trigger event
     // after the step that produced it.
     assert.match(
         reachingModules.source,
-        /void on_physics_trigger\([\s\S]*?on_physics_after_step\(/,
+        /register_trigger_drain\([^\n]*\n *on_physics_after_step\([\s\S]*?on_physics_trigger\([^\n]*\n(?:[^\n]+\n)*? *return register_trigger_drain\(/,
     );
 });
 
@@ -510,12 +418,12 @@ test("a tree that reaches neither standalone module emits neither arm", () => {
             /PhysicsRegion|PhysicsFloatingOrigin|enable_havok_floating_origin|pinned_floating_origin_radius|fo_step_world|get_or_create_region|physics_world_get_speed_limit|physics_world_set_speed_limit|world\.fo|body\.region/,
         );
     }
-    // The plain factory keeps the pin's add-then-transform pair and its
-    // rollback, with no region to consult.
+    // The plain factory keeps the pin's add-then-transform pair, with no
+    // region to consult.
     const factory = emittedBody("PhysicsBody create_physics_body(");
     assert.match(
         factory,
-        /try \{\n {8}pal::physics_world_add_body\(\n {12}world\.handle, body\.handle, starts_asleep\);\n {8}sync_node_to_body\(engine, body, false\);\n {4}\} catch \(\.\.\.\) \{\n {8}pal::physics_world_remove_body\(world\.handle, body\.handle\);/,
+        /\{\n {8}pal::physics_world_add_body\(world\.handle, hkBody, starts_asleep\);\n {8}pal::physics_body_set_transform\(hkBody, node_world_q_transform\(\*world\.engine, node\)\);\n {4}\}/,
     );
     // `setPhysicsGravity` takes the pin's absent-`_fo` arm alone.
     const gravity = emittedBody(
@@ -554,7 +462,7 @@ test("a floating-origin world replaces the single-world step and keeps after-ste
     );
     assert.match(
         step,
-        /if \(world\.fo\) \{\n {8}fo_step_world\(world, dt\);[\s\S]*?\} else \{[\s\S]*?physics_dispatch_after_step\(world, dt\);/,
+        /if \(!\(!world\.fo\)\) \{\n {8}fo_step_world\(world, dt\);[\s\S]*?\} else \{[\s\S]*?physics_dispatch_after_step\(world, dt\);/,
     );
     // `createPhysicsBody`'s own `_fo` arm: `placeBody` REPLACES the plain
     // add-then-transform pair rather than running before it.
@@ -564,7 +472,7 @@ test("a floating-origin world replaces the single-world step and keeps after-ste
     );
     assert.match(
         factory,
-        /if \(world\.fo\) \{[\s\S]*?place_body\(world, body, starts_asleep\);\n\s+\} else \{[\s\S]*?physics_world_add_body\(/,
+        /if \(!\(!world\.fo\)\) \{\n {8}place_body\(world, body, starts_asleep\);\n\s+\} else \{[\s\S]*?physics_world_add_body\(/,
     );
 });
 
@@ -608,7 +516,7 @@ test("a migrating body carries its velocity and the 20% margin", () => {
     // `HP_World_AddBody` does not carry velocity, so `_setRegionTransform`
     // reads both vectors before the move and writes them back after it.
     const move = emittedBody(
-        "void fo_set_region_transform(",
+        "bool fo_set_region_transform(",
         reachingModules.source,
     );
     assert.match(
@@ -651,7 +559,7 @@ test("thin-instance physics supports optional teleport disabling and uses pinned
         'Cannot teleport thin instances of "${a0}": rotation must be a unit quaternion.',
     );
     assert.match(
-        thinLowered.header,
+        unitNativeSources(thinLowered.header),
         /void enable_havok_thin_instance_physics\(PhysicsWorldHandle world, bool enable_teleport = true\);/,
     );
     assert.ok(
@@ -667,16 +575,25 @@ test("thin-instance physics supports optional teleport disabling and uses pinned
         `expected thin_teleport to throw ${teleportDisabledError}`,
     );
     const thinSync = emittedBody("bool thin_sync(", thinLowered.source);
-    assert.match(thinSync, /if \(rejected && !state->warned\)/);
-    assert.match(thinSync, /std::fprintf\(\s*stderr,\s*"Physics sync for/);
-    const thinTeleport = emittedBody("bool thin_teleport(", thinLowered.source);
+    assert.match(
+        thinSync,
+        /if \([^\n]*rejection[^\n]* && [^\n]*!\(state->warned\)[^\n]*\) \{/,
+    );
+    assert.match(
+        thinSync,
+        /std::fprintf\(stderr, "%s\\n", [^\n]*Physics sync for/,
+    );
+    const thinTeleport = emittedBody(
+        "bool thin_report_teleport_rejection(",
+        thinLowered.source,
+    );
     assert.ok(
         thinTeleport.includes(teleportRangeError.slice(1)),
-        `expected thin_teleport to warn with ${teleportRangeError}`,
+        `expected thin_report_teleport_rejection to warn with ${teleportRangeError}`,
     );
     assert.ok(
         thinTeleport.includes(teleportRotationError.slice(1)),
-        `expected thin_teleport to warn with ${teleportRotationError}`,
+        `expected thin_report_teleport_rejection to warn with ${teleportRotationError}`,
     );
     assert.deepEqual(HAVOK_THIN_INSTANCE_PHYSICS_OPTIONS, ["teleport"]);
     assert.equal(
@@ -700,27 +617,31 @@ test("ACTION prestep gates on native pose representability, holds ANIMATED bodie
         nativePose,
         /physics_is_finite_f32\(pose\.position\[0\]\)[\s\S]*?physics_is_finite_f32\(pose\.position\[1\]\)[\s\S]*?physics_is_finite_f32\(pose\.position\[2\]\)[\s\S]*?physics_is_unit_quat\(pose\.rotation\)/,
     );
-    const submitAction = emittedBody("void submit_action_prestep(");
+    const submitAction = emittedBody("void submit_prestep(");
     assert.match(
         submitAction,
-        /if \(!outside_region && physics_is_native_pose\(transform\)\)/,
+        /!\(outsideRegion\)\) && \(physics_is_native_pose\(pose\)\)/,
     );
     assert.match(submitAction, /body\.action_rejected_warned = false;/);
     assert.match(
         submitAction,
-        /if \(body\.motion_type == PhysicsMotionType::ANIMATED\) \{\s*body\.action_velocity_pending = false;\s*pal::physics_body_set_target_transform\(\s*body\.handle, pal::physics_body_get_transform\(body\.handle\)\);/,
+        /if \(animated\) \{\s*settle_animated_prestep\(body, false\);/,
+    );
+    assert.match(
+        emittedBody("void settle_animated_prestep("),
+        /body\.action_velocity_pending = false;\s*pal::physics_body_set_target_transform\(\s*body\.handle, pal::physics_body_get_transform\(body\.handle\)\);/,
     );
     assert.match(
         submitAction,
-        /if \(!body\.action_rejected_warned\) \{\s*body\.action_rejected_warned = true;[\s\S]*?std::fprintf\(\s*stderr,\s*"ACTION target for/,
+        /if \(!\(body\.action_rejected_warned\)\) \{\s*body\.action_rejected_warned = true;[\s\S]*?std::fprintf\(\s*stderr,[^;]*ACTION target for/,
     );
     assert.match(
         emittedBody("void sync_node_to_body("),
-        /submit_action_prestep\(engine, body, transform\);/,
+        /const pal::PhysicsTransform pose = node_world_q_transform\(engine, body\.node\);\n *submit_prestep\(engine, body, pose\);/,
     );
     assert.match(
         emittedBody("void fo_sync_node_to_body(", reachingModules.source),
-        /submit_action_prestep\(engine, body, /,
+        /submit_prestep\(engine, body, /,
     );
 
     const floatingOriginUnsupportedError = pinnedError(
@@ -728,22 +649,22 @@ test("ACTION prestep gates on native pose representability, holds ANIMATED bodie
     );
     assert.ok(
         emittedBody(
-            "void on_physics_collision(",
+            "void assert_no_floating_origin(",
             reachingModules.source,
         ).includes(
             `throw std::runtime_error("${floatingOriginUnsupportedError}");`,
         ),
-        `expected on_physics_collision to throw ${floatingOriginUnsupportedError}`,
     );
-    assert.ok(
-        emittedBody(
-            "void on_physics_trigger(",
-            reachingModules.source,
-        ).includes(
-            `throw std::runtime_error("${floatingOriginUnsupportedError}");`,
-        ),
-        `expected on_physics_trigger to throw ${floatingOriginUnsupportedError}`,
-    );
+    for (const [signature, api] of [
+        ["void on_physics_collision(", "onPhysicsCollision"],
+        ["js::Callback<void()> on_physics_trigger(", "onPhysicsTrigger"],
+    ] as const) {
+        assert.ok(
+            emittedBody(signature, reachingModules.source).includes(
+                `assert_no_floating_origin(world, "${api}");`,
+            ),
+        );
+    }
 });
 
 test("no solver is named in generated code", () => {

@@ -199,7 +199,7 @@ UI_FIXTURE(ui_svg) {
             return origin + Rml::Vector2f{static_cast<float>(box.x), static_cast<float>(box.y)};
         };
         auto* centre = runtime.context->GetElementAtPoint(at(12, 12));
-        const auto centre_path = runtime.event_path(centre);
+        const auto centre_path = runtime.pointer_path(centre);
         auto* outside = runtime.context->GetElementAtPoint(at(1, 1));
         if (centre != raw || centre_path.front() != DomEventTarget::node(circle) ||
             centre_path.at(1) != DomEventTarget::node(svg) || outside == raw)
@@ -221,7 +221,7 @@ UI_FIXTURE(ui_svg) {
         const auto origin = labels_raw->GetAbsoluteOffset(Rml::BoxArea::Content);
         // The user origin is the box centre; the label's baseline crosses the arc's top.
         auto* glyph = runtime.context->GetElementAtPoint(origin + Rml::Vector2f{50, 6});
-        const auto path = runtime.event_path(glyph);
+        const auto path = runtime.pointer_path(glyph);
         if (glyph != labels_raw || path.size() < 3 || path[0] != DomEventTarget::node(run) ||
             path[1] != DomEventTarget::node(label) || path[2] != DomEventTarget::node(labels))
             throw std::runtime_error("SVG glyph hit testing");

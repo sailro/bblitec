@@ -630,6 +630,79 @@ main().catch(console.error);
     }
 });
 
+test("a WeakMap recipe records its site wherever the program sets it", () => {
+    const program = (first: string, second: string, alias = "") =>
+        `import { createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine, type ShaderMaterial } from "babylon-lite";
+const VERTEX = ${JSON.stringify(VERTEX.replace("HEIGHT", "1.0"))};
+const recipes = new WeakMap<ShaderMaterial, { vertex: string }>();
+${alias}
+const make = (vertex: string): ShaderMaterial =>
+    createShaderMaterial({ name: "m", vertexSource: vertex, fragmentSource: ${JSON.stringify(FRAGMENT)}, attributes: ["position"], uniforms: ["worldViewProjection"] });
+function clone(source: ShaderMaterial): ShaderMaterial {
+    const recipe = recipes.get(source)!;
+    return createShaderMaterial({ name: "c", vertexSource: recipe.vertex, fragmentSource: ${JSON.stringify(FRAGMENT)}, attributes: ["position"], uniforms: ["worldViewProjection"] });
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    const a = make(VERTEX), b = make(VERTEX);
+    ${first}
+    ${second}
+    clone(a);
+    clone(b);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main();
+`;
+    const setB = 'recipes.set(b, { vertex: VERTEX + "// b" });';
+    const setA = 'recipes.set(a, { vertex: VERTEX + "// a" });';
+    for (const first of [
+        setB,
+        `for (let i = 0; i < 1; i++) { ${setB} }`,
+        `for (const each of [b]) { recipes.set(each, { vertex: VERTEX + "// b" }); }`,
+        `try { ${setB} } catch { }`,
+        `switch (Math.floor(Math.random())) { default: ${setB} }`,
+        `Math.random() < 2 && recipes.set(b, { vertex: VERTEX + "// b" });`,
+    ]) {
+        const { ir, dump } = staged(
+            program(first, setA),
+            "case-split-weakmap-sites.ts",
+        );
+        let recorded = 0;
+        for (const fn of ir.functions)
+            walkFunction(fn, (expression) => {
+                if (
+                    expression.kind === "call" &&
+                    expression.callee.kind === "intrinsic" &&
+                    expression.callee.name === "WeakMap.prototype.set" &&
+                    expression.callee.receiver?.kind === "local" &&
+                    expression.callee.receiver.local.name === "recipes_site"
+                )
+                    recorded++;
+            });
+        assert.equal(recorded, 2, dump);
+        // Each of the two clones (inlined) chooses between the two recipes.
+        assert.equal(
+            ir.functions
+                .flatMap((fn) => engineCalls(fn, "createShaderMaterial"))
+                .filter((call) => constantField(call, "name") === "c").length,
+            4,
+            dump,
+        );
+    }
+    // A set through another name of the map is counted by no site.
+    const { dump } = staged(
+        program(
+            'others.set(b, { vertex: VERTEX + "// b" });',
+            setA,
+            "const others = recipes;",
+        ),
+        "case-split-weakmap-sites.ts",
+    );
+    assert.ok(!dump.includes("recipes_site"), dump);
+});
+
 test("folds partial-record closed builders and lifts partial-record numeric lanes in call-site splits", () => {
     const { ir, dump } = staged(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine, wgsl } from "babylon-lite";
@@ -1079,7 +1152,7 @@ main().catch(console.error);
 test("shader choices combine overlapping variants but never hide an unknown or slotted material", () => {
     const shader = (name: string): Reached => ({
         kind: "material",
-        value: { kind: "material", cpp: "", sceneShaderVariant: name },
+        value: { sceneShaderVariant: name },
     });
     const first = selectedMaterial([shader("z"), shader("a")]);
     const second = selectedMaterial([shader("b"), shader("z")]);
@@ -1097,8 +1170,6 @@ test("shader choices combine overlapping variants but never hide an unknown or s
     const slotted: Reached = {
         kind: "material",
         value: {
-            kind: "material",
-            cpp: "",
             sceneShaderVariant: "x",
             sceneMaterialSlot: 0,
         },

@@ -109,6 +109,26 @@ fn mainFragment() {
 `;
 }
 
+/**
+ * A sampled depth attachment as the r32float colour texture a material's
+ * texture slot reads: (depth, 0, 0, 1).
+ */
+export function depthCopyWgsl(): string {
+    return `@group(0) @binding(0) var depthTexture: texture_depth_2d;
+
+@vertex
+fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+    let corners = array<vec2f, 3>(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));
+    return vec4f(corners[index], 0, 1);
+}
+
+@fragment
+fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    return vec4f(textureLoad(depthTexture, vec2u(position.xy), 0), 0, 0, 1);
+}
+`;
+}
+
 function diagnosticPrelude(uniformStruct: string): string {
     return `@group(2) @binding(0) var baseColorTexture: texture_2d<f32>;
 @group(2) @binding(1) var baseColorSampler: sampler;
@@ -117,10 +137,7 @@ ${uniformStruct}
 
 struct FragmentInput {
     @builtin(position) position: vec4<f32>,
-    @location(0) worldPosition: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) tangent: vec4<f32>,
-    @location(3) uv: vec2<f32>,
+    @location(0) uv: vec2<f32>,
 };
 
 fn diagnosticAlpha(input: FragmentInput, alphaOptions: vec4<f32>) -> f32 {

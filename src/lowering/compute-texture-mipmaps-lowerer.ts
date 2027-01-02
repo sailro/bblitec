@@ -10,8 +10,11 @@ import {
     type PinnedBinding,
 } from "./pinned-numeric-lowerer.js";
 import { stringLiteral } from "../cpp-literals.js";
-import { computeTextureSamplingCpp } from "./compute-texture-descriptor.js";
-import { sameSource, declaredKey } from "../compiler/syntax.js";
+import {
+    sameSource,
+    declaredKey,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 
 /** Source validation, level iteration and task closures over PAL-owned mip bindings. */
 export function lowerComputeTextureMipmaps(
@@ -152,7 +155,7 @@ export function lowerComputeTextureMipmaps(
         [
             "_supportsComputeRenderMipmaps",
             (a) =>
-                `mipmap_source::compute_texture_render_mips(${a[1]}, ${a[2]}, ${a[3]}, ${a[0]}->offscreen_run->device().compute_texture_capabilities())`,
+                `upstream::compute_texture_render_mips(${a[1]}, ${a[2]}, ${a[3]}, ${a[0]}->offscreen_run->device().compute_texture_capabilities())`,
         ],
         ["prepareMipmaps", (a) => `prepare_compute_mipmaps(${a.join(", ")})`],
         [
@@ -216,13 +219,12 @@ export function lowerComputeTextureMipmaps(
                     return [`${indent}prepared.push_back(bind_group);`];
                 }
             }
+            const declaration = soleDeclaration(node);
             if (
-                !ts.isVariableStatement(node) ||
-                node.declarationList.declarations.length !== 1
+                !declaration ||
+                !ts.isIdentifier(declaration.name) ||
+                !declaration.initializer
             )
-                return undefined;
-            const declaration = node.declarationList.declarations[0]!;
-            if (!ts.isIdentifier(declaration.name) || !declaration.initializer)
                 return undefined;
             const name = declaration.name.text,
                 init = declaration.initializer;
@@ -393,11 +395,9 @@ ${body}
         symbolName: "createComputeStorageTextureMipmapsTask",
         header: "",
         source: `#include <bblite/pal_compute_texture_mipmaps.hpp>
+#include <bblite/upstream/compute_texture_sampling.hpp>
 #include <numeric>
 namespace bbl {
-namespace mipmap_source {
-${computeTextureSamplingCpp(context)}
-}
 // ${context.provenance(mipPath, "prepareMipmaps")}
 PreparedComputeMipmaps prepare_compute_mipmaps(const std::shared_ptr<Engine>& engine, const std::shared_ptr<pal::ComputeTextureAllocation>& texture_allocation, const pal::ComputeTextureDescriptor& texture_descriptor, std::optional<std::uint32_t> face) {
 ${lowerPinnedBody(prepare.file, prepare.declaration.body!.statements, scope())}

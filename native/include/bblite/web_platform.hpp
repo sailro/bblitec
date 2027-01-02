@@ -76,12 +76,6 @@ struct RequestInit {
     bool keepalive = false;
 };
 
-/** `init.signal`: absent when the request set none. */
-[[nodiscard]] inline js::Nullable<js::AbortSignal> request_signal(const RequestInit& init) {
-    return init.signal ? js::Nullable<js::AbortSignal>(init.signal)
-                       : js::Nullable<js::AbortSignal>();
-}
-
 /** `new Headers()`: an empty list the program may change. */
 [[nodiscard]] inline pal::HttpHeaders make_headers() { return pal::HttpHeaders::mutable_list(); }
 /** `new Headers(headers)`: a copy of another Headers object's fields, in order. */

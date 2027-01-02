@@ -82,13 +82,12 @@ import {
     recordFrozenParticleSheet,
 } from "../compiler/particle-sheet.js";
 import {
-    carriedMaterialFacts,
     enginePathRead,
     enginePropertyReadRule,
     helperHandleRead,
 } from "../compiler/properties.js";
 import { libraryName } from "../compiler/symbols.js";
-import { unwrapExpression } from "../compiler/syntax.js";
+import { unwrapExpression, soleDeclaration } from "../compiler/syntax.js";
 import {
     arrayElementType,
     holdsOnly,
@@ -98,6 +97,7 @@ import {
 import type { AssetMeshWalk } from "../compiler/types.js";
 import { writable } from "../compiler/writable.js";
 import {
+    FRAME_TASK_METHODS,
     engineOperation,
     FRAME_GRAPH_CONTEXT,
     GPU_ERROR_LISTENER,
@@ -105,6 +105,7 @@ import {
     LIGHT_PARENT_FEATURE,
     MESH_DEFORMATIONS,
     PARENT_STORE,
+    GPU_BUFFER_WRITE,
     PIXELS_TEXTURE_UPLOAD,
     SCREEN_SPACE_TASK,
     SET_PARENT,
@@ -132,6 +133,7 @@ import {
     ENGINE_MEMBER_DISPATCH,
     ENGINE_METHOD_DISPATCH,
     isSceneNodeHandle,
+    SHADER_MATERIAL_READS,
     STORE_SPELLING_KIND,
 } from "./engine-dispatch.js";
 import {
@@ -164,19 +166,32 @@ import {
     volumetricFogSettingField,
     fogVolumeSettingField,
     storedThrough,
+    noteSceneChange,
 } from "./engine-reach-state.js";
 import { joinedStoreKind } from "./engine-reach-ui.js";
 import {
+    noteComposedContainer,
+    noteComposedOption,
+    noteMaterialChange,
+} from "./built-materials.js";
+import {
     constructorField,
+    containerLiteralEntity,
+    ownContainers,
+    heldValue,
+    isOwnContainer,
     engineCallName,
     engineConstantName,
     generationValue,
     type GenerationValue,
-    heldValue,
     isGenerationRecord,
+    literalStores,
     localInitializer,
+    objectFields,
     objectField,
     passedArguments,
+    deviceQueueCall,
+    namesDirectoryPicker,
     pixelsTextureUpload,
     possibleValues,
     programCallee,
@@ -185,6 +200,8 @@ import {
 } from "./engine.js";
 import {
     appendedMaterialPlugins,
+    appendedPluginMembers,
+    appendedPlugins,
     type FoldedMaterialPlugins,
     foldExecutedMaterialPlugins,
     foldMaterialPluginElements,
@@ -212,40 +229,14 @@ import type {
     IrPlace,
 } from "./model.js";
 import { IrRefusal, refuse } from "./refusal.js";
+import { libraryArguments } from "./literals.js";
 import { readsOnlyAnsweredSceneNodes } from "./scene-node-reads.js";
 import {
     engineHandleKind,
     helperReadHandle,
     presentEngineHandleKind,
 } from "./storage.js";
-import { walkFunction } from "./walk.js";
-
-/**
- * The clone the pin's container of one entity holds,
- * `{ entities: [cloneTransformNode(node)] }` (a clone a run-time choice
- * places as a container): the native runtime holds it as the clone's asset
- * container (`bbl::cloned_asset_container`). Undefined for another expression.
- */
-export function containerLiteralEntity(
-    expression: IrExpression,
-): IrExpression | undefined {
-    const literal = unview(expression);
-    if (
-        literal.kind !== "object" ||
-        literal.layout.fields.length !== 1 ||
-        literal.layout.fields[0]!.name !== "entities"
-    )
-        return undefined;
-    const list = literal.fields[0] && unview(literal.fields[0]);
-    const [entity] = list?.kind === "array" ? list.elements : [];
-    return list?.kind === "array" &&
-        list.elements.length === 1 &&
-        entity &&
-        !entity.spread &&
-        engineCallName(unview(entity.value)) === "cloneTransformNode"
-        ? entity.value
-        : undefined;
-}
+import { returnedValues, walker, walkFunction } from "./walk.js";
 
 /**
  * Whether an expression writes through a value typed as a camera: a store,
@@ -297,8 +288,13 @@ function getterField(owner: IrClass, name: string): string | undefined {
     return undefined;
 }
 
+/** Marks a pure-2D binding's bridges as reached at run time: the registrar keeps them. */
+function bridgesReached(state: ReachState, request: number): void {
+    state.sceneManifest.reachedNodeParticles.sprite2d[request]!.bridges = true;
+}
+
 /**
- * `bridge.originPx[axis] = value` on a live binding's bridge, wherever
+ * `bridge.originPx[axis] = value` on a pure-2D binding's bridge, wherever
  * it runs: the mapping the generated registrar's per-frame sync reads
  * (`particleSprite2DOriginCpp`), its bridge read at generation alone.
  * Whether the store is one.
@@ -321,6 +317,7 @@ export function particle2DOriginStore(
             stored.target.index.node,
             PARTICLE_2D_BRIDGE_REFUSALS.axis,
         );
+    bridgesReached(state, bridge.request);
     state.runtimeConsumed.add(stored.target.object);
     state.storeSpellings.set(stored, {
         kind: STORE_SPELLING_KIND.particle2dOrigin,
@@ -336,7 +333,7 @@ export function particle2DOriginStore(
  * whole off what generation alone holds: a frozen system's live count
  * or capacity (`observeFrozenParticleCount`) or a column's element
  * (`observeFrozenParticleColumn`), its index read at run time; or
- * `bridge.system.buffer.alive` on a live binding's bridge, the
+ * `bridge.system.buffer.alive` on a pure-2D binding's bridge, the
  * simulated count the generated registrar keeps
  * (`particleSprite2DAliveCpp`). Whether the read is one.
  */
@@ -408,6 +405,7 @@ export function particleBufferRead(
     if (system.kind !== "property" || system.name !== "system") return false;
     const bridge = reachedOwner(system.object);
     if (bridge?.kind !== "particle-2d-bridge") return false;
+    bridgesReached(state, bridge.request);
     state.runtimeConsumed.add(read.object);
     state.storeSpellings.set(read, {
         kind: STORE_SPELLING_KIND.particle2dAlive,
@@ -1183,6 +1181,7 @@ export function store(
         });
         return;
     }
+    const order = `PBR ${name} requires a plain store before scene registration: the pin binds it when the material is first built.`;
     // A scene-code PBR material's ORM or base-colour slot written before
     // its first build (`PBR_TEXTURE_SLOT_PROPS`): the slot takes the texture whole,
     // whatever made it (`set_pbr_texture`); its presence composes nothing.
@@ -1194,10 +1193,8 @@ export function store(
         materialValueFamily(owner.value) === "pbr"
     ) {
         if (!plain || state.registered || state.started)
-            return refuse(
-                node,
-                `PBR ${name} requires a plain store before scene registration: the pin binds it when the material is first built.`,
-            );
+            return refuse(node, order);
+        noteComposedOption(state, owner, site, order);
         if (value?.kind !== "texture")
             return refuse(
                 node,
@@ -1223,10 +1220,8 @@ export function store(
                 `A store to PBR ${name} is reached on the loaded material of each mesh a proven walk visits in run order; another is not reached yet.`,
             );
         if (!plain || state.registered || state.started)
-            return refuse(
-                node,
-                `PBR ${name} requires a plain store before scene registration: the pin binds it when the material is first built.`,
-            );
+            return refuse(node, order);
+        noteComposedContainer(state, walk, site, order);
         if (value?.kind !== "texture" || value.storage !== "file")
             return refuse(
                 node,
@@ -1268,6 +1263,9 @@ export function store(
     // Composition keeps both tone-mapping states once a scene writes it.
     if (owner?.kind === "image-processing" && name === "toneMappingEnabled") {
         state.sceneManifest.recordToneMappingEnabledMutation();
+        if (generationValue(stored) !== false)
+            state.toneMappingEnables.add(site);
+        noteSceneChange(state, state.lateToneMappings, site, owner.scene);
         return;
     }
     // The curve is one of the pin's `ToneMapping` records, whose WGSL
@@ -1277,8 +1275,11 @@ export function store(
     // which the IR does not reach yet.)
     if (owner?.kind === "image-processing" && name === "toneMapping") {
         const curve = engineConstantName(stored);
-        if (curve !== undefined && toneMappingExportNames().includes(curve))
-            state.sceneManifest.selectToneMapping(curve, stored.node);
+        if (curve !== undefined && toneMappingExportNames().includes(curve)) {
+            state.sceneManifest.selectToneMapping(curve);
+            state.toneMappingCurves.add(site);
+            noteSceneChange(state, state.lateToneMappings, site, owner.scene);
+        }
         return;
     }
     if (
@@ -1493,6 +1494,27 @@ export function unorderedCameraWrite(state: ReachState, node: ts.Node): void {
             node,
             "A camera written out of run order, in a program whose flow-map node-particle build replays the scene's camera, is not reached yet.",
         );
+}
+
+/**
+ * Records a scene's camera stored as `camera`, none where it takes it away:
+ * the run's where it stores it out of run order (`atRunTime`), on any scene
+ * the program made where the reach knows none.
+ */
+export function storeSceneCamera(
+    state: ReachState,
+    scene: Reached | undefined,
+    camera: Reached | undefined,
+    atRunTime: boolean,
+    node: ts.Node,
+): void {
+    if (atRunTime) unorderedCameraWrite(state, node);
+    const known = scene?.kind === "scene" ? scene : undefined;
+    if (known && camera && !atRunTime) {
+        known.camera = camera;
+        return;
+    }
+    for (const each of known ? [known] : state.scenes) delete each.camera;
 }
 
 /** Whether a store replaces `Math.random` in a program of native sets. */
@@ -1734,6 +1756,7 @@ export function nodeInputStore(
     state: ReachState,
     store: IrExpression & { kind: "assign" },
     ordered: boolean,
+    material?: Reached,
 ): void {
     if (store.operator !== undefined)
         refuse(store.node, NODE_INPUT_REFUSALS.computed);
@@ -1745,6 +1768,8 @@ export function nodeInputStore(
             state.started)
     )
         refuse(store.node, NODE_INPUT_REFUSALS.order);
+    if (store.target.kind === "property" && store.target.name === "texture")
+        noteComposedOption(state, material, store, NODE_INPUT_REFUSALS.order);
     reachFeature(state, NODE_INPUTS_FEATURE, store.node);
 }
 
@@ -1760,11 +1785,8 @@ function recursiveMeshWalkStore(node: ts.Node): boolean {
     while (loop && !ts.isForOfStatement(loop) && !ts.isFunctionLike(loop))
         loop = loop.parent;
     const binding =
-        loop &&
-        ts.isForOfStatement(loop) &&
-        ts.isVariableDeclarationList(loop.initializer) &&
-        loop.initializer.declarations.length === 1
-            ? loop.initializer.declarations[0]!.name
+        loop && ts.isForOfStatement(loop)
+            ? soleDeclaration(loop.initializer)?.name
             : undefined;
     return (
         !!binding &&
@@ -1773,6 +1795,55 @@ function recursiveMeshWalkStore(node: ts.Node): boolean {
         ts.isForOfStatement(loop) &&
         isRecursiveImportedMeshWalk(loop, binding) === node
     );
+}
+
+/**
+ * The store of its material that `Object.assign(mesh, { material })` makes,
+ * written out; undefined for another expression.
+ */
+export function assignedMaterial(
+    value: IrExpression,
+): Parameters<typeof recordedStore>[1] | undefined {
+    if (value.kind !== "call") return undefined;
+    const [object, source, ...rest] =
+        libraryArguments(value, "Object.assign") ?? [];
+    const material =
+        source && rest.length === 0
+            ? objectFields(source)?.get("material")
+            : undefined;
+    return object && material && presentEngineHandleKind(object.type) === "mesh"
+        ? {
+              node: value.node,
+              type: material.type,
+              kind: "assign",
+              target: { kind: "property", object, name: "material" },
+              value: material,
+          }
+        : undefined;
+}
+
+/**
+ * Records the material `call` gives a mesh by `Object.assign`, as its store
+ * would, where the reach knows both; the run gives it any other.
+ */
+export function recordAssignedMaterial(
+    state: ReachState,
+    call: IrExpression,
+    ordered: boolean,
+): void {
+    const stored = assignedMaterial(call);
+    if (stored?.target.kind !== "property") return;
+    const { target } = stored;
+    const owner = state.walk.runtimeValue(target.object);
+    const material = state.walk.runtimeValue(stored.value);
+    const known =
+        (owner?.kind === "mesh" || owner?.kind === "runtime-mesh") &&
+        material?.kind === "material";
+    state.assignedMaterials.set(
+        call,
+        known && state.assignedMaterials.get(call) !== false,
+    );
+    if (known) recordedStore(state, stored, target, owner, material, ordered);
 }
 
 /**
@@ -1818,11 +1889,7 @@ export function recordedStore(
         (reachedOwner?.kind === "scene" ||
             (!reachedOwner && engineHandleKind(object) === "scene"))
     ) {
-        unorderedCameraWrite(state, stored.node);
-        for (const scene of reachedOwner?.kind === "scene"
-            ? [reachedOwner]
-            : state.scenes)
-            delete scene.camera;
+        storeSceneCamera(state, reachedOwner, undefined, true, stored.node);
         return;
     }
     const owner =
@@ -1916,16 +1983,16 @@ export function recordedStore(
             stored.node,
             `A mesh's ${name} attached out of run order is not reached yet: composition reads the attachment.`,
         );
-    // A mesh's id and a light's include set join when the set is
-    // stored (`includedMeshesDefinition`); the pin joins them at each
-    // frame, so an id written after a set, or either out of run order
-    // while the other is written, is not reached.
+    // A mesh's id and a light's include set: the pin joins them when it
+    // writes the mesh's block, at registration and after a move, and the
+    // native renderer at each draw, so an id written after a set, or either
+    // out of run order while the other is written, is not reached.
     const joined = joinedStoreKind(owner?.kind, name);
     if (joined === "mesh-id") {
         if (state.includeStores.length > 0)
             refuse(
                 stored.node,
-                "A mesh id written after a light's includedOnlyMeshIds resolved, which the pin joins at each frame, is not reached yet.",
+                "A mesh id written after a light's includedOnlyMeshIds, which the pin joins only when it writes the mesh's block, is not reached yet.",
             );
         state.idStores.push(ordered);
     }
@@ -1947,7 +2014,7 @@ export function recordedStore(
         )
             refuse(
                 stored.node,
-                "A light's includedOnlyMeshIds stored out of run order with mesh ids, which the pin joins at each frame, is not reached yet.",
+                "A light's includedOnlyMeshIds stored out of run order with mesh ids, which the pin joins only when it writes the mesh's block, is not reached yet.",
             );
         state.includeStores.push(ordered);
         reachFeature(state, "light:included-meshes", stored.node);
@@ -1955,6 +2022,13 @@ export function recordedStore(
     // A mesh's material stored in run order is the one a read sees
     // (`meshMaterial`); stored out of it, none run order knows, and
     // one run order read already refuses.
+    if (name === "material")
+        noteMaterialChange(
+            state,
+            stored.node,
+            ordered,
+            owner?.kind === "mesh" ? owner.sceneMeshIndex : undefined,
+        );
     if (owner?.kind === "mesh" && name === "material") {
         if (ordered) {
             if (value?.kind === "material")
@@ -1996,7 +2070,7 @@ function materialTexture(name: string): Reached | undefined {
  * camera, its image processing, a container's entities, a material's
  * texture (`materialTexture`).
  */
-export function member(
+function member(
     state: ReachState,
     owner: Reached | undefined,
     name: string,
@@ -2036,7 +2110,6 @@ export function member(
                                 system: owner.system,
                             }
                           : owner?.kind === "particle-2d-binding" &&
-                              owner.live &&
                               name === "bridges"
                             ? {
                                   kind: "particle-2d-bridges",
@@ -2050,18 +2123,13 @@ export function member(
                                 ? {
                                       kind: "material",
                                       value: {
-                                          kind: "material",
-                                          cpp: "",
-                                          ...carriedMaterialFacts({
-                                              kind: "mesh",
-                                              cpp: "",
-                                              ...(owner.whole && owner.walk
-                                                  ? {
-                                                        assetWholeMeshList:
-                                                            owner.walk,
-                                                    }
-                                                  : {}),
-                                          }),
+                                          assetPbrMaterial: true,
+                                          ...(owner.whole && owner.walk
+                                              ? {
+                                                    assetWholeMeshList:
+                                                        owner.walk,
+                                                }
+                                              : {}),
                                       },
                                   }
                                 : owner?.kind === "render-target-texture"
@@ -2081,7 +2149,10 @@ export function member(
                                           : name === "camera"
                                             ? owner.camera
                                             : name === "imageProcessing"
-                                              ? { kind: "image-processing" }
+                                              ? {
+                                                    kind: "image-processing",
+                                                    scene: owner,
+                                                }
                                               : name === "meshes"
                                                 ? { kind: "runtime-meshes" }
                                                 : undefined;
@@ -2171,15 +2242,44 @@ export function assetRootWrite(
         refuse(value.node, SET_PARENT.staleRootRefusal);
 }
 
+/** The reads a fold of plugin WGSL took a value for, each with that value. */
+type FoldedReads = ReadonlyMap<IrExpression, number>;
+
+/** The number the program's one store of `fov` to the camera local `camera` gives it, if generation knows it. */
+function onlyFovStored(
+    state: ReachState,
+    camera: IrExpression,
+    assumed: Map<IrExpression, number>,
+    depth: number,
+): number | undefined {
+    const holder = unview(camera);
+    if (holder.kind !== "local") return undefined;
+    const stores = literalStores(state.program).filter(({ object, name }) => {
+        const target = unview(object);
+        return (
+            name === "fov" &&
+            target.kind === "local" &&
+            target.local === holder.local
+        );
+    });
+    const [store] = stores;
+    if (!store?.value || stores.length > 1) return undefined;
+    const value = resolveExecutedPluginArg(state, store.value, assumed, depth);
+    return typeof value === "number" ? value : undefined;
+}
+
 /**
  * Resolves a call argument for closed-realm `MaterialPlugin` folding
  * (`tryFoldExecutedMaterialPlugins`): static values, object/array literals,
- * un-reassigned locals, arithmetic over resolved numbers, known canvas/camera
- * properties, and pure helper calls (e.g. URL builders or vector alignment).
+ * un-reassigned locals, arithmetic over resolved numbers, and pure helper
+ * calls (e.g. URL builders or vector alignment). A canvas's size is the
+ * window's, a camera's `fov` the one value the program stores to it: each
+ * joins `assumed`, which the run checks (`FoldedReads`).
  */
 function resolveExecutedPluginArg(
     state: ReachState,
     expression: IrExpression,
+    assumed: Map<IrExpression, number>,
     depth = 0,
 ): unknown {
     if (depth > 12) return UNKNOWN_AT_GENERATION;
@@ -2191,7 +2291,7 @@ function resolveExecutedPluginArg(
             if (u.local.reassigned) return UNKNOWN_AT_GENERATION;
             const init = localInitializer(u.local);
             return init
-                ? resolveExecutedPluginArg(state, init, depth + 1)
+                ? resolveExecutedPluginArg(state, init, assumed, depth + 1)
                 : UNKNOWN_AT_GENERATION;
         }
         case "array": {
@@ -2201,6 +2301,7 @@ function resolveExecutedPluginArg(
                 const val = resolveExecutedPluginArg(
                     state,
                     elem.value,
+                    assumed,
                     depth + 1,
                 );
                 if (val === UNKNOWN_AT_GENERATION) return UNKNOWN_AT_GENERATION;
@@ -2216,6 +2317,7 @@ function resolveExecutedPluginArg(
                 const val = resolveExecutedPluginArg(
                     state,
                     fieldExpr,
+                    assumed,
                     depth + 1,
                 );
                 if (val === UNKNOWN_AT_GENERATION) return UNKNOWN_AT_GENERATION;
@@ -2233,43 +2335,23 @@ function resolveExecutedPluginArg(
                 libraryName(nonNullObjectType.getSymbol()) ===
                     "HTMLCanvasElement"
             ) {
-                if (u.name === "width") return 1280;
-                if (u.name === "height") return 720;
+                if (u.name === "width" || u.name === "height") {
+                    const size = state.options[u.name];
+                    assumed.set(u, size);
+                    return size;
+                }
             }
             if (handle === "camera" && u.name === "fov") {
-                const target = unview(u.object);
-                if (target.kind === "local") {
-                    for (const fn of state.program.functions) {
-                        let found: unknown = UNKNOWN_AT_GENERATION;
-                        walkFunction(fn, (expr) => {
-                            if (
-                                expr.kind === "assign" &&
-                                expr.operator === undefined &&
-                                expr.target.kind === "property" &&
-                                expr.target.name === "fov" &&
-                                unview(expr.target.object).kind === "local" &&
-                                (
-                                    unview(
-                                        expr.target.object,
-                                    ) as IrExpression & {
-                                        kind: "local";
-                                    }
-                                ).local === target.local
-                            ) {
-                                const v = resolveExecutedPluginArg(
-                                    state,
-                                    expr.value,
-                                    depth + 1,
-                                );
-                                if (typeof v === "number") found = v;
-                            }
-                        });
-                        if (found !== UNKNOWN_AT_GENERATION) return found;
-                    }
-                }
-                return 0.8;
+                const fov = onlyFovStored(state, u.object, assumed, depth + 1);
+                if (fov !== undefined) assumed.set(u, fov);
+                return fov ?? UNKNOWN_AT_GENERATION;
             }
-            const base = resolveExecutedPluginArg(state, u.object, depth + 1);
+            const base = resolveExecutedPluginArg(
+                state,
+                u.object,
+                assumed,
+                depth + 1,
+            );
             if (
                 base !== UNKNOWN_AT_GENERATION &&
                 typeof base === "object" &&
@@ -2284,6 +2366,7 @@ function resolveExecutedPluginArg(
             const operand = resolveExecutedPluginArg(
                 state,
                 u.operand,
+                assumed,
                 depth + 1,
             );
             if (typeof operand === "number") {
@@ -2293,8 +2376,18 @@ function resolveExecutedPluginArg(
             return UNKNOWN_AT_GENERATION;
         }
         case "binary": {
-            const left = resolveExecutedPluginArg(state, u.left, depth + 1);
-            const right = resolveExecutedPluginArg(state, u.right, depth + 1);
+            const left = resolveExecutedPluginArg(
+                state,
+                u.left,
+                assumed,
+                depth + 1,
+            );
+            const right = resolveExecutedPluginArg(
+                state,
+                u.right,
+                assumed,
+                depth + 1,
+            );
             if (typeof left === "number" && typeof right === "number") {
                 switch (u.operator) {
                     case "+":
@@ -2336,6 +2429,7 @@ function resolveExecutedPluginArg(
                 const val = resolveExecutedPluginArg(
                     state,
                     arg.value,
+                    assumed,
                     depth + 1,
                 );
                 if (val === UNKNOWN_AT_GENERATION) return UNKNOWN_AT_GENERATION;
@@ -2374,7 +2468,8 @@ function tryFoldExecutedMaterialPlugins(
               readonly value: unknown;
           }
         | undefined,
-): FoldedMaterialPlugins | undefined {
+): (FoldedMaterialPlugins & { readonly reads: FoldedReads }) | undefined {
+    const assumed = new Map<IrExpression, number>();
     // Find the innermost IrFunction containing this `material.plugins = ...` store.
     const targetFile = value.node.getSourceFile();
     let enclosing: IrFunction | undefined;
@@ -2457,7 +2552,7 @@ function tryFoldExecutedMaterialPlugins(
             args.push(glb.value as ExecutedArgument);
             continue;
         }
-        const resolved = resolveExecutedPluginArg(state, arg.value);
+        const resolved = resolveExecutedPluginArg(state, arg.value, assumed);
         if (resolved !== UNKNOWN_AT_GENERATION) {
             args.push(resolved as ExecutedArgument);
             continue;
@@ -2539,11 +2634,35 @@ function tryFoldExecutedMaterialPlugins(
     ) {
         return undefined;
     }
-    return foldExecutedMaterialPlugins(
+    const folded = foldExecutedMaterialPlugins(
         materialCollector.plugins,
         value.node,
         family,
     );
+    return folded && { ...folded, reads: assumed };
+}
+
+/**
+ * The reads a fold took a value for (`FoldedReads`), each recorded for the
+ * run to compare, and the index the store checks them under; undefined
+ * for a fold that took none.
+ */
+function recordFoldedReads(
+    state: ReachState,
+    store: IrExpression,
+    reads: FoldedReads,
+): number | undefined {
+    if (reads.size === 0) return undefined;
+    const { checkedFolds } = state;
+    const fold = checkedFolds.get(store) ?? checkedFolds.size;
+    checkedFolds.set(store, fold);
+    for (const [read, value] of reads)
+        state.storeSpellings.set(read, {
+            kind: STORE_SPELLING_KIND.foldedRead,
+            fold,
+            value,
+        });
+    return fold;
 }
 
 /**
@@ -2581,7 +2700,7 @@ export function materialPluginsStore(
         );
     const family = materialPluginFamily(owner.value);
     if (!family) return refuse(node, MATERIAL_PLUGIN_FAMILY_REFUSAL);
-    const fold = materialPluginFold(state.checker, state.compilerProgram);
+    const fold = materialPluginFold(state.checker, state.program);
     const appended = appendedMaterialPlugins(
         fold,
         node.right,
@@ -2592,70 +2711,50 @@ export function materialPluginsStore(
             node,
             "A plugin list grown from the material's own is not reached yet.",
         );
-    let plugins: ReturnType<typeof foldMaterialPluginList>;
-    let members: ReturnType<typeof runTimePluginMembers>;
+    if (appended) {
+        const list = unview(value.value);
+        const own = list.kind === "array" ? list.elements[0]?.value : undefined;
+        if (own)
+            walker((each) => {
+                if (each.kind === "property" && each.name === "plugins")
+                    state.storeSpellings.set(each, {
+                        kind: STORE_SPELLING_KIND.appendedPlugins,
+                    });
+            }).expression(own);
+    }
+    let folded: FoldedMaterialPlugins;
+    let checked: number | undefined;
     if (appended) {
         try {
-            const foldedAppended = foldMaterialPluginElements(
-                fold,
-                appended,
-                family,
-            );
-            const existing =
-                owner.value.scenePbrMaterialIndex !== undefined
-                    ? (state.sceneManifest.scenePbrMaterials[
-                          owner.value.scenePbrMaterialIndex
-                      ]?.plugins ?? [])
-                    : [];
-            plugins = {
-                manifests: [...existing, ...foldedAppended.manifests],
-                writesUniforms: [
-                    ...existing.map(() => false),
-                    ...foldedAppended.writesUniforms,
-                ],
-            };
-            members = runTimePluginMembers(foldedAppended);
+            folded = foldMaterialPluginElements(fold, appended, family);
         } catch (error) {
-            if (error instanceof IrRefusal) {
-                const executed =
-                    resolveGlbJson &&
-                    tryFoldExecutedMaterialPlugins(
-                        state,
-                        value,
-                        family,
-                        resolveGlbJson,
-                    );
-                if (executed) {
-                    const existing =
-                        owner.value.scenePbrMaterialIndex !== undefined
-                            ? (state.sceneManifest.scenePbrMaterials[
-                                  owner.value.scenePbrMaterialIndex
-                              ]?.plugins ?? [])
-                            : [];
-                    plugins = {
-                        manifests: [...existing, ...executed.manifests],
-                        writesUniforms: [
-                            ...existing.map(() => false),
-                            ...executed.writesUniforms,
-                        ],
-                    };
-                    members = runTimePluginMembers(executed);
-                } else {
-                    state.storeSpellings.set(value, {
-                        kind: STORE_SPELLING_KIND.materialPlugins,
-                        signature: -1,
-                        members: [],
-                    });
-                    return;
-                }
-            } else {
-                throw error;
+            if (!(error instanceof IrRefusal)) throw error;
+            const executed =
+                resolveGlbJson &&
+                tryFoldExecutedMaterialPlugins(
+                    state,
+                    value,
+                    family,
+                    resolveGlbJson,
+                );
+            if (!executed) {
+                state.storeSpellings.set(value, {
+                    kind: STORE_SPELLING_KIND.materialPlugins,
+                    signature: -1,
+                    members: [],
+                    appended: true,
+                });
+                return;
             }
+            folded = executed;
+            checked = recordFoldedReads(state, value, executed.reads);
         }
-    } else {
-        plugins = foldMaterialPluginList(fold, node.right, family);
-        members = runTimePluginMembers(plugins);
-    }
+    } else folded = foldMaterialPluginList(fold, node.right, family);
+    // The plugins the material's own list held before the appended ones.
+    const existing = appended ? owner.value.pluginList : undefined;
+    const members = existing
+        ? appendedPluginMembers(existing, folded)
+        : runTimePluginMembers(folded);
     reachFeature(state, "material:plugin-index", node);
     // The plugins whose members the run calls take the list as it
     // runs; else generation read the list whole: it, and a constant
@@ -2693,9 +2792,11 @@ export function materialPluginsStore(
         signature: recordMaterialPluginList(
             state.sceneManifest,
             owner.value,
-            plugins,
+            existing ? appendedPlugins(existing, folded) : folded,
         ),
         members,
+        appended: appended !== undefined,
+        ...(checked === undefined ? {} : { checked }),
     });
 }
 
@@ -2715,23 +2816,58 @@ export function reachMemberFeature(
         if (holder && isLibraryNodeHandle(holder))
             reachFeature(state, LIBRARY_NODE_PARENT.feature, value.node);
     }
+    // A field of a mesh's attach record (`bbl::ir::MeshAttachRecord`).
+    if (value.kind === "property") {
+        const record = unview(value.object);
+        if (
+            record.kind === "property" &&
+            (record.name === "skeleton" || record.name === "vat") &&
+            engineHandleKind(record.object.type) === "mesh" &&
+            value.name !== "joints1Buffer" &&
+            value.name !== "weights1Buffer"
+        )
+            return refuse(
+                value.node,
+                `A mesh's ${record.name} is tested for presence here; its ${value.name} is not read natively.`,
+            );
+    }
+    // A frame task's own `record` or `dispose` (`FRAME_TASK_METHODS`).
+    const taskMethod =
+        value.kind === "call" && value.callee.kind === "method"
+            ? ([value.callee.receiver, value.callee.name, "call"] as const)
+            : value.kind === "assign" && value.target.kind === "property"
+              ? ([value.target.object, value.target.name, "store"] as const)
+              : value.kind === "property"
+                ? ([value.object, value.name, "read"] as const)
+                : undefined;
+    if (taskMethod && engineHandleKind(taskMethod[0].type) === "task") {
+        const [{ type }, name, use] = taskMethod;
+        const owner = FRAME_TASK_METHODS.owner(type, name, use);
+        if (owner === "refused")
+            return refuse(value.node, FRAME_TASK_METHODS.refusal);
+        if (owner)
+            for (const feature of FRAME_TASK_METHODS.features[owner])
+                reachFeature(state, feature, value.node);
+    }
     // A pixels texture's upload (`PIXELS_TEXTURE_UPLOAD`).
     if (pixelsTextureUpload(value))
         for (const feature of PIXELS_TEXTURE_UPLOAD.features)
+            reachFeature(state, feature, value.node);
+    // A thin-instance pool's buffer the program writes (`GPU_BUFFER_WRITE`).
+    if (deviceQueueCall(value, "writeBuffer"))
+        for (const feature of GPU_BUFFER_WRITE.features)
             reachFeature(state, feature, value.node);
     if (
         value.kind === "property" &&
         engineHandleKind(
             state.checker.getNonNullableType(unview(value.object).type),
-        ) === "material" &&
-        (value.name === "uniformDecls" ||
-            value.name === "samplerDecls" ||
-            value.name === "storageBufferDecls" ||
-            value.name === "attributes" ||
-            value.name === "vertexSource" ||
-            value.name === "fragmentSource")
+        ) === "material"
     )
-        reachFeature(state, "material:shader-declaration-lists", value.node);
+        for (const feature of SHADER_MATERIAL_READS.get(value.name)?.features ??
+            [])
+            reachFeature(state, feature, value.node);
+    if (namesDirectoryPicker(value))
+        reachFeature(state, "browser:file-system", value.node);
     // A download anchor, a file input and its selection: the browser
     // file bridge (`browser:file`), its selection Blobs web objects.
     const member =
@@ -2879,7 +3015,8 @@ export function reachMemberFeature(
     else if (
         value.kind === "call" &&
         value.callee.kind === "method" &&
-        value.callee.name === ENGINE_METHOD_DISPATCH.addEventListener &&
+        (value.callee.name === ENGINE_METHOD_DISPATCH.addEventListener ||
+            value.callee.name === ENGINE_METHOD_DISPATCH.removeEventListener) &&
         helperReadHandle(value.callee.receiver) === "gpu-device"
     )
         reachFeature(state, GPU_ERROR_LISTENER.feature, value.node);
@@ -3524,8 +3661,10 @@ export function recordMapSet(
 export function entitiesList(
     state: ReachState,
     owner: Reached & { kind: "asset" },
-    read: IrExpression,
+    read: IrExpression & { kind: "property" },
 ): void {
+    // Read off the program's own object, not off a container's handle.
+    if (owner.made && engineHandleKind(read.object.type) !== "asset") return;
     const owners = state.entitiesOwners.get(read.node) ?? [];
     if (!owners.includes(owner)) owners.push(owner);
     state.entitiesOwners.set(read.node, owners);
@@ -3545,17 +3684,21 @@ export function entitiesList(
         });
         return;
     }
-    if (owner.asset?.kind !== "gltf" && owner.asset?.kind !== "babylon")
+    if (
+        !owner.made &&
+        owner.asset?.kind !== "gltf" &&
+        owner.asset?.kind !== "babylon"
+    )
         refuse(read.node, ENTITIES_LIST_REFUSALS.container);
     const lights =
-        owner.asset?.kind === "babylon" ||
+        owner.asset?.kind !== "gltf" ||
         gltfEntitiesSoleRoot(state.gltf, read.node, owner.asset) !== true;
-    if (!followedEntitiesRead(state, read, lights))
+    if (!owner.made && !followedEntitiesRead(state, read, lights))
         refuse(
             read.node,
             "A container's entities read where the program may ask its scene nodes what the IR runtime does not answer (it answers children, _gpu, material and name) is not reached yet.",
         );
-    reachFeature(state, "scene:node-hierarchy", read.node);
+    if (!owner.made) reachFeature(state, "scene:node-hierarchy", read.node);
     state.storeSpellings.set(read, { kind: STORE_SPELLING_KIND.assetEntities });
 }
 
@@ -3567,12 +3710,7 @@ function fillOfEntities(state: ReachState, read: IrExpression): boolean {
             ? loop.parent.statements
             : undefined;
     const declared = siblings?.[siblings.indexOf(loop!) - 1];
-    const list =
-        declared &&
-        ts.isVariableStatement(declared) &&
-        declared.declarationList.declarations.length === 1
-            ? declared.declarationList.declarations[0]!
-            : undefined;
+    const list = soleDeclaration(declared);
     return (
         list !== undefined &&
         recursiveMeshFlattenFill(list, state.checker, refuse)?.entities ===
@@ -3679,7 +3817,8 @@ function followedEntitiesRead(
  * Each value a run-time choice may give, as the reach knows it out of
  * run order: the one it knows; a conditional's arms; a field of each
  * record its object may be; a local's initializer, or what every call
- * site passes a parameter (`passedArguments`); the pin's container of
+ * site passes a parameter (`passedArguments`); what a program function
+ * returns; the pin's container of
  * a clone (`containerLiteralEntity`), the clone's source container,
  * whose facts it shares. Undefined where one is unknown. `know` is
  * what the reach knows of one value: `runtimeValue` while it walks, or
@@ -3690,11 +3829,19 @@ function runtimeChoices(
     state: ReachState,
     value: IrExpression,
     know: (value: IrExpression) => Reached | undefined,
-    seen = new Set<IrLocal>(),
+    seen: ReadonlySet<IrLocal | IrFunction> = new Set(),
 ): readonly Reached[] | undefined {
-    const known = know(value);
-    if (known) return [known];
     const read = unview(value);
+    const made: readonly Reached[] = [{ kind: "asset", made: true }];
+    const clone = containerLiteralEntity(read);
+    if (!clone && isOwnContainer(read)) return made;
+    const known = know(value);
+    // A record where a container is typed is one the program makes.
+    if (known)
+        return known.kind === "record" &&
+            presentEngineHandleKind(value.type) === "asset"
+            ? made
+            : [known];
     const each = (
         values: readonly IrExpression[],
         within = seen,
@@ -3707,6 +3854,11 @@ function runtimeChoices(
             : undefined;
     };
     if (read.kind === "conditional") return each([read.then, read.otherwise]);
+    const callee = programCallee(read);
+    if (callee)
+        return callee.async || callee.generator || seen.has(callee)
+            ? undefined
+            : each(returnedValues(callee), new Set(seen).add(callee));
     if (read.kind === "property") {
         const fields = runtimeChoices(state, read.object, know, seen)?.map(
             (owner) => propertyMember(state, owner, read),
@@ -3715,9 +3867,8 @@ function runtimeChoices(
             ? fields.flatMap((field) => field ?? [])
             : undefined;
     }
-    const entity = containerLiteralEntity(read);
-    if (entity) {
-        const cloned = argument(unview(entity), 0);
+    if (clone) {
+        const cloned = argument(unview(clone), 0);
         const sources = cloned && runtimeChoices(state, cloned, know, seen);
         return sources?.every((source) => source.kind === "asset-entity")
             ? sources.flatMap((source): Reached[] =>
@@ -3735,7 +3886,7 @@ function runtimeChoices(
                         ]
                       : [],
               )
-            : undefined;
+            : made;
     }
     if (read.kind !== "local" || read.local.reassigned || seen.has(read.local))
         return undefined;
@@ -3761,6 +3912,26 @@ export function containerOwners(
                   choice.kind === "asset",
           )
         : [];
+}
+
+/**
+ * Whether a value may be a container the program makes (`isOwnContainer`):
+ * by the literal it is, or by its type, unless the reach knows it for a loaded one.
+ */
+export function mayBeOwnContainer(
+    state: ReachState,
+    value: IrExpression,
+    reached: Reached | undefined,
+): boolean {
+    if (ownContainers(state.program).length === 0) return false;
+    if (reached?.kind === "asset") return reached.made === true;
+    return (
+        isOwnContainer(heldValue(value)) ||
+        ((reached === undefined || reached.kind === "record") &&
+            unionMembers(state.checker.getNonNullableType(value.type)).some(
+                (member) => engineHandleKind(member) === "asset",
+            ))
+    );
 }
 
 /** What the reach knows of an element of what it reached, at a run-time index. */

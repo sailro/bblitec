@@ -22,7 +22,7 @@ import {
 import { resolve } from "node:path";
 import type { AssetDecoderConfiguration } from "../asset-decoders.js";
 import type { CompileAsset, Feature } from "./types.js";
-import type { LoweringServices } from "./lowering-services.js";
+import type { ReachServices } from "./reach-services.js";
 
 /**
  * What the asset registry reads of its compilation, the IR pipeline's
@@ -32,7 +32,7 @@ export interface AssetRegistryOwnerContext
     extends
         AssetRecordContext,
         Pick<
-            LoweringServices,
+            ReachServices,
             | "hasFeature"
             | "isInRuntimeControlFlow"
             | "reachFeature"
@@ -217,7 +217,10 @@ export class AssetRegistry {
      * Returns the container's place among its document's when the load is
      * definite.
      */
-    public recordGltfContainerLoad(asset: CompileAsset): number | undefined {
+    public recordGltfContainerLoad(
+        asset: CompileAsset,
+        node: ts.Node,
+    ): number | undefined {
         if (
             (asset.containerCount ?? 0) > 0 &&
             this.lastGltfContainerAsset !== asset
@@ -226,8 +229,12 @@ export class AssetRegistry {
         }
         // One record can back several containers, because assets are keyed
         // by source. A fact generation stamps on the record reaches all of
-        // them, so the count is also what lets such a fact refuse instead of
-        // widening silently.
+        // them, so a repeat after such a fact refuses, as the fact does
+        // after a repeat.
+        if (asset.selectedVariant !== undefined)
+            this.refuseSharedDocumentFact(asset, "selectVariant", node);
+        if (asset.sceneUnlit)
+            this.refuseSharedDocumentFact(asset, "setPbrUnlit", node);
         writable(asset).containerCount = (asset.containerCount ?? 0) + 1;
         if (this.context.hasFeature("loader:gltf-cameras"))
             writable(asset).gltfCameras = true;
@@ -238,16 +245,30 @@ export class AssetRegistry {
             : asset.containerCount! - 1;
     }
 
+    /** Refuses `setter` on one of several containers of a document, which generation composes and packages once. */
+    private refuseSharedDocumentFact(
+        asset: CompileAsset,
+        setter: "selectVariant" | "setPbrUnlit",
+        node: ts.Node,
+    ): never {
+        return this.context.fail(
+            node,
+            `'${asset.output}' is loaded more than once, and ${setter} on ` +
+                "one of its containers is folded into the document they " +
+                "share, so the others would change too.",
+        );
+    }
+
     /**
      * Records the one `KHR_materials_variants` selection a scene makes.
      *
      * The fold represents a selection that holds for the whole run, so every
      * shape it cannot produce refuses here rather than compiling to a state
      * the pin never reaches: a second, differing selection on one asset (only
-     * the last would render), a selection on a second asset (one name is
-     * compiled in and the generated loader matches it against every document
-     * it loads), and a selection made from a frame callback (per-frame
-     * reassignment folded into frame zero).
+     * the last would render), a selection on one of several containers of one
+     * asset (the packaged document they share names the selection), and a
+     * selection made from a frame callback (per-frame reassignment folded
+     * into frame zero).
      */
     public selectGltfVariant(
         asset: CompileAsset,
@@ -265,19 +286,8 @@ export class AssetRegistry {
                     "run-time variant table.",
             );
         }
-        const other = [...this.context.assets.values()].find(
-            (candidate) =>
-                candidate !== asset && candidate.selectedVariant !== undefined,
-        );
-        if (other) {
-            this.context.fail(
-                node,
-                `selectVariant already chose '${other.selectedVariant}' on ` +
-                    `'${other.output}'; one name is compiled in for the ` +
-                    "scene, so a second selecting asset would need the pin's " +
-                    "run-time variant table.",
-            );
-        }
+        if ((asset.containerCount ?? 0) > 1)
+            this.refuseSharedDocumentFact(asset, "selectVariant", node);
         writable(asset).selectedVariant = variantName;
     }
 
@@ -297,17 +307,8 @@ export class AssetRegistry {
         tint: readonly [number, number, number] | undefined,
         node: ts.Node,
     ): void {
-        // The record is shared by every `loadGltf` of one source, so a
-        // second container would compose unlit without ever being walked.
-        if ((asset.containerCount ?? 0) > 1) {
-            this.context.fail(
-                node,
-                `'${asset.output}' is loaded more than once, and the unlit ` +
-                    "arm is composed per document rather than per container, " +
-                    "so stamping one container would compose the others " +
-                    "unlit too.",
-            );
-        }
+        if ((asset.containerCount ?? 0) > 1)
+            this.refuseSharedDocumentFact(asset, "setPbrUnlit", node);
         const existing = asset.sceneUnlit;
         if (existing && existing.tint?.join() !== tint?.join()) {
             this.context.fail(

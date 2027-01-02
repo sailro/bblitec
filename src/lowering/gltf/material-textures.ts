@@ -1,6 +1,8 @@
 import ts from "typescript";
+import { soleDeclaration } from "../../compiler/syntax.js";
 import { LoweringContext } from "../context.js";
 import { lowerPinnedBody } from "../pinned-body-lowerer.js";
+import { gltfJsonPath } from "./shared.js";
 import type { PinnedBinding } from "../pinned-numeric-lowerer.js";
 import {
     lowerGltfExtendedTexturePicker,
@@ -111,13 +113,9 @@ export function lowerGltfMaterialTextures(context: LoweringContext): string {
                     .join(", ")}}, std::nullopt}`;
             },
             statement(statement, lowerer, indent) {
+                const variable = soleDeclaration(statement);
                 if (
-                    !ts.isVariableStatement(statement) ||
-                    statement.declarationList.declarations.length !== 1
-                )
-                    return undefined;
-                const variable = statement.declarationList.declarations[0]!;
-                if (
+                    !variable ||
                     !ts.isIdentifier(variable.name) ||
                     !variable.initializer ||
                     !ts.isArrowFunction(variable.initializer)
@@ -213,23 +211,14 @@ export function lowerGltfMaterialTextures(context: LoweringContext): string {
             cpp: "mat._baseColorFactor",
             type: "f64-buffer",
         });
-        const jsonPath = (expression: ts.Expression): string | undefined => {
-            const keys: string[] = [];
-            let node = context.unwrapExpression(expression);
-            while (ts.isPropertyAccessExpression(node)) {
-                keys.unshift(node.name.text);
-                node = context.unwrapExpression(node.expression);
-            }
-            if (!ts.isIdentifier(node) || !keys.length) return undefined;
-            const root = objects.has(node.text)
-                ? node.text
-                : pointers.has(node.text)
-                  ? `gltf_material_object(${node.text})`
-                  : undefined;
-            return root
-                ? `gltf_json_path(${root}, {${keys.map((key) => JSON.stringify(key)).join(", ")}})`
-                : undefined;
-        };
+        const jsonPath = (expression: ts.Expression): string | undefined =>
+            gltfJsonPath(expression, (name) =>
+                objects.has(name)
+                    ? name
+                    : pointers.has(name)
+                      ? `gltf_material_object(${name})`
+                      : undefined,
+            );
         const nativeType = (expression: ts.Expression): string => {
             const node = context.unwrapExpression(expression);
             if (ts.isIdentifier(node) && types.has(node.text))
@@ -262,12 +251,7 @@ export function lowerGltfMaterialTextures(context: LoweringContext): string {
             ];
             for (const [index, name] of resourceBindings.entries()) {
                 const statement = statements[index];
-                const variable =
-                    statement &&
-                    ts.isVariableStatement(statement) &&
-                    statement.declarationList.declarations.length === 1
-                        ? statement.declarationList.declarations[0]
-                        : undefined;
+                const variable = soleDeclaration(statement);
                 if (
                     !variable ||
                     !ts.isIdentifier(variable.name) ||
@@ -358,13 +342,9 @@ export function lowerGltfMaterialTextures(context: LoweringContext): string {
                     : path;
             },
             statement(statement, lowerer, indent) {
-                if (
-                    !ts.isVariableStatement(statement) ||
-                    statement.declarationList.declarations.length !== 1
-                )
+                const variable = soleDeclaration(statement);
+                if (!variable || !ts.isIdentifier(variable.name))
                     return undefined;
-                const variable = statement.declarationList.declarations[0]!;
-                if (!ts.isIdentifier(variable.name)) return undefined;
                 const name = variable.name.text,
                     init =
                         variable.initializer &&
@@ -516,37 +496,12 @@ export function lowerGltfMaterialTextures(context: LoweringContext): string {
         );
     }
     return `${gltfSamplerDeclarations}
-struct GltfPbrObject;
-struct GltfTextureIdentity { std::weak_ptr<GltfPbrObject> value; };
-struct GltfMaterialTexture {
-    GltfMaterialImage image;
-    bool srgb = false;
-    std::optional<std::array<std::uint8_t, 4>> fallback;
-    std::optional<ts::JsonValue> info;
-    GltfMaterialSampler sampler = nullptr;
-    std::shared_ptr<GltfTextureIdentity> identity = image || fallback ? std::make_shared<GltfTextureIdentity>() : nullptr;
-    explicit operator bool() const { return image || fallback.has_value(); }
-    GltfMaterialTexture clone() const {
-        auto result = *this;
-        if (result) result.identity = std::make_shared<GltfTextureIdentity>();
-        return result;
-    }
-};
 struct GltfPbrTextures {
 ${textureFields.map((name) => `    GltfMaterialTexture ${name};`).join("\n")}
 };
 ${lowerGltfTextureCache(context)}
 ${lowerGltfSampledTexture(context)}
 ${lowerGltfExtendedTexturePicker(context)}
-/** One upload of a bitmap, as the texture value its material slots name. */
-GltfMaterialTexture gltf_uploaded_texture(GltfMaterialImage image, bool srgb, GltfMaterialSampler sampler) {
-    return GltfMaterialTexture{std::move(image), srgb, std::nullopt, std::nullopt, std::move(sampler)};
-}
-/** The context's per-texture sampler lookup; empty where the material path has none. */
-std::function<GltfMaterialSampler(const std::optional<ts::JsonValue>&)> gltf_context_sampler_for(GltfSamplerContext* context) {
-    if (!context) return {};
-    return [context](const std::optional<ts::JsonValue>& info) { return context->resolve(info); };
-}
 GltfMaterialTexture gltf_cached_material_texture(GltfTextureCache& cache, GltfMaterialImage image, bool srgb, GltfMaterialSampler sampler = nullptr) {
     return gltf_cached_texture(cache, std::move(image), srgb, [&](GltfMaterialImage bitmap, bool encoded) {
         return gltf_uploaded_texture(std::move(bitmap), encoded, sampler);
@@ -558,10 +513,6 @@ GltfMaterialTexture gltf_sampled_material_texture(GltfTextureCache& cache, GltfM
         [&](GltfMaterialImage bitmap, bool encoded) { return gltf_cached_material_texture(cache, std::move(bitmap), encoded, context.default_sampler); },
         [](const GltfMaterialTexture&, const GltfMaterialTexture&) {});
     texture.info = info;
-    return texture;
-}
-GltfMaterialTexture gltf_wrap_material_texture(GltfMaterialTexture texture, std::optional<ts::JsonValue> info) {
-    texture.info = std::move(info);
     return texture;
 }
 ${functions.join("\n")}`;

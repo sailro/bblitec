@@ -8,7 +8,11 @@ import {
 import { bufferAlignmentCpp } from "./gpu-buffer-adapters.js";
 import { meshCpuStreamFields } from "./mesh-cpu-streams.js";
 import { assertDrawRangesUnreached } from "./mesh-draw-range.js";
-import { sameSource, propertyPath } from "../compiler/syntax.js";
+import {
+    sameSource,
+    propertyPath,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 
 /** The source's separate GPU allocations, retained beside native interleaved lanes. */
 export function lowerMeshAttributeCapacities(
@@ -139,12 +143,12 @@ export function lowerMeshAttributeCapacities(
         },
         statement(node, lowerer, indent) {
             if (ts.isVariableStatement(node)) {
-                if (node.declarationList.declarations.length !== 1)
+                const variable = soleDeclaration(node);
+                if (!variable)
                     return context.contractError(
                         node,
                         "Expected one mesh buffer declaration.",
                     );
-                const variable = node.declarationList.declarations[0]!;
                 if (!ts.isIdentifier(variable.name))
                     return context.contractError(
                         variable,

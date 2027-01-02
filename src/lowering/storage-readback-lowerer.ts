@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import {
     type LoweredSource,
     type LoweringContext,
@@ -57,7 +58,7 @@ export function lowerStorageReadback(context: LoweringContext): LoweredSource {
             ],
             [
                 "buffer.byteLength",
-                { cpp: "buffer_record.byte_length", type: "scalar" },
+                { cpp: "buffer.byte_length", type: "scalar" },
             ],
             [
                 "buffer._label",
@@ -302,11 +303,8 @@ export function lowerStorageReadback(context: LoweringContext): LoweredSource {
                         ...lowerer.statements(node.tryBlock.statements, indent),
                     ];
                 }
-                if (
-                    ts.isVariableStatement(node) &&
-                    node.declarationList.declarations.length === 1
-                ) {
-                    const entry = node.declarationList.declarations[0]!;
+                const entry = soleDeclaration(node);
+                if (entry) {
                     if (
                         ts.isIdentifier(entry.name) &&
                         entry.initializer &&
@@ -366,6 +364,6 @@ export function lowerStorageReadback(context: LoweringContext): LoweredSource {
         modulePath: path,
         symbolName: "readStorageBuffer",
         header: "",
-        source: `#include <bblite/pal_gpu_storage_readback.hpp>\nnamespace bbl {\n// ${context.provenance(path, "readStorageBuffer")}\njs::Promise<js::ArrayBuffer> read_gpu_storage_buffer(StorageBufferHandle buffer,std::optional<double> offset_input,std::optional<double> length_input) {\n    auto engine=buffer.engine.lock();\n    if(!engine || buffer.value>=engine->storage_buffers.size() || !${recordAt("engine->storage_buffers", "buffer")}.gpu) return js::Promise<js::ArrayBuffer>::rejected(std::make_exception_ptr(std::runtime_error("StorageBuffer is not a live registered allocation.")));\n    auto& buffer_record=${recordAt("engine->storage_buffers", "buffer")};\n    const auto owner=buffer_record.gpu;\n    if(!owner->readback_state) owner->readback_state=js::make_gc_shared<pal::StorageReadbackState>();\n    const auto state=owner->readback_state;\n    const double byteOffset=offset_input.value_or(${initialLowerer.expression(offsetDefault)});\n    const double byteLength=length_input.value_or(${initialLowerer.expression(lengthDefault)});\n${body}\n}\n}\n`,
+        source: `#include <bblite/pal_gpu_storage_readback.hpp>\nnamespace bbl {\n// ${context.provenance(path, "readStorageBuffer")}\njs::Promise<js::ArrayBuffer> read_gpu_storage_buffer(StorageBufferHandle buffer,std::optional<double> offset_input,std::optional<double> length_input) {\n    auto engine=buffer.engine.lock();\n    if(!engine || !storage_buffer_record(*engine, buffer).gpu) return js::Promise<js::ArrayBuffer>::rejected(std::make_exception_ptr(std::runtime_error("StorageBuffer is not a live registered allocation.")));\n    auto& buffer_record=${recordAt("engine->storage_buffers", "buffer")};\n    const auto owner=buffer_record.gpu;\n    if(!owner->readback_state) owner->readback_state=js::make_gc_shared<pal::StorageReadbackState>();\n    const auto state=owner->readback_state;\n    const double byteOffset=offset_input.value_or(${initialLowerer.expression(offsetDefault)});\n    const double byteLength=length_input.value_or(${initialLowerer.expression(lengthDefault)});\n${body}\n}\n}\n`,
     };
 }

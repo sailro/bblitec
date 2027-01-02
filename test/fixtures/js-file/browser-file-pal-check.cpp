@@ -62,7 +62,7 @@ std::string environment_variable(const char* name) {
 int main(int argc, char** argv) {
     require(argc == 2, "scratch root argument");
     const std::filesystem::path root = argv[1];
-    require(bbl::js::Blob({bbl::js::blob_part_string("bytes")}, "text/plain").size() == 5,
+    require(bbl::js::Blob({bbl::js::BlobPart("bytes")}, "text/plain").size() == 5,
             "Blob without retained UI");
     require(bbl::pal::detail::file_dialog_extensions("*.*").empty(), "all-file filter");
     require(bbl::pal::detail::file_dialog_extensions("*.json;*.TXT") ==

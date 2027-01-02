@@ -26,13 +26,13 @@ import {
 } from "./pinned-numeric-lowerer.js";
 import {
     lowerPinnedFunction,
+    numberParameters,
     lowerTupleComponents,
 } from "./pinned-function-lowerer.js";
 import {
     PINNED_DECOMPOSE_ROTATION,
     lowerMat4DecomposeRotation,
 } from "./pinned-mat4-decompose.js";
-import { pinnedTrsComposition } from "./pinned-trs.js";
 import {
     SPLAT_CONTAINERS,
     SPLAT_HARMONICS_SUFFIX,
@@ -42,7 +42,11 @@ import {
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import { pinnedHeader } from "./pinned-header.js";
 import { recordAt } from "../compiler/record-access.js";
-import { sameSource, isOneOfSources } from "../compiler/syntax.js";
+import {
+    sameSource,
+    isOneOfSources,
+    soleDeclaration,
+} from "../compiler/syntax.js";
 
 const DATA_MODULE = "src/loader-splat/splat-data.ts";
 const SORT_MODULE = "src/loader-splat/splat-sort-core.ts";
@@ -565,6 +569,7 @@ ${payloads.map((field) => `        &record.${field}_rgba,`).join("\n")}
             header: `#pragma once
 
 #include <bblite/runtime.hpp>
+#include <bblite/units/splat_geometry.hpp>
 
 #include <array>
 #include <cstddef>
@@ -574,49 +579,14 @@ ${payloads.map((field) => `        &record.${field}_rgba,`).join("\n")}
 
 namespace bbl::upstream {
 
-/** The texel grid the four splat data textures share. */
-struct SplatTextureSize {
-    double width;
-    double height;
-};
-
-/** ${symbolName}'s result: four RGBA32F texture payloads plus the centres
- *  the sort reads and the bounds the camera frames. */
-struct SplatGeometry {
-    double vertexCount = 0.0;
-    double textureWidth = 0.0;
-    double textureHeight = 0.0;
-    double boundMin[3]{};
-    double boundMax[3]{};
-    std::vector<float> positions;
-    std::vector<float> centersRGBA;
-    std::vector<float> covARGBA;
-    std::vector<float> covBRGBA;
-    std::vector<float> colorsRGBA;
-};
-
 /** Bytes per splat in the packaged row buffer. */
 inline constexpr std::size_t splat_row_length = ${rowLength}u;
 
 ${gpuConstants}
 
-SplatGeometry build_splat_geometry(std::span<const std::uint8_t> rows);
-
 } // namespace bbl::upstream
 
 namespace bbl {
-
-/**
- * Moves one geometry build onto a cloud's record.
- *
- * Two callers fill exactly these fields -- the loader once, and the
- * transform bake again from rewritten rows -- so the assignment has one
- * home rather than two that must agree. It writes only port records, which
- * is why it is not in \`upstream\`.
- */
-void apply_splat_geometry(
-    SplatMeshRecord& record,
-    upstream::SplatGeometry& geometry);
 
 } // namespace bbl
 `,
@@ -647,17 +617,6 @@ ${body}
         };
     }
 
-    /**
-     * `loadSplat` minus the fetch and the worker.
-     *
-     * Upstream fetches, forks on the container, builds the geometry, spawns
-     * a sort worker and attaches the renderable. Generation has already done
-     * the fetch and the parse (`src/splat-packager.ts`), and this runtime has
-     * no worker — the sort runs on the frame's own thread before the draw
-     * that reads it, which is what `firstSortReady` is waiting for. What is
-     * left is the geometry build and the scene registration, in the pin's own
-     * order.
-     */
     /**
      * The pinned re-sort epsilon, read from the declaration rather than
      * repeated. `pinned-depth-state.ts` states the rule this follows: typing
@@ -739,6 +698,23 @@ ${body}
         return lowerer.statement(loop, "    ").join("\n");
     }
 
+    /** The arrow `buildGaussianSplattingRenderable` assigns its `update` hook. */
+    private updateHook(file: ts.SourceFile): ts.ArrowFunction | undefined {
+        return this.context.findNodes(
+            file,
+            (
+                node,
+            ): node is ts.VariableDeclaration & {
+                initializer: ts.ArrowFunction;
+            } =>
+                ts.isVariableDeclaration(node) &&
+                ts.isIdentifier(node.name) &&
+                node.name.text === "update" &&
+                node.initializer !== undefined &&
+                ts.isArrowFunction(node.initializer),
+        )[0]?.initializer;
+    }
+
     /**
      * The pinned `update` hook's UBO half.
      *
@@ -755,19 +731,7 @@ ${body}
      */
     private lowerUniformWriter(): string {
         const file = this.context.sourceFile(this.pipelineModule);
-        const update = this.context.findNodes(
-            file,
-            (
-                node,
-            ): node is ts.VariableDeclaration & {
-                initializer: ts.ArrowFunction;
-            } =>
-                ts.isVariableDeclaration(node) &&
-                ts.isIdentifier(node.name) &&
-                node.name.text === "update" &&
-                node.initializer !== undefined &&
-                ts.isArrowFunction(node.initializer),
-        )[0]?.initializer;
+        const update = this.updateHook(file);
         if (!update || !ts.isBlock(update.body)) {
             return this.context.contractError(
                 file,
@@ -836,19 +800,7 @@ ${body}
      */
     private lowerUpdateGuard(): string {
         const file = this.context.sourceFile(this.pipelineModule);
-        const update = this.context.findNodes(
-            file,
-            (
-                node,
-            ): node is ts.VariableDeclaration & {
-                initializer: ts.ArrowFunction;
-            } =>
-                ts.isVariableDeclaration(node) &&
-                ts.isIdentifier(node.name) &&
-                node.name.text === "update" &&
-                node.initializer !== undefined &&
-                ts.isArrowFunction(node.initializer),
-        )[0]?.initializer;
+        const update = this.updateHook(file);
         const statements =
             update && ts.isBlock(update.body) ? update.body.statements : [];
         const camera = statements[0];
@@ -960,11 +912,8 @@ inline bool splat_update_returns(const CameraRecord* camera) {
             "the CPU commit folds the ordered GPU/worker handoff",
             ["newGeom", "count guard", "gs", "writeTex", ...expressions],
             (statement) => {
-                if (
-                    ts.isVariableStatement(statement) &&
-                    statement.declarationList.declarations.length === 1
-                ) {
-                    const variable = statement.declarationList.declarations[0]!;
+                const variable = soleDeclaration(statement);
+                if (variable) {
                     if (ts.isIdentifier(variable.name))
                         return variable.name.text;
                 }
@@ -1040,16 +989,7 @@ inline bool splat_update_returns(const CameraRecord* camera) {
             ]),
             calls: new Map(),
         });
-        return `// ${this.context.provenance(SORT_MODULE_MESH, "createGaussianSplattingMesh.updateData")}
-js::ArrayBuffer splat_data(const Engine& engine, SplatMeshHandle splat) {
-    const auto& retained = ${recordAt("engine.splat_meshes", "splat")}.splats_data;
-    if (!retained) {
-        throw std::runtime_error("The splat source buffer was not retained by this scene.");
-    }
-    return *retained;
-}
-
-void update_splat_data(
+        return `void update_splat_data(
     Engine& engine,
     SplatMeshHandle splat,
     const js::ArrayBuffer& buffer) {
@@ -1072,6 +1012,17 @@ void update_splat_data(
 `;
     }
 
+    /**
+     * `loadSplat` minus the fetch and the worker.
+     *
+     * Upstream fetches, forks on the container, builds the geometry, spawns
+     * a sort worker and attaches the renderable. Generation has already done
+     * the fetch and the parse (`src/splat-packager.ts`), and this runtime has
+     * no worker — the sort runs on the frame's own thread before the draw
+     * that reads it, which is what `firstSortReady` is waiting for. What is
+     * left is the geometry build and the scene registration, in the pin's own
+     * order.
+     */
     public lowerLoader(options: {
         retainRows: boolean;
         /**
@@ -1199,31 +1150,6 @@ ${harmonicsInclude}
 
 namespace bbl {
 
-// The record fields one geometry build fills, in one place: the loader
-// builds them once and the transform bake rebuilds them from rewritten
-// rows, and a field only one of the two carried would be the drift.
-void apply_splat_geometry(
-    SplatMeshRecord& record,
-    upstream::SplatGeometry& geometry) {
-    record.vertex_count =
-        static_cast<std::uint32_t>(geometry.vertexCount);
-    record.texture_width =
-        static_cast<std::uint32_t>(geometry.textureWidth);
-    record.texture_height =
-        static_cast<std::uint32_t>(geometry.textureHeight);
-    for (std::size_t axis = 0; axis < 3u; ++axis) {
-        record.bound_min[axis] =
-            static_cast<float>(geometry.boundMin[axis]);
-        record.bound_max[axis] =
-            static_cast<float>(geometry.boundMax[axis]);
-    }
-    record.positions = std::move(geometry.positions);
-    record.centers_rgba = std::move(geometry.centersRGBA);
-    record.cov_a_rgba = std::move(geometry.covARGBA);
-    record.cov_b_rgba = std::move(geometry.covBRGBA);
-    record.colors_rgba = std::move(geometry.colorsRGBA);
-}
-
 ${options.retainRows ? this.lowerDataLifecycle() : ""}
 
 // createGaussianSplattingMesh: the engine half of attachParsedSplat, which
@@ -1249,12 +1175,6 @@ ${retention}    engine.splat_meshes.push_back(std::move(record));
         static_cast<std::uint32_t>(engine.splat_meshes.size() - 1)};
 }
 
-// attachGaussianSplattingMesh: the scene half, which pushes the renderable
-// onto the scene's own list.
-void attach_gaussian_splatting_mesh(Scene& scene, SplatMeshHandle splat) {
-    scene.splat_meshes.push_back(splat);
-}
-
 SplatMeshHandle load_splat(Scene& scene, const std::string& path) {
     if (!scene.engine) {
         throw std::runtime_error("loadSplat requires a scene engine.");
@@ -1270,6 +1190,7 @@ ${harmonics}    attach_gaussian_splatting_mesh(scene, handle);
 }
 ${containerLoaders}
 } // namespace bbl
+#include <bblite/detail/splat_loader_impl.inl>
 `,
         };
     }
@@ -1413,12 +1334,9 @@ SplatMeshHandle ${entryPoint}(Scene& scene, const std::string& path) {
         const prologue: string[] = [];
         for (const statement of statements) {
             if (statement === loop) break;
-            if (
-                ts.isVariableStatement(statement) &&
-                statement.declarationList.declarations.length === 1
-            ) {
-                const initializer =
-                    statement.declarationList.declarations[0]!.initializer;
+            const declared = soleDeclaration(statement);
+            if (declared) {
+                const initializer = declared.initializer;
                 if (
                     isOneOfSources(initializer, gpuPrologue) ||
                     (initializer !== undefined &&
@@ -1480,6 +1398,7 @@ SplatMeshHandle ${entryPoint}(Scene& scene, const std::string& path) {
             header: pinnedHeader(
                 [
                     "<bblite/runtime.hpp>",
+                    "<bblite/units/splat_harmonics.hpp>",
                     "<bblite/upstream/render_capabilities.hpp>",
                     "",
                     "<cstddef>",
@@ -1490,27 +1409,6 @@ SplatMeshHandle ${entryPoint}(Scene& scene, const std::string& path) {
 /** The spherical-harmonic degree this scene's packaged cloud parsed to. */
 inline constexpr std::uint32_t splat_sh_degree = ${this.shDegree}u;
 
-/**
- * The rgba32uint payloads that degree binds, from the pin's own
- * \`SH_TEXTURE_COUNT\` table by way of the generated capability define. The
- * packer below folds the pin's OTHER statement of the same quantity
- * (\`Math.ceil(shCoefficientCount / 16)\`) and refuses if the two disagree,
- * which is the only way this port can tell that one of them moved.
- */
-inline constexpr std::size_t splat_sh_texture_count =
-    static_cast<std::size_t>(BBLITE_SPLAT_SH_TEXTURES);
-
-/**
- * One cloud's packed SH payloads, one per texture, in binding order.
- *
- * Each is width * height * 16 bytes, zero where the grid runs past the
- * splats, which is what the pin's own zero-initialized \`new U8\` gives it.
- */
-std::vector<std::vector<std::uint8_t>> build_splat_sh_textures(
-    const std::vector<std::uint8_t>& sh_flat,
-    double texture_width,
-    double texture_height,
-    double splat_count);
 `,
             ),
             source: `// ${this.context.provenance(
@@ -1573,28 +1471,22 @@ ${body}
         const first = statements[0];
         const copy = statements[1];
         const last = statements[statements.length - 1];
-        const opensWithRead =
-            first !== undefined &&
-            ts.isVariableStatement(first) &&
-            first.declarationList.declarations.length === 1 &&
-            first.declarationList.declarations[0]!.initializer !== undefined &&
-            this.context.expressionMatchesShape(
-                first.declarationList.declarations[0]!.initializer,
-                "mesh.splatsData",
-            );
-        if (!opensWithRead) {
+        const read = soleDeclaration(first)?.initializer;
+        if (
+            !read ||
+            !this.context.expressionMatchesShape(read, "mesh.splatsData")
+        ) {
             this.context.contractError(
                 declaration,
                 "Expected the bake to open by reading mesh.splatsData.",
             );
         }
+        const declared = soleDeclaration(copy);
         if (
-            !copy ||
-            !ts.isVariableStatement(copy) ||
-            copy.declarationList.declarations.length !== 1 ||
-            !ts.isIdentifier(copy.declarationList.declarations[0]!.name) ||
-            copy.declarationList.declarations[0]!.name.text !== "newBuffer" ||
-            !copy.declarationList.declarations[0]!.initializer
+            !declared ||
+            !ts.isIdentifier(declared.name) ||
+            declared.name.text !== "newBuffer" ||
+            !declared.initializer
         ) {
             this.context.contractError(
                 declaration,
@@ -1602,7 +1494,7 @@ ${body}
             );
         }
         this.context.assertExpressionShape(
-            copy.declarationList.declarations[0]!.initializer,
+            declared.initializer,
             "arrayBuffer.slice(0)",
             "the bake's retained-buffer copy",
         );
@@ -1676,11 +1568,7 @@ ${body}
             this.context,
             BAKE_MODULE,
             "quatMultiply",
-            ["ax", "ay", "az", "aw", "bx", "by", "bz", "bw"].map((pinned) => ({
-                pinned,
-                kind: "number" as const,
-                cpp: pinned,
-            })),
+            numberParameters(["ax", "ay", "az", "aw", "bx", "by", "bz", "bw"]),
             {
                 cppName: "pinned_quat_multiply",
                 returns: {
@@ -1721,19 +1609,14 @@ ${multiply}`;
     private assertDecomposeAdapter(declaration: ts.FunctionDeclaration): void {
         const statements = declaration.body!.statements;
         const bound = statements[0];
-        if (
-            statements.length !== 2 ||
-            bound === undefined ||
-            !ts.isVariableStatement(bound) ||
-            bound.declarationList.declarations.length !== 1
-        ) {
+        const binding = soleDeclaration(bound);
+        if (statements.length !== 2 || bound === undefined || !binding) {
             this.context.contractError(
                 declaration,
                 "Expected mat4ToRotationQuat to bind one decomposition and " +
                     "return its four components.",
             );
         }
-        const binding = bound.declarationList.declarations[0]!;
         if (!ts.isIdentifier(binding.name) || !binding.initializer) {
             this.context.contractError(
                 declaration,
@@ -1963,29 +1846,18 @@ ${writes.join("\n")}
             header: pinnedHeader(
                 [
                     "<bblite/runtime.hpp>",
+                    "<bblite/units/splat_bake.hpp>",
                     "",
                     "<array>",
                     "<cstdint>",
                     "<vector>",
                 ],
                 `
-/**
- * Rewrites every splat row so the cloud renders identically under an
- * identity transform.
- *
- * The caller supplies the pin's fresh buffer copy, then hands that copy to
- * \`update_splat_data\` after this numeric body has rewritten its rows.
- */
-void bake_splat_transform(
-    std::vector<std::uint8_t>& rows,
-    const std::array<float, 16>& transform);
-
-/** The TRS \`bakeCurrentTransformIntoVertices\` leaves behind. */
-void reset_splat_transform(SplatMeshRecord& mesh);
 `,
             ),
             source: `// ${this.context.provenance(BAKE_MODULE, symbolName)}
 #include <bblite/js_data.hpp>
+#include <bblite/units/mat4_decompose.hpp>
 #include <bblite/upstream/splat_bake.hpp>
 #include <bblite/upstream/splat_geometry.hpp>
 #include <bblite/upstream/splat_sort.hpp>
@@ -2013,25 +1885,7 @@ ${body}
 ${reset}
 
 } // namespace bbl::upstream
-
-namespace bbl {
-
-void bake_current_transform_into_vertices(
-    Engine& engine,
-    SplatMeshHandle splat) {
-    SplatMeshRecord& mesh = ${recordAt("engine.splat_meshes", "splat")};
-    const js::ArrayBuffer original = splat_data(engine, splat);
-    // \`mesh.worldMatrix\` — the same composition every other consumer of a
-    // cloud's world reads, re-derived rather than cached.
-    const std::array<float, 16> world = upstream::build_splat_world(mesh);
-    std::vector<std::uint8_t> rows(
-        original.data(), original.data() + original.byte_length());
-    upstream::bake_splat_transform(rows, world);
-    update_splat_data(engine, splat, js::ArrayBuffer(std::move(rows)));
-    upstream::reset_splat_transform(mesh);
-}
-
-} // namespace bbl
+#include <bblite/detail/splat_bake_impl.inl>
 `,
         };
     }
@@ -2052,10 +1906,6 @@ void bake_current_transform_into_vertices(
             this.shDegree > 0
                 ? ",\n    const std::array<float, 4>& eye_position"
                 : "";
-        // The pin's own TRS composition, shared with the thin-instance
-        // parent world: a splat cloud is a SceneNode and composes its
-        // world matrix through the same writer.
-        const splatTrs = pinnedTrsComposition(this.context);
 
         const bucketBody = lowerPinnedBody(
             bits.file,
@@ -2106,6 +1956,7 @@ void bake_current_transform_into_vertices(
             header: pinnedHeader(
                 [
                     "<bblite/runtime.hpp>",
+                    "<bblite/units/splat_sort.hpp>",
                     "",
                     "<array>",
                     "<cstdint>",
@@ -2113,29 +1964,6 @@ void bake_current_transform_into_vertices(
                 ],
                 `
 ${updateGuard}
-
-/** Per-cloud scratch reused across sorts, sized once per upload. */
-struct SplatSortScratch {
-    std::vector<float> depths;
-    std::vector<std::uint32_t> counts;
-};
-
-/** Sort-key bit width for a cloud. */
-double splat_sort_bucket_bits(double vertex_count);
-
-SplatSortScratch create_splat_sort_scratch(double vertex_count);
-
-/**
- * A cloud's world matrix, composed from its own TRS.
- *
- * A GaussianSplattingMesh is a SceneNode upstream and takes its world
- * matrix from composeTrsLocalMatrix like every other node, so this is the
- * same emitted composition the thin-instance parent world uses -- one
- * derivation, over a record carrying the same field names. The two
- * consumers below both re-derive it per frame rather than reading a cache,
- * which is why nothing here invalidates one.
- */
-std::array<float, 16> build_splat_world(const SplatMeshRecord& mesh);
 
 /** The pin's own splat UBO: three matrices then viewport/focal/dataSize${
                     this.shDegree > 0
@@ -2160,29 +1988,11 @@ void write_splat_uniforms(
     double texture_width,
     double texture_height${eyeParameterDeclaration});
 
-/**
- * Whether the view-depth kernel drifted far enough to re-sort, updating
- * depth_transform to the new one when it did.
- *
- * The pin's postSplatSortIfDirty minus its worker queueing; the lowerer
- * states that boundary and refuses if it moves.
- */
-bool splat_sort_dirty(
-    const std::array<float, 16>& world,
-    const std::array<float, 16>& view,
-    std::array<float, 4>& depth_transform);
-
-/** Writes the back-to-front splat order into order[0..vertex_count). */
-void sort_splats_back_to_front(
-    const std::vector<float>& positions,
-    double vertex_count,
-    const std::array<float, 4>& depth_transform,
-    std::vector<std::uint32_t>& order,
-    SplatSortScratch& scratch);
 `,
             ),
             source: `// ${this.context.provenance(SORT_MODULE, symbolName)}
 #include <bblite/js_data.hpp>
+#include <bblite/upstream/pinned_world_transform.hpp>
 #include <bblite/upstream/splat_sort.hpp>
 
 #include <algorithm>
@@ -2227,18 +2037,7 @@ ${sortDirty}
 }
 
 std::array<float, 16> build_splat_world(const SplatMeshRecord& mesh) {
-${splatTrs.composeWorldBody}\
-    return world;
-}
-
-SplatSortScratch create_splat_sort_scratch(double vertex_count) {
-    const double bits = splat_sort_bucket_bits(vertex_count);
-    SplatSortScratch scratch;
-    scratch.depths.assign(static_cast<std::size_t>(vertex_count), 0.0f);
-    scratch.counts.assign(
-        static_cast<std::size_t>(1) << static_cast<std::int32_t>(bits),
-        0u);
-    return scratch;
+    return trs_matrix(mesh);
 }
 
 void sort_splats_back_to_front(

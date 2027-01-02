@@ -4,11 +4,10 @@ import { CppDefinitions, type CppModule } from "./cpp-definitions.js";
  *
  * Babylon composes one fragment per material feature set, and each variant's
  * `MaterialUniforms` declares only the fields its own extensions contribute, in
- * registration order — 32 to 96 bytes across the corpus, against the renderer's
- * single monolithic `PbrUniforms`. The layout is not derived here: it is the
- * `_structBody` the pin's composer returns, mapped field for field, so a
- * variant whose fields move produces a different struct rather than a silently
- * mismatched upload.
+ * registration order — 32 to 96 bytes across the corpus. The layout is not
+ * derived here: it is the `_structBody` the pin's composer returns, mapped
+ * field for field, so a variant whose fields move produces a different struct
+ * rather than a silently mismatched upload.
  *
  * The offsets are the pin's own: `_writeMaterialData` keys every field off the
  * composer's `_offsets` map, which makes it the authority on where each field
@@ -40,6 +39,9 @@ import {
     wgslVector,
     type WgslTypeShape,
 } from "./wgsl-layout.js";
+import { pinnedModuleFunction } from "./lowering/pinned-shader-builders.js";
+import { refuseGeneration } from "./generation-refusal.js";
+import { shadowFilterSignatureCpp } from "./pinned-shadow-slots.js";
 import { pinnedLightModeCpp } from "./pinned-light-mode.js";
 import { pinnedSceneLayoutCpp } from "./pinned-scene-layout.js";
 import { pbrAlphaBlendFeatures } from "./lowering/render-bucket.js";
@@ -48,7 +50,15 @@ import {
     lowerPinnedUboWriter,
     type UboFieldSlot,
 } from "./lowering/pinned-ubo-writer-lowerer.js";
+import {
+    defaultToneMappingName,
+    toneMappingExportNames,
+} from "./pinned-tone-mapping.js";
 import type { PinnedVariantManifestEntry } from "./pinned-pbr-variant-output.js";
+import {
+    runtimeGltfPbrProfilesCpp,
+    type RuntimeGltfPbrProfile,
+} from "./runtime-gltf-pbr-profiles.js";
 import type {
     PinnedStandardExtensionWriter,
     PinnedStandardVariantManifestEntry,
@@ -369,9 +379,8 @@ const extensionWriters: ReadonlyArray<
             color: "material.attenuation_color",
             atDistance: "material.attenuation_distance",
             dispersion: "material.dispersion",
-            // `Math.max(ss.tint?.atDistance ?? 1, 1e-4)` guards a zero
-            // distance; `min` is that clamp's own name in the pinned helper.
-            min: "1.0e-4f",
+            // `_subsurface.thickness.min`, the record's own for both writers.
+            min: "material.subsurface_minimum_thickness",
         },
         vectorProperties: { color: 3 },
         // Each call takes its own texture's transform: Scene 244 animates the
@@ -571,6 +580,18 @@ function variantFields(members: readonly WgslMemberSyntax[]): {
     };
 }
 
+/** Where a UBO writer finds each field of a laid-out block. */
+function uboSlots(
+    fields: readonly VariantField[],
+    offsets: readonly number[],
+): UboFieldSlot[] {
+    return fields.map((field, index) => ({
+        name: field.name,
+        offset: offsets[index]!,
+        lanes: laneCount(field.shape),
+    }));
+}
+
 /**
  * A selector row's area lighting in a program whose key carries it: every
  * arm such a program composes is an area arm (`pinnedSceneArms`), so a row
@@ -600,7 +621,6 @@ function composedStruct(
     return declaration.members;
 }
 
-/** A C++ identifier for a variant key such as `ibl|reflectance|refraction`. */
 /** What a composed fragment stage writes, and how many targets it names. */
 interface VariantColorOutput {
     noColorOutput: boolean;
@@ -722,20 +742,6 @@ interface VariantBinding {
     fragment: boolean;
 }
 
-/**
- * The group-1 resources a composed variant declares, across both its stages.
- *
- * Read from the stages' own declarations rather than rebuilt from the feature
- * bits: the pin assigns these indices densely in extension registration order,
- * so the same index names a different texture in two variants, and a table built
- * from anything but the emitted text would be a second implementation of that
- * order. Both stages are read because group 1 is shared -- a skinned variant
- * declares its bone texture in the vertex stage and nothing else there.
- *
- * A texture the stage only `textureLoad`s is reported separately: WebGPU refuses
- * to bind an rgba32float texture as filterable, and the pin's bone palette is
- * exactly that.
- */
 /**
  * Which light and which role one group-2 binding name serves.
  *
@@ -874,6 +880,20 @@ function textureBindingKind(
  */
 const reflectedVariantBindings = new Map<string, readonly VariantBinding[]>();
 
+/**
+ * The group-1 resources a composed variant declares, across both its stages.
+ *
+ * Read from the stages' own declarations rather than rebuilt from the feature
+ * bits: the pin assigns these indices densely in extension registration order,
+ * so the same index names a different texture in two variants, and a table built
+ * from anything but the emitted text would be a second implementation of that
+ * order. Both stages are read because group 1 is shared -- a skinned variant
+ * declares its bone texture in the vertex stage and nothing else there.
+ *
+ * A texture the stage only `textureLoad`s is reported separately: WebGPU refuses
+ * to bind an rgba32float texture as filterable, and the pin's bone palette is
+ * exactly that.
+ */
 export function variantBindings(
     vertexWgsl: string,
     fragmentWgsl: string,
@@ -968,6 +988,7 @@ function reflectVariantBindings(
     );
 }
 
+/** A C++ identifier for a variant key such as `ibl|reflectance|refraction`. */
 function variantCppName(fragmentKey: string): string {
     const parts = fragmentKey
         .split(/[^A-Za-z0-9]+/)
@@ -979,15 +1000,6 @@ function variantCppName(fragmentKey: string): string {
     );
 }
 
-/**
- * The pin's own `SceneUniforms`, mirrored in C++ from its own declaration.
- *
- * `shader/scene-uniforms.ts` says it itself: "Only the size + the WGSL source
- * are exported." The composer injects that identical text into every material
- * template's scene slot, so reading the layout out of it is what keeps this
- * struct and every variant's fragment from disagreeing. The caller passes the
- * WGSL because the renderer lowerer already reads it for the shaders.
- */
 /**
  * The pinned per-light UBO writers, one per light kind.
  *
@@ -1052,7 +1064,8 @@ const lightSources: Readonly<Record<string, string>> = {
     specularColor: "light.specular_color",
     groundColor: "light.ground_color",
     intensity: "light.intensity",
-    range: "light.range",
+    // `Number.MAX_VALUE` stores as infinity.
+    range: "js::fround_f32(light.range)",
     exponent: "light.exponent",
     // The rectangle's local extent, scaled by its world axes in the writer.
     width: "light.width",
@@ -1061,8 +1074,9 @@ const lightSources: Readonly<Record<string, string>> = {
     // it; the record keeps that precision (docs/fidelity.md#numeric-width)
     // rather than recomputing it per frame.
     _cosHalfAngle: "light.cos_half_angle",
-    // `Number.MAX_VALUE` fills a directional light's range slot.
-    MAX_VALUE: "std::numeric_limits<float>::max()",
+    // `Number.MAX_VALUE` fills a directional light's range slot, whose
+    // Float32Array stores it as infinity.
+    MAX_VALUE: "std::numeric_limits<float>::infinity()",
 };
 
 /**
@@ -1092,17 +1106,6 @@ const lightVectors: Readonly<Record<string, number>> = {
     groundColor: 3,
 };
 
-/** The pin's `LightEntry`, and a writer per light kind. */
-/**
- * The pin's own `MeshUniforms`, mirrored from the fragment that declares it.
- *
- * The block is composed rather than written down: a base `world` matrix plus the
- * fields `appendMeshLightUboFields` pushes (`lc`, then `li` sized to
- * `ceil(MAX_LIGHTS / 4)`). So the authority is the struct the scene's own
- * composed fragment declares, and `lights-ubo.ts` is the cross-check —
- * `writeMeshLightSelection` writes the count at word 16 and the indices from
- * `MSH_LIGHT_INDEX_WORD_OFFSET`, which those offsets have to agree with.
- */
 /**
  * The C++ members for a mirrored block, padded to the pin's own offsets.
  *
@@ -1268,6 +1271,9 @@ export function meshUniformsBlock(
     );
 }
 
+const LIGHT_STRUCTS_MODULE = "src/material/pbr/fragments/multilight-wgsl.ts";
+
+/** The pin's `LightEntry`, and a writer per light kind. */
 export function lightUniformsBlock(
     context: LoweringContext,
     maxLights: number,
@@ -1279,12 +1285,21 @@ export function lightUniformsBlock(
      */
     lightKinds: readonly LightKind[],
 ): string {
-    const slots: UboFieldSlot[] = [
-        { name: "vLightData", offset: 0, lanes: 4 },
-        { name: "vLightDiffuse", offset: 16, lanes: 4 },
-        { name: "vLightSpecular", offset: 32, lanes: 4 },
-        { name: "vLightDirection", offset: 48, lanes: 4 },
-    ];
+    const structs: unknown = pinnedModuleFunction(
+        LIGHT_STRUCTS_MODULE,
+        "MULTI_LIGHT_STRUCTS",
+    )();
+    const entry =
+        typeof structs === "string"
+            ? reflectWgslStruct(structs, "LightEntry")
+            : undefined;
+    if (!entry)
+        return refuseGeneration(
+            LIGHT_STRUCTS_MODULE,
+            "Pinned MULTI_LIGHT_STRUCTS no longer declares LightEntry.",
+        );
+    const { fields, offsets } = variantFields(entry.members);
+    const slots = uboSlots(fields, offsets);
     const reachedLightWriters = allLightKinds
         .filter((kind) => lightKinds.includes(kind))
         .map(lightWriter);
@@ -1313,13 +1328,6 @@ export function lightUniformsBlock(
                 slots,
             }).join("\n")}\n}`,
     );
-    const members = slots
-        .map(
-            (slot) =>
-                `    // offset ${slot.offset}, vec4<f32>\n` +
-                `    std::array<float, 4> ${slot.name}{};`,
-        )
-        .join("\n");
     // Which writer a kind takes is Babylon's own mapping, so it is emitted here
     // rather than restated in each PAL — and a scene that compiles no light of a
     // kind gets no arm for it, which is what keeps the lowered light matrix out
@@ -1354,15 +1362,26 @@ export function lightUniformsBlock(
     return (
         `// src/light/types.ts MAX_LIGHTS\n` +
         `inline constexpr std::size_t pinned_max_lights = ${maxLights};\n\n` +
-        `// src/render/lights-ubo.ts fillLightsData\n` +
-        `struct LightEntry {\n${members}\n};\n` +
-        `static_assert(\n    sizeof(LightEntry) == 64,\n` +
-        `    "The pinned LightEntry is 4 x vec4.");\n\n` +
+        mirroredStructFromWgsl(
+            "LightEntry",
+            entry.members,
+            `${LIGHT_STRUCTS_MODULE} MULTI_LIGHT_STRUCTS`,
+        ) +
+        "\n\n" +
         writers.join("\n\n") +
         dispatch
     );
 }
 
+/**
+ * The pin's own `SceneUniforms`, mirrored in C++ from its own declaration.
+ *
+ * `shader/scene-uniforms.ts` says it itself: "Only the size + the WGSL source
+ * are exported." The composer injects that identical text into every material
+ * template's scene slot, so reading the layout out of it is what keeps this
+ * struct and every variant's fragment from disagreeing. The caller passes the
+ * WGSL because the renderer lowerer already reads it for the shaders.
+ */
 export function sceneUniformsStruct(
     sceneUniformsWgsl: string,
     pinnedBytes?: number,
@@ -1585,29 +1604,12 @@ export interface PbrMaterialStateRow {
     row: number;
 }
 
-/**
- * Emits `upstream/pbr_variants.hpp`: one struct per variant plus the table that
- * names each variant's stages and byte size.
- */
 /** The blend bit a PBR state row is keyed by, from the pin's own term. */
 export function pbrMaterialBlendsCpp(context: LoweringContext): string {
     return `/** The blend bit a state is keyed by: the pin's \`PBR_HAS_ALPHA_BLEND\` term over the record. */
 [[nodiscard]] inline bool pbr_material_blends(const MaterialRecord& material) {
     return (${pbrAlphaBlendFeatures(context)}) != 0;
 }`;
-}
-
-export interface RuntimeGltfPbrProfile {
-    readonly baseColorFactor: boolean;
-    readonly uvTransform: boolean;
-    readonly normalTexture: boolean;
-    readonly occlusionTexture: boolean;
-    readonly emissiveTexture: boolean;
-    readonly alphaBlend: boolean;
-    readonly alphaCutoff: boolean;
-    readonly doubleSided: boolean;
-    readonly unlit: boolean;
-    readonly row: number;
 }
 
 export function pinnedPbrVariantsHeader(
@@ -1643,7 +1645,13 @@ export function pinnedPbrVariantsHeader(
             (selector) => selector.environment !== undefined,
         ),
     );
+    const curveKeyed = variants.some((variant) =>
+        variant.selectors.some((selector) => selector.toneCurve !== undefined),
+    );
     const areaKeyed = rectAreaLightings !== undefined;
+    const fogKeyed = variants.some((variant) =>
+        variant.selectors.some((selector) => selector.fog !== undefined),
+    );
     const shadowFilterKeyed = variants.some((variant) =>
         variant.selectors.some(
             (selector) => selector.shadowFilter !== undefined,
@@ -1764,11 +1772,7 @@ export function pinnedPbrVariantsHeader(
             totalBytes,
         );
         const members = mirroredVariant.members;
-        const slots: UboFieldSlot[] = fields.map((field, index) => ({
-            name: field.name,
-            offset: offsets[index]!,
-            lanes: laneCount(field.shape),
-        }));
+        const slots = uboSlots(fields, offsets);
         const pluginFields = new Set(variant.pluginUniformFields ?? []);
         // Every pinned extension writer whose base field this variant declares,
         // lowered from that declaration's own AST. The arithmetic is the pin's.
@@ -1785,11 +1789,9 @@ export function pinnedPbrVariantsHeader(
             currentWriter?.push(slot);
         }
         // Every field the variant declares has to be filled by some writer. A
-        // field with none uploads a zero, which is the exact failure mode this
-        // path exists to remove: the fragment compiles, binds and draws, and one
-        // term is missing. Scene 259's emissive colour was that -- 57.6 MAD
-        // against 0.001 on the transcribed path -- so an unwritten field is a
-        // build error naming the field and the extension that owns it.
+        // field with none uploads a zero: the fragment compiles, binds and
+        // draws, and one term is missing. So an unwritten field is refused,
+        // naming the field and the extension that owns it.
         //
         // The base writer covers the fields `_writeMaterialData` names; each
         // extension covers the block starting at its own base field, in
@@ -1965,10 +1967,12 @@ export function pinnedPbrVariantsHeader(
                     `${selector.lightMode}, ` +
                     `"${selector.singleLightType}", ` +
                     `${selector.toneMapping ? "true" : "false"}, ` +
+                    (curveKeyed ? `${selector.toneCurve ?? 0}u, ` : "") +
                     (environmentKeyed
                         ? `${selector.environment ? "true" : "false"}, `
                         : "") +
                     (areaKeyed ? `${areaLightingKey(selector)}u, ` : "") +
+                    (fogKeyed ? `${selector.fog ? "true" : "false"}, ` : "") +
                     (shadowFilterKeyed
                         ? `${selector.shadowFilter ?? 0}u, `
                         : "") +
@@ -1987,9 +1991,7 @@ export function pinnedPbrVariantsHeader(
         // Every writer the variant has, not just the base one. The pin fills its
         // block the same way — `_writeMaterialData` first, then `ext.writeUbo`
         // for each registered extension in registration order — and a writer
-        // that is emitted but never called leaves its fields zero. That is how
-        // Scene 259's emissive colour rendered 128 levels dark here while the
-        // transcribed path measured 0.000.
+        // that is emitted but never called leaves its fields zero.
         variantMaterialCases.push(
             [
                 `        case ${table.length}: {`,
@@ -2226,6 +2228,8 @@ struct PbrVariantEntry {
 
 ${cpp.table("PbrVariantEntry", "pbr_variants", variants.length, `${table.join("\n")}`)}
 
+${shadowFilterSignatureCpp(shadowFilterKeyed)}
+
 // The pin's own composition key, per composed variant.
 //
 // \`pbr-renderable.ts\` builds it per renderable — the material's features, the
@@ -2241,9 +2245,15 @@ struct PbrVariantSelector {
     std::uint32_t light_mode;
     std::string_view single_light_type;
     bool tone_mapping;${
+        curveKeyed
+            ? `
+    /** The curve of a tone-mapped arm (\`pbr_tone_curve\`), 0 for another. */
+    std::uint32_t tone_curve;`
+            : ""
+    }${
         environmentKeyed
             ? `
-    /** Whether this arm carries \`PBR_HAS_ENV\` (\`scene.environment.has_irradiance\`). */
+    /** Whether this arm carries \`PBR_HAS_ENV\` (\`PbrComposition::has_environment\`). */
     bool environment;`
             : ""
     }${
@@ -2251,6 +2261,12 @@ struct PbrVariantSelector {
             ? `
     /** The scene's area lighting (\`scene_rect_area_lighting\`). */
     std::uint32_t area_lighting;`
+            : ""
+    }${
+        fogKeyed
+            ? `
+    /** Whether this arm carries \`PBR_HAS_FOG\` (\`PbrComposition::fog\`). */
+    bool fog;`
             : ""
     }${
         shadowFilterKeyed
@@ -2317,20 +2333,7 @@ struct PbrMaterialStateRow {
 };
 ${cpp.table("PbrMaterialStateRow", "pbr_material_state_rows", materialStateRows.length, materialStateRows.map((state) => `    {${state.sourceRow}u, ${state.blend}, ${state.pluginSignature}u, ${state.baseColorFactorWritten}, ${state.bentNormalTexture ?? "std::nullopt"}, ${state.parallaxOcclusion ?? "std::nullopt"}, ${state.row}u},`).join("\n"))}
 
-/** Composed PBR rows for runtime-loaded glTF materials (\`loader:gltf-runtime\`). */
-struct RuntimeGltfPbrProfile {
-    bool base_color_factor = false;
-    bool uv_transform = false;
-    bool normal_texture = false;
-    bool occlusion_texture = false;
-    bool emissive_texture = false;
-    bool alpha_blend = false;
-    bool alpha_cutoff = false;
-    bool double_sided = false;
-    bool unlit = false;
-    std::uint32_t row = 0;
-};
-${cpp.table("RuntimeGltfPbrProfile", "pbr_runtime_gltf_profiles", runtimeGltfProfiles.length, runtimeGltfProfiles.map((profile) => `    {${profile.baseColorFactor}, ${profile.uvTransform}, ${profile.normalTexture}, ${profile.occlusionTexture}, ${profile.emissiveTexture}, ${profile.alphaBlend}, ${profile.alphaCutoff}, ${profile.doubleSided}, ${profile.unlit}, ${profile.row}u},`).join("\n"))}
+${runtimeGltfPbrProfilesCpp(cpp, runtimeGltfProfiles)}
 
 ${pbrMaterialBlendsCpp(context)}
 
@@ -2403,15 +2406,31 @@ ${variantMaterialCases.join("\n")}
     std::size_t bytes)`,
 )}
 
-/** The variant a renderable composes, or \`npos\` when none was emitted. */
+${
+    curveKeyed
+        ? `/** The key of the curve a scene selects by its pinned name, the pin's default while it selects none. */
+[[nodiscard]] inline std::uint32_t pbr_tone_curve(std::string_view name) {
+${toneMappingExportNames()
+    .map(
+        (name, index) =>
+            `    if (name == ${stringLiteral(name)}) return ${index}u;\n`,
+    )
+    .join(
+        "",
+    )}    return ${toneMappingExportNames().indexOf(defaultToneMappingName)}u;
+}
+
+`
+        : ""
+}/** The variant a renderable composes, or \`npos\` when none was emitted. */
 inline std::size_t pbr_variant_for(
     std::uint32_t material_index,
     std::uint32_t material_view,
     std::uint32_t mesh_features,
     std::uint32_t light_mode,
     std::string_view single_light_type,
-    bool tone_mapping,
-    bool has_environment,${areaKeyed ? "\n    std::uint32_t area_lighting," : ""}
+    bool tone_mapping,${curveKeyed ? "\n    std::uint32_t tone_curve," : ""}
+    bool has_environment,${areaKeyed ? "\n    std::uint32_t area_lighting," : ""}${fogKeyed ? "\n    bool fog," : ""}
     std::size_t geometry_task = std::numeric_limits<std::size_t>::max(),
     std::uint32_t shadow_filter = 0u) {${environmentKeyed ? "" : "\n    static_cast<void>(has_environment);"}${shadowFilterKeyed ? "" : "\n    static_cast<void>(shadow_filter);"}
     for (const PbrVariantSelector& selector : pbr_variant_selectors) {
@@ -2421,7 +2440,7 @@ inline std::size_t pbr_variant_for(
             selector.mesh_features == mesh_features &&
             selector.light_mode == light_mode &&
             selector.single_light_type == single_light_type &&
-            selector.tone_mapping == tone_mapping &&${environmentKeyed ? "\n            selector.environment == has_environment &&" : ""}${areaKeyed ? "\n            selector.area_lighting == area_lighting &&" : ""}${shadowFilterKeyed ? "\n            selector.shadow_filter == shadow_filter &&" : ""}
+            selector.tone_mapping == tone_mapping &&${curveKeyed ? "\n            selector.tone_curve == tone_curve &&" : ""}${environmentKeyed ? "\n            selector.environment == has_environment &&" : ""}${areaKeyed ? "\n            selector.area_lighting == area_lighting &&" : ""}${fogKeyed ? "\n            selector.fog == fog &&" : ""}${shadowFilterKeyed ? "\n            selector.shadow_filter == shadow_filter &&" : ""}
             selector.geometry_task == geometry_task) {
             return selector.variant;
         }
@@ -2830,23 +2849,6 @@ function materialTextureSlotRows(features: MaterialTextureSlotFeatures): {
 }
 
 /**
- * Emits `upstream/material_texture_slots.hpp`: the one texture-slot table
- * both render backends execute.
- *
- * The rows carry everything the five hand-kept copies used to restate —
- * the material-field→slot association, the fallback texel and the pinned
- * binding names — so each backend keeps only its own
- * upload mechanics and an enum→API residue. Emitted for every scene: the
- * base slots serve the Standard family too, which is why this is not part
- * of `pbr_variants.hpp` (a scene with no glTF materials emits no variant
- * header but still fills its texture slots).
- *
- * The composed variants are the cross-check: every texture, cube and
- * sampler name a variant declares must be served by some row, so a pin
- * binding this table does not know fails at generation, named, rather than
- * in both PALs at draw time.
- */
-/**
  * `bindPbrGeometryVelocity`'s previous palette: a velocity renderable's own
  * texture, which each backend's geometry velocity binder serves rather than
  * a material slot (`pal_gpu_velocity.hpp`).
@@ -2868,6 +2870,22 @@ const VOLUMETRIC_FOG_SURFACE_TEXTURES: ReadonlySet<string> = new Set([
     "lightCookieSampler",
 ]);
 
+/**
+ * Emits `upstream/material_texture_slots.hpp`: the one texture-slot table
+ * both render backends execute.
+ *
+ * The rows carry the material-field→slot association, the fallback texel and
+ * the pinned binding names, so each backend keeps only its own upload
+ * mechanics and an enum→API residue. Emitted for every scene: the
+ * base slots serve the Standard family too, which is why this is not part
+ * of `pbr_variants.hpp` (a scene with no glTF materials emits no variant
+ * header but still fills its texture slots).
+ *
+ * The composed variants are the cross-check: every texture, cube and
+ * sampler name a variant declares must be served by some row, so a pin
+ * binding this table does not know fails at generation, named, rather than
+ * in both PALs at draw time.
+ */
 export function materialTextureSlotsHeader(
     features: MaterialTextureSlotFeatures,
     variants: readonly {
@@ -3103,7 +3121,7 @@ function pinnedStandardMaterialFloats(context: LoweringContext): number {
 /**
  * The pin's own Standard material defaults, from `createStandardMaterial`.
  *
- * The C++ mirror of `StandardMaterialProps` carries them so a wave-D caller
+ * The C++ mirror of `StandardMaterialProps` carries them so a caller
  * that fills only what its loader knows still uploads the pin's values for
  * the rest — `lightmapLevel` and `reflectionCoordMode` have no MaterialRecord
  * field today, and their defaults are what the pin renders with.
@@ -3226,10 +3244,6 @@ const standardWriterSources: Readonly<Record<string, string>> = {
  * pinned-composition mirror — the material-props record with the pin's own
  * defaults, the `matUniforms` mirror with the pin's offsets, both UBO writers
  * lowered from their pinned ASTs, and the per-variant stage/binding tables.
- *
- * Nothing routes here yet: the emission rides `pinnedStandardVariants`, which
- * no caller sets, so the generated tree is unchanged until wave D wires the
- * PALs and flips the transcribed fragment off.
  */
 export function pinnedStandardVariantsHeader(
     context: LoweringContext,
@@ -3279,11 +3293,7 @@ export function pinnedStandardVariantsHeader(
                 `layout computes ${totalBytes}.`,
         );
     }
-    const slots: UboFieldSlot[] = fields.map((field, index) => ({
-        name: field.name,
-        offset: offsets[index]!,
-        lanes: laneCount(field.shape),
-    }));
+    const slots = uboSlots(fields, offsets);
     const mirrored = mirroredMembers(
         "StandardMaterialUniforms",
         fields,
@@ -3491,9 +3501,7 @@ export function pinnedStandardVariantsHeader(
         }
     }
     return cpp.finish(`// ${provenance}
-// Generated from the pin's own composed Standard variants. Nothing selects
-// these yet: the transcribed standard fragment stays live until wave D wires
-// the PALs over, so this header ships beside it rather than replacing it.
+// Generated from the pin's own composed Standard variants.
 #pragma once
 
 #include <array>
@@ -3511,9 +3519,7 @@ using bbl::Color3;
 // src/material/standard/create-standard-material.ts createStandardMaterial
 //
 // The pin's own StandardMaterialProps, with the pin's own defaults — the
-// values the two writers below read. Wave D fills it from MaterialRecord
-// (diffuse_color, specular_power, bump_level, lightmap_level and
-// reflection_coord_mode map directly).
+// values the two writers below read.
 struct StandardMaterialProps {
 ${propsMembers.join("\n")}${uvOffset ? "\n    std::array<double, 2> uv_offset{};" : ""}${extensionWriters.length > 0 ? "\n    // The optional roughness the area writers read; unset is their `?? 0`.\n    float roughness = 0.0f;" : ""}
 };

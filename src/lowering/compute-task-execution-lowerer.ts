@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import {
     type LoweredSource,
     type LoweringContext,
@@ -24,7 +25,9 @@ export function lowerComputeTaskExecution(
     context: LoweringContext,
 ): LoweredSource {
     const output: string[] = [];
+    /** `pass` is the receiver of the member functions the pass's own bodies become. */
     function scope(passMember = false): PinnedNumericScope {
+        const pass = passMember ? "this" : "pass";
         const bindings = new Map<string, PinnedBinding>();
         for (const name of [
             "task",
@@ -38,7 +41,7 @@ export function lowerComputeTaskExecution(
             "enabled",
         ])
             bindings.set(name, {
-                cpp: name === "pass" && passMember ? "this" : name,
+                cpp: name === "pass" ? pass : name,
                 type: "opaque",
             });
         const members: Record<string, [string, "opaque" | "scalar" | "bool"]> =
@@ -56,19 +59,18 @@ export function lowerComputeTaskExecution(
                     "engine->current_compute_encoder",
                     "opaque",
                 ],
-                "pass.name": ["pass->name", "opaque"],
-                "pass._parentTask": ["pass->parent", "opaque"],
-                "pass._executeEnabled": ["pass->enabled", "opaque"],
-                "pass._computeExecute": ["pass->body", "opaque"],
-                "pass._beforeExecute": ["pass->before", "opaque"],
-                "pass._executeFunc": ["pass->execute_func", "opaque"],
+                "pass.name": [`${pass}->name`, "opaque"],
+                "pass._parentTask": [`${pass}->parent`, "opaque"],
+                "pass._executeEnabled": [`${pass}->enabled`, "opaque"],
+                "pass._computeExecute": [`${pass}->body`, "opaque"],
+                "pass._beforeExecute": [`${pass}->before`, "opaque"],
+                "pass._executeFunc": [`${pass}->execute_func`, "opaque"],
             };
         for (const [source, [cpp, type]] of Object.entries(members)) {
-            const value = passMember ? cpp.replaceAll("pass->", "this->") : cpp;
             bindings.set(source, {
-                cpp: value,
+                cpp,
                 type,
-                ...(type === "opaque" ? { absentCpp: `!${value}` } : {}),
+                ...(type === "opaque" ? { absentCpp: `!${cpp}` } : {}),
             });
         }
         bindings.set("recordAfter", {
@@ -113,14 +115,8 @@ export function lowerComputeTaskExecution(
                 (args) => `prepare_compute_shader(${args.join(", ")})`,
             ],
             ["pending.push", (args) => `pending.push_back(${args.join(", ")})`],
-            [
-                "pass._executeEnabled",
-                () => `${passMember ? "this" : "pass"}->enabled()`,
-            ],
-            [
-                "pass._dependencies.clear",
-                () => `${passMember ? "this" : "pass"}->dependencies.clear()`,
-            ],
+            ["pass._executeEnabled", () => `${pass}->enabled()`],
+            ["pass._dependencies.clear", () => `${pass}->dependencies.clear()`],
             ["task._pass!._execute", () => "task->pass->execute()"],
             ["encoder.end", () => "encoder.end()"],
         ]);
@@ -148,8 +144,8 @@ export function lowerComputeTaskExecution(
                             "(task->pass ? task->pass->dispose() : void())",
                         "task._flushOwned?.()":
                             "(task->flush_owned ? task->flush_owned() : void())",
-                        "pass._beforeExecute?.()": `(${passMember ? "this" : "pass"}->before ? ${passMember ? "this" : "pass"}->before() : void())`,
-                        "pass._computeExecute?.(encoder)": `(${passMember ? "this" : "pass"}->body ? ${passMember ? "this" : "pass"}->body(encoder) : void())`,
+                        "pass._beforeExecute?.()": `(${pass}->before ? ${pass}->before() : void())`,
+                        "pass._computeExecute?.(encoder)": `(${pass}->body ? ${pass}->body(encoder) : void())`,
                         "recordAfter?.(encoder)": "void()",
                         "engine._gpuTaskTimerResolve?.(encoder)":
                             "(engine->gpu_task_timer_resolve ? engine->gpu_task_timer_resolve(encoder, true) : void())",
@@ -181,7 +177,7 @@ export function lowerComputeTaskExecution(
                             "{label: pass.name}",
                             "Compute pass descriptor",
                         );
-                        return `${passMember ? "this" : "pass"}->parent->engine->current_compute_encoder->begin_compute_pass(${passMember ? "this" : "pass"}->name)`;
+                        return `${pass}->parent->engine->current_compute_encoder->begin_compute_pass(${pass}->name)`;
                     }
                 }
                 if (
@@ -220,11 +216,8 @@ export function lowerComputeTaskExecution(
                 return undefined;
             },
             statement(node, lowerer, indent) {
-                if (
-                    ts.isVariableStatement(node) &&
-                    node.declarationList.declarations.length === 1
-                ) {
-                    const declaration = node.declarationList.declarations[0]!;
+                const declaration = soleDeclaration(node);
+                if (declaration) {
                     if (
                         !ts.isIdentifier(declaration.name) ||
                         !declaration.initializer
@@ -497,6 +490,6 @@ export function lowerComputeTaskExecution(
         modulePath: taskPath,
         symbolName: "submitComputeTasks",
         header: "",
-        source: `#include <bblite/pal_compute_task_execution.hpp>\nnamespace bbl {\n${computeTaskExecutionGateCpp(context)}\n${computeTaskDispatchRecordingCpp(context, true)}\n${output.join("\n")}\n}\n`,
+        source: `#include <bblite/pal_compute_task_execution.hpp>\n#include <bblite/units/compute_task_recording.hpp>\nnamespace bbl {\n${computeTaskExecutionGateCpp(context)}\n${computeTaskDispatchRecordingCpp(context, true)}\n${output.join("\n")}\n}\n`,
     };
 }

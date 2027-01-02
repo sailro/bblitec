@@ -114,10 +114,10 @@ namespace upstream { constexpr std::size_t splat_sh_texture_count = 3; }
 struct SplatRecord { std::array<std::vector<std::uint8_t>, 3> sh_textures; std::uint32_t texture_width = 1, texture_height = 1; };
 struct SplatPass { std::array<SDL_GPUTextureSamplerBinding, 4> textures{}; std::array<SDL_GPUTexture*, 3> storage_textures{}; };
 void upload_sh(SDL_GPUDevice* device, SplatRecord& record, SplatPass& pass) {
-${cppSection(splat, "    if (record.sh_textures.size() != upstream::splat_sh_texture_count)", "    // Released once the GPU owns the bytes.")}
+${cppSection(splat, "    if (record.sh_textures.size() != upstream::splat_sh_texture_count)", "    // Released once the GPU owns the bytes")}
 }
 void bind_splat(SDL_GPURenderPass* render_pass, SplatPass& pass) {
-${cppSection(splat, "    SDL_BindGPUVertexSamplers(", "    SDL_DrawGPUIndexedPrimitives(")}
+${cppSection(splat, "    SDL_BindGPUVertexSamplers(", "    count_gpu_draw(")}
 }
 int main() {
     auto device = next_handle<SDL_GPUDevice*>(); auto render_pass = next_handle<SDL_GPURenderPass*>();

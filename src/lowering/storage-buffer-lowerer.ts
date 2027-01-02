@@ -1,5 +1,6 @@
 import type { PinnedCallSpelling } from "./pinned-numeric-lowerer.js";
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import type { LoweredSource, LoweringContext } from "./context.js";
 import { unwrapExpression } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
@@ -80,8 +81,8 @@ function lowerStorageHandleCheck(context: LoweringContext): string {
         expression: (node) => registryMembership(context, node),
     });
     return `// ${context.provenance(path, "_getStorageBufferHandle")}
-static void assert_storage_buffer_handle(const Engine& owner, std::uint32_t slot) {
-    const auto& record = owner.storage_buffers.at(slot);
+static void assert_storage_buffer_handle(const Engine& owner, const StorageBufferHandle& handle) {
+    const auto& record = storage_buffer_record(owner, handle);
     const auto allocation = record.gpu ? record.gpu->allocation : nullptr;
 ${body}
 }
@@ -161,9 +162,8 @@ function ownerMethod(
         },
         statement(node, _lowerer, indent) {
             if (ts.isVariableStatement(node)) {
-                const entry = node.declarationList.declarations[0];
+                const entry = soleDeclaration(node);
                 if (
-                    node.declarationList.declarations.length !== 1 ||
                     !entry ||
                     !ts.isIdentifier(entry.name) ||
                     !entry.initializer
@@ -195,7 +195,9 @@ function ownerMethod(
                     "_getStorageBufferHandle(engine, buffer)",
                 )
             )
-                return [`${indent}assert_storage_buffer_handle(owner, slot);`];
+                return [
+                    `${indent}assert_storage_buffer_handle(owner, StorageBufferHandle{slot, {}, record.generation, record.byte_length});`,
+                ];
             if (ts.isCallExpression(expression)) {
                 const callee = context.matchingExpressionShape(
                     expression.expression,
@@ -406,9 +408,8 @@ function factory(context: LoweringContext): string {
 
         statement(node, lowerer, indent) {
             if (ts.isVariableStatement(node)) {
-                const entry = node.declarationList.declarations[0];
+                const entry = soleDeclaration(node);
                 if (
-                    node.declarationList.declarations.length !== 1 ||
                     !entry ||
                     !ts.isIdentifier(entry.name) ||
                     !entry.initializer
@@ -600,8 +601,8 @@ function factory(context: LoweringContext): string {
                         "Storage registration",
                     );
                     return [
-                        `${indent}const StorageBufferHandle handle{static_cast<std::uint32_t>(engine->storage_buffers.size()),engine};`,
-                        `${indent}engine->storage_buffers.push_back(std::move(storage));`,
+                        `${indent}StorageBufferHandle handle = store_storage_buffer_record(*engine, std::move(storage));`,
+                        `${indent}handle.engine = engine;`,
                     ];
                 }
             }
@@ -669,18 +670,10 @@ export function lowerStorageBuffer(
         symbolName: "createStorageBuffer",
         header: "",
         source: `#include <bblite/pal_gpu_storage_buffer.hpp>
+#include <bblite/units/storage_buffer.hpp>
 ${readback ? "#include <bblite/pal_gpu_storage_readback.hpp>" : ""}
 namespace bbl {
 namespace upstream {${storageBufferDescriptorCpp(context)}}
-static double storage_buffer_registry_size(const Engine& engine) {
-    return static_cast<double>(std::count_if(engine.storage_buffers.begin(),engine.storage_buffers.end(),[](const auto& record){return record.registered;}));
-}
-static std::vector<StorageBufferHandle> storage_buffer_registry_snapshot(const Engine& engine) {
-    std::vector<StorageBufferHandle> result;
-    for (std::uint32_t slot=0;slot<engine.storage_buffers.size();++slot)
-        if (engine.storage_buffers[slot].registered) result.push_back(StorageBufferHandle{slot});
-    return result;
-}
 ${lowerStorageHandleCheck(context)}
 struct SourceStorageBuffer final : pal::StorageBufferOwner {
 ${ownerMethod(context, "updateStorageBuffer", readback)}

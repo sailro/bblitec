@@ -73,14 +73,20 @@ const empty = toast("g1");
 empty.onerror = () => record("E");
 // The empty source already failed: a handler set afterwards still runs (a task).
 const missing = toast("g2", "/assets/ui/missing.png");
-missing.addEventListener("error", () => record("M"));
+missing.addEventListener("error", (event) => {
+    event.preventDefault();
+    record(event.type === "error" && event.target === missing ? "M" : "x");
+});
 // Selections a run-time value decides.
 const night = performance.now() < 0;
 fx.burst(night ? "red" : "green", "f2");
 icon(night ? "play" : "stop", "d2");
 toast("g3", night ? undefined : "/assets/ui/red.png");
 const preload = new Image();
-preload.onload = () => record(preload.naturalHeight === 4 ? "P" : "x");
+preload.onload = (event) => {
+    event.stopPropagation();
+    record(event.target === preload && preload.naturalHeight === 4 ? "P" : "x");
+};
 preload.onerror = () => record("x");
 // An absolute URL on the deployment's origin loads its path, however its scheme and host are spelled.
 preload.src = " " + location.origin.toUpperCase() + appUrl(night ? "/assets/ui/red.png" : "/assets/ui/green.png");

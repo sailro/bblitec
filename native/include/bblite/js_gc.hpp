@@ -9,6 +9,13 @@
 #else
 #define BBLITE_NOINLINE [[gnu::noinline]]
 #endif
+// A function kept out of line that only reads memory: a loop calling it on a
+// cold path keeps what it has read. MSVC has no such promise.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define BBLITE_NOINLINE_PURE BBLITE_NOINLINE
+#else
+#define BBLITE_NOINLINE_PURE [[gnu::noinline, gnu::pure]]
+#endif
 
 #include <algorithm>
 #include <array>
@@ -213,6 +220,11 @@ public:
         if constexpr (!std::is_void_v<T> && requires { sizeof(T); })
             trace = trace_value<T>;
         sink_.shared(value, value.get(), trace);
+    }
+    /** An edge to storage that owns no managed value: it matters only as a weak entry's key. */
+    template <typename T> void storage(const std::shared_ptr<T>& value) const {
+        if (sink_.follows_unregistered)
+            (*this)(value);
     }
     template <typename T> void operator()(const std::weak_ptr<T>&) const {}
     template <typename T> void operator()(const std::optional<T>& value) const {
@@ -452,18 +464,17 @@ template <typename Item, std::size_t Kept, typename Free> struct RecycledList {
     RecycledList(const RecycledList&) = delete;
     RecycledList& operator=(const RecycledList&) = delete;
     ~RecycledList() {
-        for (std::size_t i = 0; i < count; ++i)
+        for (std::size_t i = 0; i < count; ++i) {
             Free{}(items[i]);
-        recycled_allocations_held -= held_allocations;
+            recycled_allocations_held -= item_allocs[i];
+        }
     }
     /** A kept item, or null. */
     [[nodiscard]] Item* take() noexcept {
         if (count == 0)
             return nullptr;
         --count;
-        const std::size_t allocs = item_allocs[count];
-        held_allocations -= allocs;
-        recycled_allocations_held -= allocs;
+        recycled_allocations_held -= item_allocs[count];
         return items[count];
     }
     /** Keeps `item` when there is room; the caller frees it otherwise. */
@@ -473,14 +484,12 @@ template <typename Item, std::size_t Kept, typename Free> struct RecycledList {
         items[count] = item;
         item_allocs[count] = allocs;
         ++count;
-        held_allocations += allocs;
         recycled_allocations_held += allocs;
         return true;
     }
     std::array<Item*, Kept> items{};
     std::array<std::uint8_t, Kept> item_allocs{};
     std::size_t count = 0;
-    std::size_t held_allocations = 0;
 };
 
 // The thread's list, reached through a trivially destructible pointer so a
@@ -811,10 +820,6 @@ template <bool Traced, typename T, typename... Args>
     else
         return std::allocate_shared<T>(detail::RecycledBlockAllocator<T, T>{},
                                        std::forward<Args>(args)...);
-}
-
-template <typename T> [[nodiscard]] auto make_gc_cell(T&& value) {
-    return make_gc_shared<std::decay_t<T>>(std::forward<T>(value));
 }
 
 /** Collect unreachable cycles at a control-thread boundary. Acyclic values

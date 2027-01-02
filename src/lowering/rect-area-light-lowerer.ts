@@ -265,6 +265,7 @@ void set_rect_area_light_${field}(Engine& engine, LightHandle light, double valu
 `,
                 before: `namespace {
 ${validate}
+constexpr LightAccessors rect_area_light_accessors{${fields.map((field) => `.${field} = set_rect_area_light_${field}`).join(", ")}};
 } // namespace`,
                 parameters: extent.map((field) => `double ${field}`),
                 prologue: fields
@@ -275,6 +276,7 @@ ${validate}
                     .join(""),
                 fields: extent
                     .map((field) => `light.${field} = ${field};`)
+                    .concat("light.accessors = &rect_area_light_accessors;")
                     .join(" "),
                 after: `${setters}
 
@@ -341,12 +343,6 @@ void set_rect_area_light_emission(Engine& engine, LightHandle light,
         record.emission_texture = std::move(image);
         ${bump}
     }
-}
-
-// A texture processAreaLightTexture did not produce: accepted by the
-// accessor, refused when a scene snapshot packs it.
-std::shared_ptr<const AreaLightImage> unprocessed_area_light_image() {
-    return std::make_shared<const AreaLightImage>();
 }
 `;
     }

@@ -11,9 +11,7 @@
 #define ZLIB_CONST
 #include <zlib.h>
 
-#if BBLITE_HAS_LIBDEFLATE
 #include <libdeflate.h>
-#endif
 
 namespace bbl::pal {
 namespace {
@@ -24,10 +22,8 @@ constexpr std::size_t output_buffer = 64u * 1024u;
 constexpr std::size_t large_inflate_threshold = 64u * 1024u;
 constexpr std::size_t large_inflate_chunk = 4u * 1024u * 1024u;
 constexpr std::size_t max_inflate_reserve = 256u * 1024u * 1024u;
-#if BBLITE_HAS_LIBDEFLATE
 constexpr std::size_t libdeflate_inflate_threshold = 1024u;
 constexpr std::size_t max_libdeflate_buffer = std::size_t{1024u} * 1024u * 1024u;
-#endif
 /** Headroom past gzip ISIZE so zlib can consume the 8-byte trailer without growing the vector. */
 constexpr std::size_t inflate_trailer_headroom = 64u;
 /** Chromium's CompressionStream deflate level. */
@@ -184,7 +180,6 @@ private:
         return fallback;
     }
 
-#if BBLITE_HAS_LIBDEFLATE
     struct LibdeflateDecompressorDeleter {
         void operator()(libdeflate_decompressor* decompressor) const noexcept {
             libdeflate_free_decompressor(decompressor);
@@ -247,7 +242,6 @@ private:
             return false;
         }
     }
-#endif
 
     void inflate_into_single_buffer(std::span<const std::uint8_t> input, int mode,
                                     std::deque<std::vector<std::uint8_t>>& output) {
@@ -308,11 +302,9 @@ private:
             throw type_error("Junk found after end of compressed data.");
         if (ended_)
             return;
-#if BBLITE_HAS_LIBDEFLATE
         if (!started_ && input.size() >= libdeflate_inflate_threshold &&
             try_libdeflate_inflate(input, output))
             return;
-#endif
         if (input.size() >= large_inflate_threshold) {
             inflate_into_single_buffer(input, mode, output);
             started_ = true;

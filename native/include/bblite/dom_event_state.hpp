@@ -69,7 +69,6 @@ struct DomEventState {
     DomEventTarget target;
     /** Window page-transition events expose the associated Document as target. */
     std::optional<DomEventTarget> target_override;
-    std::optional<bool> persisted;
     std::optional<DomEventTarget> related_target;
     std::optional<DomEventTarget> current_target;
     /** Target first; detached nodes have no Document or Window ancestors. */
@@ -183,6 +182,9 @@ struct PlatformEventFlags {
     }
     void stop_propagation() const { dom_event_state(*this).stop_propagation(); }
     void stop_immediate_propagation() const { dom_event_state(*this).stop_immediate_propagation(); }
+    [[nodiscard]] bool is_immediate_propagation_stopped() const noexcept {
+        return dom && dom->immediate_propagation_stopped;
+    }
     /** Event identity (`===`): the dispatch state every copy of a payload shares, else its flag. */
     [[nodiscard]] const void* identity() const noexcept {
         return dom ? static_cast<const void*>(dom.get()) : default_prevented.identity();

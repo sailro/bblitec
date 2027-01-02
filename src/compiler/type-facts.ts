@@ -1,6 +1,10 @@
 import ts from "typescript";
 import { typedArrayClassElementCpp } from "./data-types/typed-arrays.js";
-import { declaredInDefaultLibrary, libraryName } from "./symbols.js";
+import {
+    declaredInDefaultLibrary,
+    declaredInDomLibrary,
+    libraryName,
+} from "./symbols.js";
 
 /**
  * What a value of one member of a type is at run time. `void` is its own
@@ -81,6 +85,24 @@ export function holdsOnly(type: ts.Type, kinds: readonly ValueKind[]): boolean {
     );
 }
 
+/** Whether `name` is a measure of the Window (`innerWidth`), a number the host answers. */
+export function isWindowMeasure(
+    checker: ts.TypeChecker,
+    name: string,
+): boolean {
+    const symbol = checker.resolveName(
+        name,
+        undefined,
+        ts.SymbolFlags.Value,
+        false,
+    );
+    return (
+        symbol !== undefined &&
+        declaredInDomLibrary(symbol) &&
+        holdsOnly(checker.getTypeOfSymbol(symbol), ["number"])
+    );
+}
+
 /** The primitive kinds: no code changes such a value in place. */
 export const PRIMITIVE_KINDS: readonly ValueKind[] = [
     "number",
@@ -93,7 +115,7 @@ export const PRIMITIVE_KINDS: readonly ValueKind[] = [
 ];
 
 /** The kinds of value no callee shares: each copies into it. */
-const SCALAR_KINDS: readonly ValueKind[] = [...PRIMITIVE_KINDS, "void"];
+export const SCALAR_KINDS: readonly ValueKind[] = [...PRIMITIVE_KINDS, "void"];
 
 /** Scalars copy into callees; composites and unresolved types may alias. */
 export function typeCanCarryReference(type: ts.Type): boolean {
@@ -168,33 +190,6 @@ export function callSignatures(
         : checker.getNonNullableType(type).getCallSignatures();
 }
 
-/**
- * The properties of a record type all of whose properties are optional
- * (TypeScript's weak type, no call, construct or index signature), which
- * takes only a value sharing one of them; undefined for another type.
- */
-export function weakTypeProperties(
-    checker: ts.TypeChecker,
-    type: ts.Type,
-): readonly ts.Symbol[] | undefined {
-    const objects = unionMembers(type).filter(
-        (member) => (member.flags & ts.TypeFlags.Object) !== 0,
-    );
-    const properties = objects.flatMap((member) => member.getProperties());
-    return properties.length > 0 &&
-        properties.every(
-            (property) => (property.flags & ts.SymbolFlags.Optional) !== 0,
-        ) &&
-        objects.every(
-            (member) =>
-                member.getCallSignatures().length === 0 &&
-                member.getConstructSignatures().length === 0 &&
-                checker.getIndexInfosOfType(member).length === 0,
-        )
-        ? properties
-        : undefined;
-}
-
 /** Which JavaScript absent values a type admits: one of the two, or "either". */
 type AbsentValueKind = "undefined" | "null" | "either";
 
@@ -249,8 +244,22 @@ export function isTypeReference(type: ts.Type): type is ts.TypeReference {
     );
 }
 
+/** Whether a type, or each member of a union, is an array or a tuple, told by its symbol and flags alone. */
+export function isArrayOrTupleType(type: ts.Type): boolean {
+    const isArray = (each: ts.Type): boolean =>
+        each.symbol?.name === "Array" ||
+        each.symbol?.name === "ReadonlyArray" ||
+        ((each.flags & ts.TypeFlags.Object) !== 0 &&
+            ((each as ts.ObjectType).objectFlags & ts.ObjectFlags.Tuple) !== 0);
+    return unionMembers(type).every(
+        (member) =>
+            isArray(member) ||
+            (isTypeReference(member) && isArray(member.target)),
+    );
+}
+
 /** Whether a type is declared by a library: a declaration file declares its symbol. */
-function libraryDeclaredType(type: ts.Type): boolean {
+export function libraryDeclaredType(type: ts.Type): boolean {
     return (type.getSymbol()?.declarations ?? []).some(
         (declaration) => declaration.getSourceFile().isDeclarationFile,
     );
@@ -264,7 +273,7 @@ function libraryDeclaredType(type: ts.Type): boolean {
  * program declares. A library type's members are not followed: it holds a
  * program's values only through its type arguments.
  */
-function reachedTypes(
+export function reachedTypes(
     checker: ts.TypeChecker,
     type: ts.Type,
 ): readonly ts.Type[] {
@@ -378,6 +387,49 @@ export function tellsNothing(checker: ts.TypeChecker, type: ts.Type): boolean {
                 0 &&
             checker.getIndexInfosOfType(type).length === 0)
     );
+}
+
+/** Whether a value of a type may be a function. */
+export function mayBeFunction(type: ts.Type): boolean {
+    return unionMembers(type).some(
+        (member) =>
+            member.getCallSignatures().length > 0 ||
+            valueKindOf(member) === "unknown",
+    );
+}
+
+/**
+ * The names of the properties a type says its objects have, where it says
+ * every one: none of its members but null and undefined tells nothing of its
+ * objects, is a list or a function, or is indexed. Undefined for another.
+ */
+export function closedPropertyNames(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+): readonly string[] | undefined {
+    const members = unionMembers(checker.getNonNullableType(type));
+    const closed = members.every(
+        (member) =>
+            (member.flags &
+                (ts.TypeFlags.Object | ts.TypeFlags.Intersection)) !==
+                0 &&
+            !checker.isArrayLikeType(member) &&
+            (checker.getPropertiesOfType(member).length > 0 ||
+                // The `{}` an expression makes, beside what others give.
+                member
+                    .getSymbol()
+                    ?.declarations?.every(ts.isObjectLiteralExpression) ===
+                    true) &&
+            checker.getSignaturesOfType(member, ts.SignatureKind.Call)
+                .length === 0 &&
+            checker.getIndexInfosOfType(member).length === 0,
+    );
+    const names = new Set(
+        members.flatMap((member) =>
+            checker.getPropertiesOfType(member).map(({ name }) => name),
+        ),
+    );
+    return closed && names.size > 0 ? [...names] : undefined;
 }
 
 /**
@@ -576,51 +628,6 @@ export interface Nullability {
  */
 export function isVoid(type: ts.Type): boolean {
     return (type.flags & ts.TypeFlags.Void) !== 0;
-}
-
-/**
- * Whether `type` is an empty object type such as `{}`: anonymous, with no
- * properties, signatures or index signatures of its own.
- */
-function isEmptyObjectType(checker: ts.TypeChecker, type: ts.Type): boolean {
-    return (
-        (type.flags & ts.TypeFlags.Object) !== 0 &&
-        ((type as ts.ObjectType).objectFlags & ts.ObjectFlags.Anonymous) !==
-            0 &&
-        checker.getPropertiesOfType(type).length === 0 &&
-        type.getCallSignatures().length === 0 &&
-        type.getConstructSignatures().length === 0 &&
-        checker.getIndexInfosOfType(type).length === 0
-    );
-}
-
-/**
- * Whether a slot of this type holds any value but `null` and `undefined`:
- * the empty object type `{}`, which is also what TypeScript narrows
- * `unknown` to where a test rules an absent value out (`x !== null` leaves
- * `{} | undefined`).
- */
-export function holdsAnyPresentValue(
-    checker: ts.TypeChecker,
-    type: ts.Type,
-): boolean {
-    const present = presentMembers(type);
-    const only = present.length === 1 ? present[0]! : undefined;
-    return (
-        only !== undefined &&
-        isEmptyObjectType(checker, only) &&
-        // An empty object literal is a value, not a slot for any.
-        !isObjectLiteralType(only)
-    );
-}
-
-/** Whether `type` is an object literal's type (or a spread of them). */
-function isObjectLiteralType(type: ts.Type): boolean {
-    return (
-        (type.flags & ts.TypeFlags.Object) !== 0 &&
-        ((type as ts.ObjectType).objectFlags & ts.ObjectFlags.ObjectLiteral) !==
-            0
-    );
 }
 
 /**

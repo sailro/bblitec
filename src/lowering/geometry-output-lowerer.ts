@@ -1,12 +1,12 @@
+import { pixelViewportResolverCpp } from "./pixel-viewport.js";
 import { lowerFrameGraphTaskActions } from "./frame-graph-task-actions.js";
 import { pinnedHeader } from "./pinned-header.js";
 import ts from "typescript";
 import { LoweredSource, LoweringContext } from "./context.js";
 import { renderTaskMeshRefreshCpp } from "./render-task-mesh-refresh.js";
-import { lowerRenderTaskMeshRemoval } from "./render-task-removal.js";
-import { lowerRenderTaskDisposal } from "./frame-graph-task-disposal.js";
+import { assertRenderTaskMeshRemoval } from "./render-task-removal.js";
+import { assertRenderTaskDisposal } from "./frame-graph-task-disposal.js";
 import { assertGeometryTaskSync } from "./geometry-task-sync.js";
-import { recordAt } from "../compiler/record-access.js";
 import { shaderUniformPublication } from "./shader-uniforms.js";
 import { pinnedErrorCode } from "./pinned-error.js";
 
@@ -98,31 +98,8 @@ export class GeometryOutputLowerer {
             copyModule,
             "buildBlitPath",
         );
-        for (const [name, expected] of [
-            // The extents the boundaries are floored against are the
-            // TARGET's, matching the emitted resolve_copy_viewport
-            // parameters — the flip below runs in target space.
-            ["w", "target._width"],
-            ["h", "target._height"],
-            ["x", "Math.floor(v.x * w)"],
-            ["vw", "Math.floor((v.x + v.width) * w) - x"],
-            ["yTop", "Math.floor(v.y * h)"],
-            ["vh", "Math.floor((v.y + v.height) * h) - yTop"],
-        ] as const) {
-            this.context.assertExpressionShape(
-                this.context.variableInitializer(buildBlitPath, name),
-                expected,
-                `Copy viewport '${name}'`,
-            );
-        }
-        // The composed pixel rectangle, field by field — and with it the
-        // upstream provenance of the emitted Y-flip. The pinned
-        // buildBlitPath converts the BJS-space viewport (y = 0 at the
-        // visual bottom) to a top-origin pixel row as `h - yTop - vh`, and
-        // the emitted resolve_copy_viewport carries exactly that expression
-        // as `target_height - y_top - viewport_height`. The flip is the
-        // pin's own convention, not a native render-target choice, so it is
-        // anchored here rather than documented as ours.
+        // The composed rectangle converts the BJS-space viewport (y = 0 at the
+        // visual bottom) to a top-origin pixel row, in target space.
         const viewportCompositions = this.context
             .findNodes(buildBlitPath, (node): node is ts.BinaryExpression =>
                 ts.isBinaryExpression(node),
@@ -146,26 +123,6 @@ export class GeometryOutputLowerer {
         const viewportRect = this.context.unwrapExpression(
             viewportCompositions[0]!.right,
         ) as ts.ObjectLiteralExpression;
-        this.context.assertExpressionShape(
-            this.context.propertyInitializer(viewportRect, "y"),
-            "h - yTop - vh",
-            "Copy viewport Y-flip",
-        );
-        for (const [field, source] of [
-            ["x", "x"],
-            ["w", "vw"],
-            ["h", "vh"],
-        ] as const) {
-            const initializer = this.context.unwrapExpression(
-                this.context.propertyInitializer(viewportRect, field),
-            );
-            if (!ts.isIdentifier(initializer) || initializer.text !== source) {
-                this.context.contractError(
-                    viewportRect,
-                    `Expected pixel viewport '${field}' to carry '${source}'.`,
-                );
-            }
-        }
         const { declaration: createCopyTask } =
             this.context.functionDeclaration(
                 copyModule,
@@ -288,6 +245,8 @@ export class GeometryOutputLowerer {
             );
         }
 
+        if (meshRemoval) assertRenderTaskMeshRemoval(this.context);
+        if (taskDisposal) assertRenderTaskDisposal(this.context);
         return {
             modulePath: geometryModule,
             symbolName:
@@ -306,6 +265,7 @@ PixelViewport resolve_copy_viewport(
                 "createGeometryRendererTask",
                 `${renderModule}#createRenderTask,RenderTask.addMesh, ${copyModule}#createCopyToTextureTask, and ${actionsModule}#addTask,addTaskAtStart,addTaskAfter`,
             )}
+#include <bblite/units/frame_graph_geometry.hpp>
 #include <bblite/upstream/frame_graph_geometry.hpp>
 ${meshRemoval ? "#include <bblite/upstream/render_task_removal.hpp>\n" : ""}#include <bblite/js_data.hpp>
 
@@ -316,50 +276,21 @@ ${meshRemoval ? "#include <bblite/upstream/render_task_removal.hpp>\n" : ""}#inc
 
 namespace bbl::upstream {
 
-PixelViewport resolve_copy_viewport(
-    const NormalizedViewport& viewport,
-    std::uint32_t target_width,
-    std::uint32_t target_height) {
-    const auto pixel = [](
-                           double coordinate,
-                           std::uint32_t extent) -> std::int32_t {
-        return static_cast<std::int32_t>(
-            std::floor(
-                coordinate *
-                static_cast<double>(extent)));
-    };
-    const std::int32_t x = pixel(viewport.x, target_width);
-    const std::int32_t right =
-        pixel(viewport.x + viewport.width, target_width);
-    const std::int32_t y_top =
-        pixel(viewport.y, target_height);
-    const std::int32_t bottom =
-        pixel(viewport.y + viewport.height, target_height);
-    const std::int32_t viewport_height = bottom - y_top;
-    return PixelViewport{
-        x,
-        static_cast<std::int32_t>(target_height) -
-            y_top -
-            viewport_height,
-        right - x,
-        viewport_height,
-    };
-}
+${pixelViewportResolverCpp(this.context, {
+    cppName: "resolve_copy_viewport",
+    scope: buildBlitPath,
+    viewport: "v",
+    target: "target",
+    locals: ["w", "h", "x", "vw", "yTop", "vh"],
+    rectangle: ["x", "y", "w", "h"].map((lane) =>
+        this.context.propertyInitializer(viewportRect, lane),
+    ),
+})}
 
 } // namespace bbl::upstream
 
 namespace bbl {
-
-namespace {
-
-FrameTaskRecord& task_record(Engine& engine, TaskHandle handle) {
-    if (handle.value >= engine.frame_tasks.size()) {
-        throw std::runtime_error("Invalid frame task handle.");
-    }
-    return ${recordAt("engine.frame_tasks", "handle")};
-}
-
-} // namespace
+using namespace frame_graph_geometry_detail;
 
 static void initialize_render_task_shader_material(Engine& engine, FrameTaskRecord& task,
                                                    const RenderTaskMesh& entry) {
@@ -380,108 +311,6 @@ static void initialize_refreshed_render_task_shader_materials(Engine& engine, Fr
 }
 
 ${renderTaskMeshRefreshCpp(this.context, { overrides: refreshedOverrides, thinBindings, taskDisposal })}
-
-TaskHandle create_render_task(
-    Engine& engine,
-    Scene& scene,
-    RenderTaskOptions options) {
-    if (options.target.value >= engine.render_targets.size()) {
-        throw std::runtime_error("Render task target is invalid.");
-    }
-    FrameTaskRecord task;
-    task.kind = FrameTaskKind::render;
-    task.render = std::move(options);
-    task.source_scene = scene.state;
-    return append_frame_task(engine, std::move(task));
-}
-
-TaskHandle create_geometry_renderer_task(
-    Engine& engine,
-    Scene&,
-    GeometryTaskOptions options) {
-    if (options.attachments.empty() || options.attachments.size() > 8) {
-        throw std::runtime_error(
-            "Geometry task requires between one and eight attachments.");
-    }
-    for (std::size_t index = 0; index < options.attachments.size(); ++index) {
-        if (std::find_if(
-                options.attachments.begin(),
-                options.attachments.begin() +
-                    static_cast<std::ptrdiff_t>(index),
-                [&](const GeometryTextureDescription& description) {
-                    return description.type == options.attachments[index].type;
-                }) != options.attachments.begin() +
-                    static_cast<std::ptrdiff_t>(index)) {
-            throw std::runtime_error(
-                "Geometry task attachment types must be unique.");
-        }
-    }
-    if (
-        options.target.value != invalid_handle &&
-        options.target.value >= engine.render_targets.size()) {
-        throw std::runtime_error("Geometry task target is invalid.");
-    }
-    FrameTaskRecord task;
-    task.kind = FrameTaskKind::geometry;
-    task.geometry = std::move(options);
-    return append_frame_task(engine, std::move(task));
-}
-
-TaskHandle create_copy_to_texture_task(
-    Engine& engine,
-    Scene&,
-    CopyTaskOptions options) {
-    if (
-        options.target.value == invalid_handle &&
-        options.resolve_target.value == invalid_handle) {
-        throw std::runtime_error(
-            "Copy task requires a target or resolve target.");
-    }
-    FrameTaskRecord task;
-    task.kind = FrameTaskKind::copy;
-    task.copy = std::move(options);
-    return append_frame_task(engine, std::move(task));
-}
-
-RenderTextureRef geometry_task_texture(
-    TaskHandle task,
-    GeometryTextureType type) {
-    RenderTextureRef result;
-    result.source = RenderTextureSource::geometry;
-    result.task = task;
-    result.geometry_type = type;
-    return result;
-}
-
-RenderTextureRef geometry_task_depth_texture(TaskHandle task) {
-    RenderTextureRef result;
-    result.source = RenderTextureSource::geometry_depth;
-    result.task = task;
-    return result;
-}
-
-RenderTextureRef geometry_task_output_texture(TaskHandle task) {
-    RenderTextureRef result;
-    result.source = RenderTextureSource::geometry_output;
-    result.task = task;
-    return result;
-}
-
-void add_task(Scene& scene, TaskHandle task) {
-    if (!scene.engine) {
-        throw std::runtime_error("Scene is not associated with an engine.");
-    }
-    task_record(*scene.engine, task);
-    scene.tasks.push_back(task);
-}
-
-void add_task_at_start(Scene& scene, TaskHandle task) {
-    if (!scene.engine) {
-        throw std::runtime_error("Scene is not associated with an engine.");
-    }
-    task_record(*scene.engine, task);
-    scene.tasks.insert(scene.tasks.begin(), task);
-}
 
 ${lowerFrameGraphTaskActions(this.context)}
 
@@ -513,9 +342,9 @@ ${meshOpacity ? "        if (recorded) resolve_render_task_mesh_extras(engine, r
         if (recorded) ++engine.draw_list_epoch;
     }
 }
-${meshRemoval ? lowerRenderTaskMeshRemoval(this.context) : ""}${taskDisposal ? lowerRenderTaskDisposal(this.context) : ""}
 } // namespace bbl
-`,
+#include <bblite/detail/frame_graph_geometry_impl.inl>
+${meshRemoval ? "#include <bblite/detail/render_task_removal_impl.inl>\n" : ""}${taskDisposal ? "#include <bblite/detail/render_task_disposal_impl.inl>\n" : ""}`,
         };
     }
 }

@@ -27,7 +27,6 @@ import type { PinnedCallSpelling } from "./pinned-numeric-lowerer.js";
  *    current rows.
  */
 import ts from "typescript";
-import { jsToUint32Call } from "./pinned-operators.js";
 import { PinnedRecordModel, type MemberSpec } from "./pinned-record-lowerer.js";
 import type { LoweringContext } from "./context.js";
 import {
@@ -223,13 +222,9 @@ function ySortCalls(): Map<string, (args: readonly string[]) => string> {
     for (const [pinned, native] of Y_SORT_FUNCTIONS) {
         calls.set(pinned, (args) => `${native}(${args.join(", ")})`);
     }
-    // sprite-2d.ts markDirty: the canonical range and version bump, whose
-    // own last act is `observe_y_sort_dirty` where this module compiles.
     calls.set(
         "_markSprite2DDirty",
-        (args) =>
-            `touch_sprite_instances(${args[0]}, ` +
-            `${jsToUint32Call(args[1]!)}, ${jsToUint32Call(args[2]!)})`,
+        (args) => `mark_sprite_2d_dirty(${args.join(", ")})`,
     );
     return calls;
 }
@@ -369,19 +364,11 @@ export function ySortCoreCpp(context: LoweringContext): string {
         plain("keyAt", [LAYER, constState, number("index")], "double"),
         plain("ensureStorage", [LAYER, STATE], "void"),
         plain("syncCount", [LAYER, STATE], "void"),
-        plain("comesBefore", [constState, number("left"), number("right")], {
-            type: "bool",
-            value: (lowerer, expression) =>
-                expression
-                    ? lowerer.expression(expression)
-                    : context.contractError(
-                          context.functionDeclaration(
-                              ySortModule,
-                              "comesBefore",
-                          ).declaration,
-                          "Expected pinned comesBefore to return an order.",
-                      ),
-        }),
+        plain(
+            "comesBefore",
+            [constState, number("left"), number("right")],
+            "bool",
+        ),
         plain("ensureSorted", [LAYER, STATE], "void"),
         plain("markPackedDirty", [STATE, number("drawIndex")], "void"),
         plain("observeDirty", [LAYER, number("lo"), number("hi")], "void"),

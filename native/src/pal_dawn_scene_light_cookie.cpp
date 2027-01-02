@@ -1,11 +1,12 @@
 // Dawn light-cookie texture array, blit/mipmap copier, and uniform buffer.
-// SDL_GPU's twin is pal_sdl_gpu_scene_light_cookie.cpp; backend-neutral CPU
-// packing and layer deduplication live in pal_gpu_light_cookie.hpp.
+// SDL_GPU's twin is pal_sdl_gpu_scene_light_cookie.cpp; the backend-neutral state
+// of each scene's cookies lives in pal_gpu_light_cookie.hpp.
 #include <bblite/features/has_pbr_renderer.hpp>
 #include <bblite/features/light_cookies.hpp>
 
 #if BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER && BBLITE_LIGHT_COOKIES
 
+#include "pal_dawn_fullscreen.hpp"
 #include "pal_dawn_scene.hpp"
 #include "pal_gpu_light_cookie.hpp"
 
@@ -24,90 +25,39 @@ inline namespace dawn_scene {
 
 namespace {
 
-struct DawnCachedCookieSource {
-    StoredTexture spec{};
+struct DawnCookieSource {
     DawnTexture texture{};
     DawnTextureView view{};
-    bool srgb = false;
 };
 
 DawnRenderPipeline create_dawn_light_cookie_blit_pipeline(DawnState& state) {
-    DawnShaderModule mod{load_wgsl_module(state, "light-cookie-blit.frag")};
-    WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
-    target.format = WGPUTextureFormat_RGBA8UnormSrgb;
-    target.writeMask = WGPUColorWriteMask_All;
-
-    WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
-    frag.module = mod;
-    frag.entryPoint = string_view("fs");
-    frag.targetCount = 1;
-    frag.targets = &target;
-
-    WGPURenderPipelineDescriptor desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    desc.label = string_view("light-cookie-blit");
-    desc.vertex.module = mod;
-    desc.vertex.entryPoint = string_view("vs");
-    desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    desc.multisample.count = 1;
-    desc.multisample.mask = 0xFFFFFFFFu;
-    desc.fragment = &frag;
-    DawnRenderPipeline pipe{wgpuDeviceCreateRenderPipeline(state.device, &desc)};
-    if (!pipe)
-        dawn_error("wgpuDeviceCreateRenderPipeline light-cookie-blit");
-    return pipe;
-}
-
-void allocate_dawn_cookie_array(DawnState& state, DawnTexture& out_texture,
-                                DawnTextureView& out_array_view, DawnBuffer& out_blit_params,
-                                std::uint32_t resolution, std::uint32_t capacity) {
-    const std::uint32_t size = (std::max)(1u, resolution);
-    const std::uint32_t layers = (std::max)(1u, capacity);
-    const std::uint32_t mips = size > 1u ? kLightCookieMipLevels : 1u;
-
-    WGPUTextureDescriptor desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
-    desc.label = string_view("light-cookies");
-    desc.dimension = WGPUTextureDimension_2D;
-    desc.size = {size, size, layers};
-    desc.format = WGPUTextureFormat_RGBA8UnormSrgb;
-    desc.mipLevelCount = mips;
-    desc.sampleCount = 1;
-    desc.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_RenderAttachment;
-    out_texture = DawnTexture{wgpuDeviceCreateTexture(state.device, &desc)};
-    if (!out_texture)
-        dawn_error("wgpuDeviceCreateTexture light-cookies");
-
-    WGPUTextureViewDescriptor vdesc = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
-    vdesc.dimension = WGPUTextureViewDimension_2DArray;
-    vdesc.format = WGPUTextureFormat_RGBA8UnormSrgb;
-    vdesc.baseMipLevel = 0;
-    vdesc.mipLevelCount = mips;
-    vdesc.baseArrayLayer = 0;
-    vdesc.arrayLayerCount = layers;
-    out_array_view = DawnTextureView{create_dawn_texture_view(out_texture, &vdesc)};
-
-    WGPUBufferDescriptor bdesc = WGPU_BUFFER_DESCRIPTOR_INIT;
-    bdesc.label = string_view("light-cookie-blit");
-    bdesc.size = static_cast<std::uint64_t>(layers) * 256u;
-    bdesc.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
-    out_blit_params = DawnBuffer{wgpuDeviceCreateBuffer(state.device, &bdesc)};
-    if (!out_blit_params)
-        dawn_error("wgpuDeviceCreateBuffer light-cookie-blit");
+    const DawnShaderModule module{load_wgsl_module(state, "light-cookie-blit.frag")};
+    const WGPUTextureFormat format = WGPUTextureFormat_RGBA8UnormSrgb;
+    return create_dawn_fullscreen_pipeline(state.device, nullptr, {module, "vs"}, {module, "fs"},
+                                           {&format, 1}, "light-cookie-blit");
 }
 
 } // namespace
 
-struct DawnLightCookieState {
-    DawnSampler cookie_sampler{};
-    DawnSampler blit_sampler{};
+/** One scene's cookies: the pin keeps this state on `scene._lightCookies`. */
+struct DawnLightCookieScene {
     DawnTexture array_texture{};
     DawnTextureView array_view{};
     DawnBuffer uniform_buffer{};
     DawnBuffer blit_params{};
-    DawnRenderPipeline blit_pipeline{};
-    std::vector<DawnCachedCookieSource> source_cache{};
     std::vector<DawnTexture> retired_arrays{};
-    std::uint64_t generation = 1;
+    /** Of `array_view` and `uniform_buffer`, unique across the scenes of a device. */
+    std::uint32_t generation = 0;
     LightCookieCpuState cpu{};
+};
+
+struct DawnLightCookieState {
+    DawnSampler cookie_sampler{};
+    DawnSampler blit_sampler{};
+    DawnRenderPipeline blit_pipeline{};
+    LightCookieSources<DawnCookieSource> sources{};
+    std::uint32_t allocations = 0;
+    PassBlocks<DawnLightCookieScene> scenes{};
 };
 
 void release_dawn_light_cookie_state(DawnLightCookieState* ptr) noexcept { delete ptr; }
@@ -142,95 +92,107 @@ DawnLightCookieState& ensure_light_cookie_state(DawnState& state) {
         if (!owned->blit_sampler)
             dawn_error("wgpuDeviceCreateSampler light-cookie-blit");
 
-        allocate_dawn_cookie_array(state, owned->array_texture, owned->array_view,
-                                   owned->blit_params, 1u, 1u);
-
-        const std::array<std::uint8_t, kLightCookieUboBytes> zeros{};
-        owned->uniform_buffer = DawnBuffer{create_buffer(
-            state, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, zeros.data(), zeros.size())};
         state.light_cookies = std::move(owned);
     }
     return *state.light_cookies;
 }
 
-std::pair<WGPUTextureView, bool> resolve_dawn_cookie_source(DawnState& state,
-                                                            DawnLightCookieState& lcs,
-                                                            const StoredTexture& source) {
-    if (const auto* render = std::get_if<RenderTexture>(&source)) {
-        if (render->source &&
-            render->source->reference.source == RenderTextureSource::render_target &&
-            render->source->reference.target.value < state.render_targets.size()) {
-            const auto& rt = handle_at(state.render_targets, render->source->reference.target);
-            const bool is_srgb = rt.color_format == WGPUTextureFormat_RGBA8UnormSrgb ||
-                                 rt.color_format == WGPUTextureFormat_BGRA8UnormSrgb;
-            return {rt.color_view, is_srgb};
-        }
-        return {state.white_view, false};
-    }
+void allocate_dawn_cookie_array(DawnState& state, DawnLightCookieScene& cookies) {
+    const std::uint32_t size = cookies.cpu.resolution();
+    const std::uint32_t layers = (std::max)(1u, cookies.cpu.capacity);
+    const std::uint32_t mips = size > 1u ? light_cookie_mip_levels : 1u;
+    if (cookies.array_texture)
+        cookies.retired_arrays.push_back(std::move(cookies.array_texture));
 
-    for (const auto& cached : lcs.source_cache) {
-        if (stored_texture_same_source(cached.spec, source)) {
-            return {cached.view.get(), cached.srgb};
-        }
-    }
+    WGPUTextureDescriptor desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    desc.label = string_view("light-cookies");
+    desc.dimension = WGPUTextureDimension_2D;
+    desc.size = {size, size, layers};
+    desc.format = WGPUTextureFormat_RGBA8UnormSrgb;
+    desc.mipLevelCount = mips;
+    desc.sampleCount = 1;
+    desc.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_RenderAttachment;
+    cookies.array_texture = DawnTexture{wgpuDeviceCreateTexture(state.device, &desc)};
+    if (!cookies.array_texture)
+        dawn_error("wgpuDeviceCreateTexture light-cookies");
 
-    DawnCachedCookieSource entry{};
-    entry.spec = source;
-    std::uint32_t mips = 1u;
-    if (const auto* file = std::get_if<FileTexture>(&source)) {
-        entry.srgb = !file->data.compressed.mips.empty()
-                         ? file->data.compressed.format.ends_with("-srgb")
-                         : file->data.srgb;
-        entry.texture = DawnTexture{upload_material_texture(state, file->data, file->data.srgb,
-                                                            {255, 255, 255, 255}, mips)};
-    } else if (const auto* pixels = std::get_if<PixelsTexture>(&source)) {
-        const TextureData td = pixels_texture_data(*pixels);
-        entry.srgb = pixels->srgb;
-        entry.texture = DawnTexture{
-            upload_material_texture(state, td, pixels->srgb, {255, 255, 255, 255}, mips)};
-    } else if (const auto* solid = std::get_if<SolidTexture>(&source)) {
-        TextureData td{};
-        td.rgba_width = 1;
-        td.rgba_height = 1;
-        const auto clamp_u8 = [](float c) -> std::uint8_t {
-            return static_cast<std::uint8_t>(std::clamp(std::lround(c * 255.0f), 0l, 255l));
-        };
-        td.bytes = SharedTextureBytes::Storage{clamp_u8(solid->color.r), clamp_u8(solid->color.g),
-                                               clamp_u8(solid->color.b), clamp_u8(solid->color.a)};
-        entry.srgb = false;
-        entry.texture =
-            DawnTexture{upload_material_texture(state, td, false, {255, 255, 255, 255}, mips)};
-    } else {
-        return {state.white_view, false};
-    }
+    WGPUTextureViewDescriptor vdesc = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+    vdesc.dimension = WGPUTextureViewDimension_2DArray;
+    vdesc.format = WGPUTextureFormat_RGBA8UnormSrgb;
+    vdesc.baseMipLevel = 0;
+    vdesc.mipLevelCount = mips;
+    vdesc.baseArrayLayer = 0;
+    vdesc.arrayLayerCount = layers;
+    cookies.array_view = DawnTextureView{create_dawn_texture_view(cookies.array_texture, &vdesc)};
+    cookies.generation = ++state.light_cookies->allocations;
 
-    entry.view = DawnTextureView{create_dawn_texture_view(entry.texture, nullptr)};
-    WGPUTextureView raw = entry.view.get();
-    const bool srgb = entry.srgb;
-    lcs.source_cache.push_back(std::move(entry));
-    return {raw, srgb};
+    if (!cookies.cpu.capacity)
+        return;
+    WGPUBufferDescriptor bdesc = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bdesc.label = string_view("light-cookie-blit");
+    bdesc.size = static_cast<std::uint64_t>(layers) * 256u;
+    bdesc.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    cookies.blit_params = DawnBuffer{wgpuDeviceCreateBuffer(state.device, &bdesc)};
+    if (!cookies.blit_params)
+        dawn_error("wgpuDeviceCreateBuffer light-cookie-blit");
+}
+
+/** `scene`'s cookies, first as the 1x1 array and zero block a scene without one binds. */
+DawnLightCookieScene& light_cookie_scene(DawnState& state, const Scene& scene) {
+    DawnLightCookieScene& cookies = ensure_light_cookie_state(state).scenes.scene(scene);
+    if (cookies.array_texture)
+        return cookies;
+    allocate_dawn_cookie_array(state, cookies);
+    cookies.uniform_buffer =
+        DawnBuffer{create_buffer(state, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst,
+                                 cookies.cpu.ubo_bytes.data(), cookies.cpu.ubo_bytes.size())};
+    return cookies;
+}
+
+LightCookieBacking dawn_cookie_backing(const DawnState& state, const StoredTexture& source) {
+    const auto handle = light_cookie_render_target(source);
+    if (!handle)
+        return {0, light_cookie_source_srgb(source)};
+    const auto& target = handle_at(state.render_targets, *handle);
+    return {target.allocation, target.color_format == WGPUTextureFormat_RGBA8UnormSrgb ||
+                                   target.color_format == WGPUTextureFormat_BGRA8UnormSrgb};
+}
+
+/** What `layer`'s copy samples: its render target's colour, or its source's upload. */
+WGPUTextureView dawn_cookie_layer_view(DawnState& state, LightCookieLayer& layer) {
+    if (const auto handle = light_cookie_render_target(layer.texture)) {
+        const WGPUTextureView view = handle_at(state.render_targets, *handle).color_view;
+        if (!view)
+            throw std::runtime_error("A light cookie's render target has no colour texture.");
+        return view;
+    }
+    const auto source =
+        state.light_cookies->sources.get(layer.texture, [&](const TextureData& pixels) {
+            std::uint32_t mips = 1u;
+            DawnTexture texture{
+                upload_material_texture(state, pixels, pixels.srgb, {255, 255, 255, 255}, mips)};
+            DawnTextureView view{create_dawn_texture_view(texture, nullptr)};
+            return DawnCookieSource{std::move(texture), std::move(view)};
+        });
+    layer.source = source;
+    return source->view.get();
 }
 
 } // namespace
 
 void prepare_light_cookies(DawnState& state, const Engine& engine, const Scene& scene,
                            WGPUCommandEncoder encoder) {
-    DawnLightCookieState& lcs = ensure_light_cookie_state(state);
-    lcs.retired_arrays.clear();
-
-    const auto is_srgb = [&](const StoredTexture& tex) -> bool {
-        return resolve_dawn_cookie_source(state, lcs, tex).second;
-    };
-    const LightCookieUpdateResult upd = lcs.cpu.update(engine, scene, is_srgb);
-
-    if (upd.needs_realloc) {
-        if (lcs.array_texture) {
-            lcs.retired_arrays.push_back(std::move(lcs.array_texture));
-        }
-        allocate_dawn_cookie_array(state, lcs.array_texture, lcs.array_view, lcs.blit_params,
-                                   lcs.cpu.allocated_resolution, upd.required_capacity);
-        ++lcs.generation;
-    }
+    if (!scene.state->light_cookies_enabled)
+        return;
+    DawnLightCookieScene& cookies = light_cookie_scene(state, scene);
+    DawnLightCookieState& lcs = *state.light_cookies;
+    cookies.retired_arrays.clear();
+    const LightCookieUpdateResult upd =
+        cookies.cpu.update(engine, scene, [&](const StoredTexture& source) {
+            return dawn_cookie_backing(state, source);
+        });
+    if (upd.needs_realloc)
+        allocate_dawn_cookie_array(state, cookies);
 
     if (!upd.layers_to_copy.empty()) {
         if (!lcs.blit_pipeline) {
@@ -238,34 +200,15 @@ void prepare_light_cookies(DawnState& state, const Engine& engine, const Scene& 
         }
         DawnBindGroupLayout bgl{wgpuRenderPipelineGetBindGroupLayout(lcs.blit_pipeline, 0)};
         for (const std::uint32_t layer_idx : upd.layers_to_copy) {
-            auto& layer_opt = lcs.cpu.layers[layer_idx];
-            if (!layer_opt)
-                continue;
-            const auto [src_view, src_srgb] =
-                resolve_dawn_cookie_source(state, lcs, layer_opt->texture);
-            static_cast<void>(src_srgb);
-            const std::array<float, 8> params{
-                static_cast<float>(layer_opt->uv_rect[0]),
-                static_cast<float>(layer_opt->uv_rect[1]),
-                static_cast<float>(layer_opt->uv_rect[2]),
-                static_cast<float>(layer_opt->uv_rect[3]),
-                layer_opt->invert_y ? 1.0f : 0.0f,
-                layer_opt->gamma ? 1.0f : 0.0f,
-                0.0f,
-                0.0f,
-            };
+            LightCookieLayer& layer = *cookies.cpu.layers[layer_idx];
+            const std::array<float, 8> params = light_cookie_blit_params(layer);
             const std::uint64_t offset = static_cast<std::uint64_t>(layer_idx) * 256u;
-            DawnGpuDevice{state.queue}.write_buffer(lcs.blit_params, offset, params.data(),
+            DawnGpuDevice{state.queue}.write_buffer(cookies.blit_params, offset, params.data(),
                                                     sizeof(params));
 
-            WGPUBindGroupEntry e0 = WGPU_BIND_GROUP_ENTRY_INIT;
-            e0.binding = 0;
-            e0.buffer = lcs.blit_params;
-            e0.offset = offset;
-            e0.size = sizeof(params);
             const std::array<WGPUBindGroupEntry, 3> entries{
-                e0,
-                dawn_texture_view_entry(1, src_view ? src_view : state.white_view),
+                dawn_buffer_entry(0, cookies.blit_params, sizeof(params), offset),
+                dawn_texture_view_entry(1, dawn_cookie_layer_view(state, layer)),
                 dawn_sampler_entry(2, lcs.blit_sampler),
             };
             WGPUBindGroupDescriptor bg_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
@@ -281,7 +224,7 @@ void prepare_light_cookies(DawnState& state, const Engine& engine, const Scene& 
             dst_vdesc.mipLevelCount = 1;
             dst_vdesc.baseArrayLayer = layer_idx;
             dst_vdesc.arrayLayerCount = 1;
-            DawnTextureView dst_view{create_dawn_texture_view(lcs.array_texture, &dst_vdesc)};
+            DawnTextureView dst_view{create_dawn_texture_view(cookies.array_texture, &dst_vdesc)};
 
             WGPURenderPassColorAttachment att = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
             att.view = dst_view;
@@ -299,33 +242,34 @@ void prepare_light_cookies(DawnState& state, const Engine& engine, const Scene& 
             wgpuRenderPassEncoderEnd(pass);
             pass.reset();
 
-            if (lcs.cpu.allocated_resolution > 1u) {
-                record_mipmaps(state.device, state.mips, encoder, lcs.array_texture,
-                               WGPUTextureFormat_RGBA8UnormSrgb, kLightCookieMipLevels, layer_idx);
-            }
-            layer_opt->copied = true;
+            record_mipmaps(state.device, state.mips, encoder, cookies.array_texture,
+                           WGPUTextureFormat_RGBA8UnormSrgb, light_cookie_mip_levels, layer_idx);
+            layer.copied = true;
         }
     }
 
     if (upd.ubo_changed) {
-        DawnGpuDevice{state.queue}.write_buffer(lcs.uniform_buffer, 0, lcs.cpu.ubo_bytes.data(),
-                                                lcs.cpu.ubo_bytes.size());
+        DawnGpuDevice{state.queue}.write_buffer(
+            cookies.uniform_buffer, 0, cookies.cpu.ubo_bytes.data(), cookies.cpu.ubo_bytes.size());
     }
 }
 
-std::pair<WGPUTextureView, WGPUSampler> light_cookie_active_texture(DawnState& state) {
-    DawnLightCookieState& lcs = ensure_light_cookie_state(state);
-    return {lcs.array_view.get(), lcs.cookie_sampler.get()};
+std::pair<WGPUTextureView, WGPUSampler> light_cookie_texture(DawnState& state, const Scene& scene) {
+    const WGPUTextureView array = light_cookie_scene(state, scene).array_view.get();
+    return {array, state.light_cookies->cookie_sampler.get()};
 }
 
-WGPUBuffer light_cookie_active_uniform_buffer(DawnState& state) {
-    DawnLightCookieState& lcs = ensure_light_cookie_state(state);
-    return lcs.uniform_buffer.get();
+WGPUBuffer light_cookie_uniform_buffer(DawnState& state, const Scene& scene) {
+    return light_cookie_scene(state, scene).uniform_buffer.get();
 }
 
-std::uint64_t light_cookie_active_generation(DawnState& state) {
-    DawnLightCookieState& lcs = ensure_light_cookie_state(state);
-    return lcs.generation;
+std::uint32_t light_cookie_generation(DawnState& state, const Scene& scene) {
+    return light_cookie_scene(state, scene).generation;
+}
+
+LightCookieVersions light_cookie_versions(DawnState& state, const Scene& scene) {
+    const LightCookieCpuState& cpu = light_cookie_scene(state, scene).cpu;
+    return {cpu.data_version, cpu.structure_version};
 }
 
 } // namespace dawn_scene

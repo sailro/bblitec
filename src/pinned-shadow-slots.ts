@@ -187,30 +187,52 @@ export async function reachPcfReceiverPlaneBias(
 }
 
 /**
- * Compact 3-bit-per-slot signature identifying the active shadow filter
- * (and PCF receiver-plane-bias opt-in) at each scene light slot.
- * Mirrors `pal_gpu_shared.cpp`'s `pinned_variant_key` encoding:
- *   0 = none, 1 = esm, 2 = pcf, 3 = csm, 4 = pcf + receiverPlaneBias.
+ * The filter of each scene light slot, packed as one number: the key that
+ * joins a composed receiver variant to the draw whose lights it samples.
+ * 0 is a slot with no shadow. Native code packs the same number from
+ * `shadowFilterSignatureCpp`'s constants.
  */
+const shadowFilterSlotBits = 3;
+const shadowFilterSlots = 10;
+const shadowFilterCodes = {
+    esm: 1,
+    pcf: 2,
+    csm: 3,
+    pcf_receiver_plane: 4,
+} as const;
+
 export function shadowFilterSignature(
     slots: readonly ShadowLightSlot[],
 ): number {
     let signature = 0;
     for (const slot of slots) {
-        if (slot.lightIndex < 0 || slot.lightIndex >= 10) {
+        if (slot.lightIndex < 0 || slot.lightIndex >= shadowFilterSlots) {
             throw new Error(
-                `Shadow light slot ${slot.lightIndex} exceeds the 10-slot filter signature width.`,
+                `Shadow light slot ${slot.lightIndex} exceeds the ${shadowFilterSlots}-slot filter signature width.`,
             );
         }
         const code =
-            slot.shadowType === "esm"
-                ? 1
-                : slot.shadowType === "csm"
-                  ? 3
-                  : slot.receiverPlaneBias
-                    ? 4
-                    : 2;
-        signature |= code << (slot.lightIndex * 3);
+            shadowFilterCodes[
+                slot.shadowType === "pcf" && slot.receiverPlaneBias
+                    ? "pcf_receiver_plane"
+                    : slot.shadowType
+            ];
+        signature |= code << (slot.lightIndex * shadowFilterSlotBits);
     }
     return signature >>> 0;
+}
+
+/** The packing above for the native draw, and whether variants key on it. */
+export function shadowFilterSignatureCpp(keyed: boolean): string {
+    return [
+        "// How a receiver variant's `shadow_filter` packs the filter of each scene",
+        "// light slot (src/pinned-shadow-slots.ts shadowFilterSignature).",
+        `inline constexpr bool pbr_shadow_filter_keyed = ${keyed};`,
+        `inline constexpr std::size_t shadow_filter_slots = ${shadowFilterSlots};`,
+        `inline constexpr std::size_t shadow_filter_slot_bits = ${shadowFilterSlotBits};`,
+        ...Object.entries(shadowFilterCodes).map(
+            ([name, code]) =>
+                `inline constexpr std::uint32_t shadow_filter_code_${name} = ${code}u;`,
+        ),
+    ].join("\n");
 }

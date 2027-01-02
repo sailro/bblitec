@@ -9,7 +9,10 @@ import {
     lowerPbrSceneHookRegistry,
     lowerPbrTransmissionSelection,
 } from "../src/lowering/pbr-scene-hooks.js";
-import { lowerGltfMaterialObjectFunction } from "../src/lowering/gltf/material-object-lowerer.js";
+import {
+    gltfMaterialBody,
+    lowerGltfMaterialObjectFunction,
+} from "../src/lowering/gltf/material-object-lowerer.js";
 import {
     transpileCommonJs,
     createJavaScriptFunction,
@@ -223,12 +226,14 @@ test("native PBR hook registry and transmission selection agree with source exec
         `#include <bblite/runtime.hpp>
 #include <bblite/js_data.hpp>
 #include <nlohmann/json.hpp>
+#include <bblite/units/gltf_materials.hpp>
 #include <cassert>
 #include <fstream>
 #include <iostream>
 #include <semaphore>
 #include <thread>
 namespace bbl {
+using namespace gltf_detail;
 void enable_scene_transmission(Scene& scene) { scene.transmission_enabled = true; }
 ${lowerPbrSceneHookRegistry(contexts[0]!)}
 ${contexts.map((context, index) => `namespace variant_${index} { ${lowerPbrTransmissionSelection(context)} }`).join("\n")}
@@ -376,8 +381,10 @@ test("PBR hook lowering refuses unrepresented activation, material reads and reg
                     module,
                     name,
                     cpp: name,
-                    declaration: context.functionDeclaration(module, name)
-                        .declaration,
+                    ...gltfMaterialBody(
+                        context,
+                        context.functionDeclaration(module, name).declaration,
+                    ),
                 },
                 () => undefined,
             ),

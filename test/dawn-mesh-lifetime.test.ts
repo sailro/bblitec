@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import {
@@ -65,10 +65,6 @@ test("Dawn mesh teardown releases bindings before resources and shared layouts",
             ),
             cppFunction(source, "void release_dawn_shader_bindings("),
             cppFunction(source, "void release_variant_family("),
-            cppFunction(
-                readFileSync("native/src/pal_dawn_shared.hpp", "utf8"),
-                "inline void release_dawn_extra_textures(",
-            ),
             cppFunction(source, "inline void release_held_group("),
             cppFunction(source, "inline void release_held_groups("),
         ].join("\n"),

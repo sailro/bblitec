@@ -8,14 +8,14 @@ namespace bbl {
 struct ComputeBindingOptions {
     double group = 0;
     double binding = 0;
-    std::optional<std::string> access;
-    std::optional<bool> dynamic_offset;
-    std::optional<double> min_binding_size;
-    std::optional<std::string> sample_type;
-    std::optional<bool> multisampled;
-    std::optional<std::string> type;
-    std::string format;
-    std::string view_dimension;
+    std::optional<std::string> access{};
+    std::optional<bool> dynamic_offset{};
+    std::optional<double> min_binding_size{};
+    std::optional<std::string> sample_type{};
+    std::optional<bool> multisampled{};
+    std::optional<std::string> type{};
+    std::string format{};
+    std::string view_dimension{};
 };
 struct ComputeBufferLayout {
     std::string type;

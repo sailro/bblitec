@@ -3,7 +3,7 @@ import ts from "typescript";
 import type { MemberSpec, RecordSpec } from "./pinned-record-lowerer.js";
 import { valueKindOf } from "../compiler/type-facts.js";
 import { jsonAbsenceCpp } from "../compiler/values/model.js";
-import { typedArrayElement } from "../compiler/data-types/typed-arrays.js";
+import { typedArrayElementCpp } from "../compiler/data-types/typed-arrays.js";
 import type { TypedArrayKind } from "../typed-array-classes.js";
 
 /** The represented shape of a pinned value, independent of its native owner. */
@@ -34,7 +34,14 @@ export type RecordShape =
       }
     | { readonly kind: "record"; readonly name: string }
     | { readonly kind: "array" | "set"; readonly element: RecordShape }
+    /** `map.values()`, held: `bbl::js::Iterator<T>`, read by `next().value`. */
+    | { readonly kind: "iterator"; readonly element: RecordShape }
     | { readonly kind: "tuple"; readonly elements: readonly RecordShape[] }
+    /**
+     * A tuple over several element types (`[target, "click", handler]`): a
+     * `std::tuple`, built by its literal and read by destructuring only.
+     */
+    | { readonly kind: "row"; readonly elements: readonly RecordShape[] }
     | {
           readonly kind: "map";
           readonly key: RecordShape;
@@ -197,7 +204,7 @@ export function isPrimitiveShape(
 
 /** The C++ element a typed array of `kind` stores. */
 export function typedElementCpp(kind: TypedArrayKind): string {
-    return typedArrayElement(kind).elementCppType;
+    return typedArrayElementCpp(kind);
 }
 
 /** Native ownership choices; shape and absence rules are shared by every record lowerer. */
@@ -265,12 +272,16 @@ export class RecordRepresentation {
                 return `${js}::ArrayBuffer`;
             case "array":
                 return `${js}::Array<${this.cppType(shape.element)}>`;
+            case "iterator":
+                return `${js}::Iterator<${this.cppType(shape.element)}>`;
             case "set":
                 return `${js}::Set<${this.cppType(shape.element)}>`;
             case "tuple":
                 return this.storage.tuple(
                     shape.elements.map((element) => this.cppType(element)),
                 );
+            case "row":
+                return `std::tuple<${shape.elements.map((element) => this.cppType(element)).join(", ")}>`;
             case "map":
                 return `${js}::Map<${this.cppType(shape.key)}, ${this.cppType(shape.value)}>`;
             case "weakmap":

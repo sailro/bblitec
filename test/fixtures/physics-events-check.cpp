@@ -74,7 +74,7 @@ int main() {
             u::remove_physics_body(handle, target);
             u::remove_physics_body(handle, target);
             u::remove_physics_body(handle, ordinary);
-            u::on_physics_after_step(handle, [&](float) { ++added; });
+            u::on_physics_after_step(handle, [&](double) { ++added; });
         }
         for (const auto& native : native_handles)
             assert(native.ownership->body && native.ownership->owner_world == nullptr);
@@ -104,7 +104,7 @@ int main() {
     world.after_step.clear();
     const auto throwing = u::create_physics_body(handle, u::physics_node(bbl::MeshHandle{2}),
                                                  u::PhysicsMotionType::STATIC, false);
-    u::on_physics_after_step(handle, [&](float) {
+    u::on_physics_after_step(handle, [&](double) {
         u::remove_physics_body(handle, throwing);
         assert(throwing.handle.ownership->body);
         throw std::runtime_error("callback");

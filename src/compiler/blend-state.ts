@@ -1,4 +1,7 @@
-import { blendFactorByPin } from "../lowering/pinned-blend-table.js";
+import {
+    blendFactorByPin,
+    nativeBlendFactor,
+} from "../lowering/pinned-blend-table.js";
 import { type TableOption } from "./table-options.js";
 import type { CompiledBlendState } from "./types.js";
 
@@ -10,9 +13,18 @@ const blendFactor: TableOption = {
     label: "blend_factor",
 };
 
+/** The WebGPU blend operations, as this runtime's enumerators (`BlendOperation`). */
+const nativeBlendOperations: Readonly<Record<string, string>> = {
+    add: "add",
+    subtract: "subtract",
+    "reverse-subtract": "reverse_subtract",
+    min: "min",
+    max: "max",
+};
+
 const blendOperation: TableOption = {
-    table: { add: "add" },
-    refusal: "A blend state supports the add operation only.",
+    table: nativeBlendOperations,
+    refusal: (operation) => `'${operation}' is no GPUBlendOperation.`,
     name: "blend operation",
     label: "blend_operation",
 };
@@ -25,9 +37,10 @@ export interface BlendComponentLiterals {
 }
 
 /**
- * A `GPUBlendState` from its components' literals: the color and alpha
- * factors, a component's own defaults being `one`, `zero` and `add`;
- * a literal the runtime has no enumerator for refuses.
+ * A `GPUBlendState` from its components' literals, a component's own
+ * defaults being `one`, `zero` and `add`; a literal the runtime has no
+ * enumerator for refuses, as WebGPU does `min` and `max` of other factors
+ * than `one`.
  */
 export function blendStateOf(
     component: (side: "color" | "alpha") => BlendComponentLiterals,
@@ -41,13 +54,37 @@ export function blendStateOf(
                       ? option.refusal
                       : option.refusal(key),
               );
-    const factors = (side: "color" | "alpha"): [string, string] => {
-        const { operation, srcFactor, dstFactor } = component(side);
-        if (operation !== undefined) literal(blendOperation, operation);
-        return [
-            srcFactor === undefined ? "one" : literal(blendFactor, srcFactor),
-            dstFactor === undefined ? "zero" : literal(blendFactor, dstFactor),
-        ];
+    const known = (side: "color" | "alpha"): CompiledBlendState["color"] => {
+        const {
+            operation = "add",
+            srcFactor = "one",
+            dstFactor = "zero",
+        } = component(side);
+        if (
+            (operation === "min" || operation === "max") &&
+            (srcFactor !== "one" || dstFactor !== "one")
+        )
+            fail(`The blend operation '${operation}' takes the factors 'one'.`);
+        return {
+            operation: literal(blendOperation, operation),
+            srcFactor: literal(blendFactor, srcFactor),
+            dstFactor: literal(blendFactor, dstFactor),
+        };
     };
-    return [...factors("color"), ...factors("alpha")];
+    return { color: known("color"), alpha: known("alpha") };
+}
+
+/** A blend state as this runtime's record. */
+export function blendStateCpp({ color, alpha }: CompiledBlendState): string {
+    return `BlendFactors{${[
+        ...[color, alpha].flatMap(({ srcFactor, dstFactor }) =>
+            [srcFactor, dstFactor].map(
+                (factor) => `BlendFactor::${nativeBlendFactor(factor)}`,
+            ),
+        ),
+        ...[color, alpha].map(
+            ({ operation }) =>
+                `BlendOperation::${nativeBlendOperations[operation]}`,
+        ),
+    ].join(", ")}}`;
 }

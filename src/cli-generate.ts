@@ -40,8 +40,8 @@ import {
     composeDepthPyramidShaders,
     composePrefilterCubeShader,
     composeSsrShaders,
-    composeThinInstanceCullShaders,
 } from "./pinned-ssr.js";
+import { composeThinInstanceCullShaders } from "./pinned-instance-cull.js";
 import {
     composeLightCookieBlitShader,
     composeVolumetricFogProgram,
@@ -272,6 +272,26 @@ async function materializeAsset(
         return;
     }
 
+    const loadPlan = (
+        bytes: Uint8Array,
+    ): ReturnType<typeof packageGltfLoadPlan> =>
+        packageGltfLoadPlan(
+            bytes,
+            source,
+            {
+                cameras: asset.gltfCameras === true,
+                ...(asset.selectedVariant !== undefined
+                    ? { selectedVariant: asset.selectedVariant }
+                    : {}),
+                nodeTransforms: nodes.nodeTransforms,
+                nodeHierarchy: nodes.nodeHierarchy,
+                boneControl,
+                cpuGeometry,
+                cpuTangents,
+            },
+            decoders,
+        );
+
     if (
         asset.kind === "gltf" &&
         (/\.(?:gltf|glb)(?:[?#]|$)/i.test(source) ||
@@ -280,7 +300,7 @@ async function materializeAsset(
     ) {
         tree.write(
             destination,
-            await packageGltfLoadPlan(
+            await loadPlan(
                 await packageGltf(
                     source,
                     dirname(inputPath),
@@ -291,16 +311,6 @@ async function materializeAsset(
                     decoders,
                     modelInputs,
                 ),
-                source,
-                {
-                    cameras: asset.gltfCameras === true,
-                    nodeTransforms: nodes.nodeTransforms,
-                    nodeHierarchy: nodes.nodeHierarchy,
-                    boneControl,
-                    cpuGeometry,
-                    cpuTangents,
-                },
-                decoders,
             ),
         );
         return;
@@ -413,19 +423,7 @@ async function materializeAsset(
             ? bytes
             : asset.kind === "texture" && isKtx1(bytes)
               ? await packageKtx1(bytes)
-              : await packageGltfLoadPlan(
-                    bytes,
-                    source,
-                    {
-                        cameras: asset.gltfCameras === true,
-                        nodeTransforms: nodes.nodeTransforms,
-                        nodeHierarchy: nodes.nodeHierarchy,
-                        boneControl,
-                        cpuGeometry,
-                        cpuTangents,
-                    },
-                    decoders,
-                ),
+              : await loadPlan(bytes),
     );
 }
 
@@ -540,7 +538,7 @@ export function liveNodeParticleSystemBake(
  * pin's own texture block resolved, which becomes an ordinary packaged
  * asset from here on.
  */
-async function bakeNodeParticleSystems(
+export async function bakeNodeParticleSystems(
     program: CompiledNodeParticles,
     assetPayloads: Map<string, string>,
     compileOptions: CompileOptions,
@@ -676,6 +674,7 @@ async function bakeNodeParticleSystems(
             pixelsPerUnit: request.pixelsPerUnit,
             originPx: request.originPx,
             invertY: request.invertY,
+            ...(request.bridges ? { bridges: true as const } : {}),
             ...(request.retainFrozen ||
             expansion.systems.some((entry) =>
                 systems.some(
@@ -1522,7 +1521,7 @@ export async function generate(
             ? {
                   meshLoDShaders: await meshLoDShaderVariants(
                       result.manifest.features,
-                      result.manifest.toneMapping,
+                      result.manifest.toneMappings,
                   ),
               }
             : {}),
@@ -1597,28 +1596,11 @@ export async function generate(
         animationPointerMaterials:
             specializationFeatures.animationPointerMaterials,
         transmission: activationPlan.transmission.value,
-        // The one static `selectVariant` a scene reaches: the loader reads
-        // the variant order and the per-primitive mappings out of the
-        // document, so only the chosen name is compiled in.
-        selectedMaterialVariant:
-            result.manifest.assets.find(
-                (asset) => asset.selectedVariant !== undefined,
-            )?.selectedVariant ?? "",
-        imageBasedLighting: assetJoin.imageBasedLight,
         gpuInstancing,
-        gpuInstanceColors: result.manifest.features.includes(
-            "mesh:thin-instance-colors",
-        ),
         // The lights the asset's executed light plan registers, not the
         // extension's declaration: a declared light no node instances
         // creates nothing upstream.
         punctualLights: assetJoin.assetLightNodes !== undefined,
-        // The arms the composed set carries, read off the composition
-        // itself: a glTF material's, a scene-code material's and a caster
-        // view's variants all report through `pinnedVariantArms`, so what
-        // the pin spliced is what the defines and the slot table declare.
-        clearcoat: composedArms.clearcoat,
-        sheen: composedArms.sheen,
         pinnedVariants,
         ...(nodeVariants.length > 0 ? { nodeVariants } : {}),
         ...(standardComposition !== undefined
@@ -1650,10 +1632,6 @@ export async function generate(
         ...(meshProfiles ? { meshProfiles } : {}),
         ...(gltfContainerProfiles ? { gltfContainerProfiles } : {}),
         ...(runtimeMeshFeatures !== undefined ? { runtimeMeshFeatures } : {}),
-        iridescence: composedArms.iridescence,
-        specularGlossiness: composedArms.specularGlossiness,
-        dispersion: composedArms.dispersion,
-        occlusionUv2: composedArms.occlusionUv2,
     };
     const generatedSources = emitUpstreamGenerated(
         outputPath,
@@ -1753,6 +1731,7 @@ ${imageCodecLines || '    ""'}
                 specialization: specializationFeatures,
                 activation: activationPlan,
                 emit: emitOptions,
+                imageBasedLighting: assetJoin.imageBasedLight,
                 imageCodecs,
                 gltfAssetNames: gltfAssets.map((asset) => asset.output),
                 pinnedMaxLights: readPinnedMaxLights(),
@@ -1769,8 +1748,6 @@ ${imageCodecLines || '    ""'}
                 composition: {
                     lightKinds,
                     toneMappingStates,
-                    mutableToneMappingEnabled:
-                        result.manifest.mutableToneMappingEnabled,
                 },
             }),
             null,

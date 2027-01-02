@@ -1,5 +1,5 @@
 #include <bblite/upstream/pinned_look_direction.hpp>
-#include <bblite/upstream/pinned_normalize_vec3.hpp>
+#include <bblite/upstream/pinned_vec3.hpp>
 
 // A second consumer of both generated headers catches non-inline definitions
 // that a one-translation-unit numerical fixture cannot expose.

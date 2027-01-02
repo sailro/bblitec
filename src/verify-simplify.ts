@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, mkdirSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isMainModule, parseFlags } from "./tooling/flags.js";
+import { type ParsedFlags, runCli } from "./tooling/flags.js";
 
 /** Where a record lives, relative to the repository root. */
 const reviewDirectory = "artifacts/reviews";
@@ -252,12 +252,7 @@ function verifySimplify(root: string): {
     };
 }
 
-function main(): void {
-    const parsed = parseFlags(
-        process.argv.slice(2),
-        { boolean: ["--path"] },
-        "verify-simplify",
-    );
+function main(parsed: ParsedFlags): void {
     const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
     if (parsed.flags.has("--path")) {
         const path = recordPath(root, workHash(root).hash);
@@ -273,6 +268,13 @@ function main(): void {
     if (!ok) process.exitCode = 1;
 }
 
-if (isMainModule(import.meta.url)) {
-    main();
-}
+runCli(
+    import.meta.url,
+    {
+        name: "simplify:verify",
+        flags: { boolean: ["--path"] },
+        summary:
+            "check the simplify record of the work in this checkout; --path prints where to write it (npm run simplify:record)",
+    },
+    main,
+);

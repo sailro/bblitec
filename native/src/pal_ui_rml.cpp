@@ -60,8 +60,37 @@ void UiSystemInterface::JoinPath(Rml::String& translated_path, const Rml::String
 
 namespace {
 
-[[maybe_unused]] std::optional<SystemFontFace>
-first_system_font(std::initializer_list<std::string_view> families, int weight) {
+/** An ordered list of families, of which the first one installed is taken. */
+using FontFamilies = std::initializer_list<std::string_view>;
+
+/** The families this platform draws each default with. */
+#if defined(_WIN32)
+constexpr FontFamilies system_ui_families{"Segoe UI", "Arial"};
+constexpr FontFamilies sans_families{"Arial", "Segoe UI"};
+constexpr FontFamilies monospace_families{"Consolas", "Courier New"};
+constexpr FontFamilies symbol_families{"Segoe UI Symbol"};
+constexpr FontFamilies emoji_families{"Segoe UI Emoji"};
+// The optional CJK and Hangul faces.
+constexpr FontFamilies ideograph_families[]{
+    {"Microsoft YaHei UI", "Microsoft YaHei"},
+    {"Yu Gothic UI", "Meiryo", "MS Gothic"},
+    {"Malgun Gothic"},
+};
+#elif defined(__APPLE__)
+constexpr FontFamilies system_ui_families{"SF Pro Text", "Helvetica Neue", "Arial"};
+constexpr FontFamilies sans_families{"Arial", "Helvetica Neue"};
+constexpr FontFamilies monospace_families{"Menlo", "Courier New"};
+constexpr FontFamilies symbol_families{"Apple Symbols", "Arial Unicode MS"};
+constexpr FontFamilies emoji_families{"Apple Color Emoji"};
+#else
+constexpr FontFamilies system_ui_families{"sans-serif"};
+constexpr FontFamilies sans_families{"sans-serif"};
+constexpr FontFamilies monospace_families{"monospace"};
+constexpr FontFamilies symbol_families{"Noto Sans Symbols 2", "Noto Sans Symbols", "sans-serif"};
+constexpr FontFamilies emoji_families{"Noto Color Emoji"};
+#endif
+
+std::optional<SystemFontFace> first_system_font(FontFamilies families, int weight) {
     for (const std::string_view family : families) {
         if (auto face = find_system_font(family, weight))
             return face;
@@ -69,59 +98,31 @@ first_system_font(std::initializer_list<std::string_view> families, int weight) 
     return std::nullopt;
 }
 
-std::optional<SystemFontFace> system_ui_font(int weight) {
-#if defined(_WIN32)
-    return first_system_font({"Segoe UI", "Arial"}, weight);
-#elif defined(__APPLE__)
-    return first_system_font({"SF Pro Text", "Helvetica Neue", "Arial"}, weight);
-#else
-    return find_system_font("sans-serif", weight);
-#endif
-}
-
-std::optional<SystemFontFace> generic_sans_font(int weight) {
-#if defined(_WIN32)
-    return first_system_font({"Arial", "Segoe UI"}, weight);
-#elif defined(__APPLE__)
-    return first_system_font({"Arial", "Helvetica Neue"}, weight);
-#else
-    return find_system_font("sans-serif", weight);
-#endif
-}
-
-std::optional<SystemFontFace> system_monospace_font(int weight) {
-#if defined(_WIN32)
-    return first_system_font({"Consolas", "Courier New"}, weight);
-#elif defined(__APPLE__)
-    return first_system_font({"Menlo", "Courier New"}, weight);
-#else
-    return find_system_font("monospace", weight);
-#endif
-}
-
-std::optional<SystemFontFace> system_ui_fallback_font() {
-#if defined(_WIN32)
-    return find_system_font("Segoe UI Symbol", 400);
-#elif defined(__APPLE__)
-    return first_system_font({"Apple Symbols", "Arial Unicode MS"}, 400);
-#elif defined(__ANDROID__)
+std::optional<SystemFontFace> system_symbol_font() {
+#if defined(__ANDROID__)
     // Android's system Symbols fonts are subsetted and omit text media controls.
     return SystemFontFace{std::filesystem::path(executable_directory()) /
                               "fonts/NotoSansSymbols2-Regular.ttf",
                           "Noto Sans Symbols 2", 0};
 #else
-    return first_system_font({"Noto Sans Symbols 2", "Noto Sans Symbols", "sans-serif"}, 400);
+    return first_system_font(symbol_families, 400);
 #endif
 }
 
-std::optional<SystemFontFace> system_emoji_font() {
+/** The families whose faces load with the first glyph that falls back. */
+std::vector<Rml::String> deferred_font_families() {
+    std::vector<Rml::String> families{"bbl-emoji"};
+    const auto add = [&](FontFamilies names) {
+        for (const std::string_view name : names)
+            if (name != "sans-serif")
+                families.emplace_back(name);
+    };
+    add(symbol_families);
 #if defined(_WIN32)
-    return find_system_font("Segoe UI Emoji", 400);
-#elif defined(__APPLE__)
-    return find_system_font("Apple Color Emoji", 400);
-#else
-    return find_system_font("Noto Color Emoji", 400);
+    for (const FontFamilies names : ideograph_families)
+        add(names);
 #endif
+    return families;
 }
 
 void load_rml_font(const SystemFontFace& face, std::string_view registered_family, int weight,
@@ -193,6 +194,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
         Rml::Factory::RegisterElementInstancer("summary", &summary_instancer);
         Rml::Factory::RegisterElementInstancer("canvas", &canvas_instancer);
         Rml::Factory::RegisterElementInstancer("select", &select_instancer);
+        Rml::Factory::RegisterElementInstancer("textarea", &textarea_instancer);
 #if BBLITE_UI_INLINE_SVG
         Rml::Factory::RegisterElementInstancer("svg", &svg_instancer);
 #endif
@@ -203,6 +205,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
         scrollbar_properties = register_ui_scrollbar_properties();
         control_scheme_properties = register_ui_control_scheme_properties();
         Rml::Factory::RegisterDecoratorInstancer("bbl-native-range", &range_decorator);
+        Rml::Factory::RegisterDecoratorInstancer("bbl-native-radio", &radio_decorator);
         Rml::Factory::RegisterDecoratorInstancer("bbl-native-control-mark",
                                                  &control_mark_decorator);
         Rml::Factory::RegisterDecoratorInstancer("bbl-native-select-arrow",
@@ -211,6 +214,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                                                  &control_arrow_decorator);
         Rml::Factory::RegisterDecoratorInstancer("bbl-native-search-cancel",
                                                  &search_cancel_decorator);
+        Rml::Factory::RegisterDecoratorInstancer("bbl-native-resize-grip", &resize_grip_decorator);
 #if defined(_WIN32)
         platform_fonts = std::make_unique<Win32UiFontEngine>(*Rml::GetFontEngineInterface());
 #elif defined(__ANDROID__) || defined(SDL_PLATFORM_IOS)
@@ -233,7 +237,8 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             throw std::runtime_error("Failed to register retained gradient text properties.");
         }
 
-        const std::optional<SystemFontFace> system_regular = system_ui_font(400);
+        const std::optional<SystemFontFace> system_regular =
+            first_system_font(system_ui_families, 400);
         if (!system_regular) {
             throw std::runtime_error("The platform font service could not resolve system-ui.");
         }
@@ -260,7 +265,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
         // fallback registration order.
         system_fonts->set_fallback_loader(
             [system_regular = *system_regular]() {
-                const auto fallback = system_ui_fallback_font();
+                const auto fallback = system_symbol_font();
                 if (fallback && (fallback->path != system_regular.path ||
                                  fallback->face_index != system_regular.face_index)) {
                     load_rml_font(*fallback, fallback->family, 400, true);
@@ -269,12 +274,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                 // Register optional Windows CJK fallback faces so multilingual UI text renders
                 // cleanly, along with their bold faces so weight-matched fallback lookup renders
                 // bold CJK/Hangul.
-                for (const auto& candidates :
-                     {std::initializer_list<std::string_view>{"Microsoft YaHei UI",
-                                                              "Microsoft YaHei"},
-                      std::initializer_list<std::string_view>{"Yu Gothic UI", "Meiryo",
-                                                              "MS Gothic"},
-                      std::initializer_list<std::string_view>{"Malgun Gothic"}}) {
+                for (const FontFamilies candidates : ideograph_families) {
                     if (const auto cjk = first_system_font(candidates, 400);
                         cjk && (cjk->path != system_regular.path ||
                                 cjk->face_index != system_regular.face_index)) {
@@ -302,15 +302,13 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                 // Unicode/VS16-selected spans name the color face explicitly.
                 // Text-presentation arrows and media symbols must first retain
                 // the ordinary symbol face, even when the color font has glyphs.
-                if (const auto emoji = system_emoji_font()) {
+                if (const auto emoji = first_system_font(emoji_families, 400)) {
                     load_rml_font(*emoji, "bbl-emoji", 400, true);
                 } else if (fallback) {
                     load_rml_font(*fallback, "bbl-emoji", 400);
                 }
             },
-            {"bbl-emoji", "segoe ui symbol", "microsoft yahei ui", "microsoft yahei",
-             "yu gothic ui", "meiryo", "ms gothic", "malgun gothic", "apple symbols",
-             "arial unicode ms", "noto sans symbols", "noto sans symbols 2"});
+            deferred_font_families());
 #if defined(_WIN32)
         platform_fonts->set_fallback_loader(
             [fonts = system_fonts.get()]() { fonts->ensure_fallbacks(); });
@@ -319,14 +317,15 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
 
         // Secondary families (sans-serif, monospace, Courier New, extra system-ui weights) are
         // loaded on demand by SystemUiFontEngine::ensure_face when CSS requests them.
-        const std::optional<SystemFontFace> sans_regular = generic_sans_font(400);
+        const std::optional<SystemFontFace> sans_regular = first_system_font(sans_families, 400);
         if (!sans_regular || sans_regular->family == system_family) {
             css_sans_family = css_font_family;
         } else {
             css_sans_family = quote_css_font_family(sans_regular->family);
         }
 
-        const std::optional<SystemFontFace> monospace_regular = system_monospace_font(400);
+        const std::optional<SystemFontFace> monospace_regular =
+            first_system_font(monospace_families, 400);
         if (monospace_regular) {
             css_monospace_family = quote_css_font_family(monospace_regular->family);
         } else {
@@ -361,6 +360,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             throw std::runtime_error("RmlUi document creation failed.");
         }
         document->SetPseudoClass("root", true);
+        document->AddEventListener(Rml::EventId::Click, &click_listener, true);
         document_head = document->AppendChild(
             Rml::Factory::InstanceElement(document, "*", "head", Rml::XMLAttributes{}));
         document_body = document->AppendChild(
@@ -427,7 +427,6 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
         // sync_tree already advanced projected_revision. Publish the initial boxes and
         // requested styles now, even when the first update has no layout changes.
         sync_client_rects(true);
-#if BBLITE_HAS_DOM_INPUT
         auto& input = dom_input(engine);
         input.hit_test = [this](double x, double y) -> DomPointerHit {
             if (this->engine.pointer_locked && this->engine.pointer_lock_canvas) {
@@ -441,7 +440,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                 return {dom_canvas_path()};
             auto* hit = context->GetElementAtPoint(Rml::Vector2f{
                 static_cast<float>(x) * density_ratio, static_cast<float>(y) * density_ratio});
-            auto path = event_path(hit);
+            auto path = pointer_path(hit);
             if (ui_scene_overlay(this->engine) &&
                 (!hit || hit == document || hit == document_body ||
                  hit == context->GetRootElement()))
@@ -457,7 +456,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
             // A Window page needs no synthetic override. Use the same stacking
             // order, transformed bounds and clipping as actual pointer input.
             if (!ui_scene_overlay(this->engine))
-                return event_path(context->GetElementAtPoint(point)).front();
+                return pointer_path(context->GetElementAtPoint(point)).front();
             // Pure-read CSS hit test lifting the root document's synthetic
             // `pointer-events:none` without mutating document style or running
             // `context->Update()`.
@@ -468,8 +467,9 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                 bool effective_pe = true;
             };
             const auto walk = [&](const auto& self, Rml::Element* el, bool inherited_pe,
-                                  bool is_root,
-                                  std::vector<HitCandidate>& escaped_negative) -> Rml::Element* {
+                                  std::vector<HitCandidate>* escaped_negative) -> Rml::Element* {
+                // The root alone has no ancestor to hand its negative children to.
+                const bool is_root = !escaped_negative;
                 const auto& style = el->GetComputedValues();
                 if (style.display() == Rml::Style::Display::None)
                     return nullptr;
@@ -501,7 +501,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                     std::vector<HitCandidate> local_negative;
                     auto& negative_sink = is_root || ui_element_creates_stacking_context(*el)
                                               ? local_negative
-                                              : escaped_negative;
+                                              : *escaped_negative;
                     std::vector<HitCandidate> children;
                     children.reserve(static_cast<std::size_t>(count));
                     for (int i = 0; i < count; ++i) {
@@ -527,7 +527,7 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                             continue;
                         }
                         if (Rml::Element* hit =
-                                self(self, candidate.element, effective_pe, false, negative_sink))
+                                self(self, candidate.element, effective_pe, &negative_sink))
                             return hit;
                     }
                     std::stable_sort(local_negative.begin(), local_negative.end(),
@@ -536,9 +536,8 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                                      });
                     for (const auto& candidate : local_negative) {
                         std::vector<HitCandidate> unused_negative;
-                        if (Rml::Element* hit =
-                                self(self, candidate.element, candidate.effective_pe, false,
-                                     unused_negative))
+                        if (Rml::Element* hit = self(self, candidate.element,
+                                                     candidate.effective_pe, &unused_negative))
                             return hit;
                     }
                 }
@@ -547,14 +546,12 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
                     return el;
                 return nullptr;
             };
-            std::vector<HitCandidate> root_negative;
-            Rml::Element* hit =
-                document ? walk(walk, document, true, true, root_negative) : nullptr;
+            Rml::Element* hit = document ? walk(walk, document, true, nullptr) : nullptr;
             std::optional<DomEventTarget> found = DomEventTarget::document();
             if (!hit || hit == document || hit == document_body || hit == context->GetRootElement())
                 found = DomEventTarget::canvas();
             else
-                for (const auto target : event_path(hit))
+                for (const auto target : pointer_path(hit))
                     if (target.kind == DomEventTargetKind::Element) {
                         found = target;
                         break;
@@ -595,14 +592,13 @@ UiRmlRuntime::UiRmlRuntime(Engine& engine, SDL_Window* window, std::uint32_t wid
         // A canceled click still releases the press chain and ends a drag.
         // A textarea resize owns its press instead of handing it to RmlUi.
         input.end_withheld_press = [this] {
-            if (resizing.value != invalid_handle) {
-                resizing = {};
+            if (grip_drag) {
+                grip_drag.reset();
             } else {
                 context->ProcessMouseButtonUp(0, RmlSDL::GetKeyModifierState(), false);
                 input_pseudo_states_dirty = true;
             }
         };
-#endif
     } catch (...) {
         shutdown_rml(*this);
         throw;
@@ -714,11 +710,7 @@ void substitute_css(const Rml::String& property, Rml::String& value) {
     constexpr std::string_view pending[] = {"calc(", "min(", "max(", "clamp(", "bbl-css-color("};
     const bool has_scale_percent =
         (property == "transform" || property == "scale") && value.find('%') != Rml::String::npos;
-    const bool has_font_family =
-        property == "font-family" &&
-        (value.find(',') != Rml::String::npos || value.find("system-ui") != Rml::String::npos ||
-         value.find("sans-serif") != Rml::String::npos ||
-         value.find("monospace") != Rml::String::npos);
+    const bool has_font_family = property == "font-family" || property == "font";
     if (!has_scale_percent && !has_font_family &&
         std::none_of(std::begin(pending), std::end(pending), [&](std::string_view token) {
             return value.find(token) != Rml::String::npos;
@@ -820,7 +812,8 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     const bool targeted_metric = runtime.metric_target.value != invalid_handle;
     const bool defer_paint = targeted_metric || defer_paint_only;
     const bool text_selection_pending =
-        runtime.projected_text_selection_revision != runtime.engine.ui_text_selection_revision;
+        runtime.projected_control_requests.text_selection.revision !=
+        runtime.engine.ui_control_requests.text_selection.revision;
     const auto active_focus = ui_active_element(runtime.engine);
     const bool suppressed_focus =
         active_focus.value != invalid_handle && active_focus == runtime.suppressed_hidden_focus &&
@@ -864,8 +857,9 @@ void update_ui_rml_runtime(UiRmlRuntime& runtime, std::uint32_t width, std::uint
     const bool focus_changed = runtime.sync_focus();
     const UiElementHandle next_focused = runtime.projected_focused;
     const bool selection_changed = runtime.sync_text_selection();
+    const bool picker_opened = runtime.sync_color_picker();
     const bool focus_within_changed = runtime.sync_focus_within();
-    if (focus_changed || selection_changed || focus_within_changed)
+    if (focus_changed || selection_changed || focus_within_changed || picker_opened)
         update_pre_layout();
     std::vector<std::uint32_t> hover_changed_indices;
     // Synchronous forced layout probes skip pointer hit-testing, so unchanged

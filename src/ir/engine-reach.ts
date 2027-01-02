@@ -8,6 +8,11 @@ import { gltfGroupFieldStore } from "../compiler/assignments.js";
 import { decodedAudioCodecs } from "../compiler/audio-surface.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
 import { packagedModuleUrl } from "../compiler/deployment.js";
+import {
+    RENDER_TARGET_READS,
+    RENDER_TARGET_STATE_FEATURE,
+} from "../compiler/properties.js";
+import { settleComposedOptions } from "./built-materials.js";
 import { READ_PACKAGED_ARRAY_BUFFER } from "./synthetic-intrinsics.js";
 import {
     packagedFetchCandidate,
@@ -31,11 +36,7 @@ import {
     STORE_SPELLING_KIND,
     type StoreSpelling,
 } from "./engine-dispatch.js";
-import {
-    containerLiteralEntity,
-    passedKnown,
-    sceneNodeKinds,
-} from "./engine-reach-members.js";
+import { passedKnown, sceneNodeKinds } from "./engine-reach-members.js";
 import { executedUrlLocal } from "./engine-reach-ops-scene.js";
 import {
     absorbedFunctions,
@@ -55,6 +56,7 @@ import {
     RUNTIME_KIND_CHILD_PUSH_REFUSAL,
     spellPrepared,
     type TaskTarget,
+    type FogDensityChoice,
     type VolumetricFogReachBuilder,
 } from "./engine-reach-state.js";
 import {
@@ -80,6 +82,7 @@ import {
     localCalledFunctions,
     passedFieldCalledFunctions,
     unview,
+    ownContainers,
 } from "./engine.js";
 import {
     INTRINSIC_FEATURES,
@@ -94,8 +97,14 @@ import {
     refuse,
     trialRefusals,
 } from "./refusal.js";
+import {
+    recordEnvironmentlessScenes,
+    recordToneMappingCurves,
+    sceneEnvironments,
+    settleLateChanges,
+} from "./scene-environments.js";
 import { childPush, childrenMutation } from "./scene-node-reads.js";
-import { engineHandleKind } from "./storage.js";
+import { engineHandleKind, presentEngineHandleKind } from "./storage.js";
 import { someExpression, walkFunction } from "./walk.js";
 
 export type {
@@ -110,7 +119,7 @@ export type {
     StoreSpelling,
     TaskTarget,
 };
-export { containerLiteralEntity, spellPrepared };
+export { spellPrepared };
 
 /**
  * What the engine reach records of a program. A function it follows per
@@ -496,6 +505,9 @@ function reachOnce(
             );
         state.realmFrame = false;
     }
+    // The engine goes over the entities of a container the program makes.
+    for (const { node } of ownContainers(state.program))
+        reachFeature(state, "scene:node-transforms", node);
     body(state, state.program.entry);
     // A worker module's message listeners on its global (`self` or bare
     // `addEventListener("message", ...)` / `self.onmessage = ...`), each a
@@ -785,6 +797,12 @@ function reachOnce(
                 ),
             () => undefined,
         );
+    // `disposeScene` disposes the scene's frame graph, each task its targets.
+    if (
+        state.features.has("scene:disposal") &&
+        state.features.has("frame-graph:resources")
+    )
+        reachFeature(state, "frame-graph:disposal");
     // The GPU task timer brackets the scene's frame graph tasks
     // (`gpuTaskTimerExecute`): a program timing them, wherever it reaches
     // the timing, registers each scene through its default render task.
@@ -796,8 +814,30 @@ function reachOnce(
                 kind: STORE_SPELLING_KIND.defaultTaskSceneRegistration,
             });
         }
+    // A render target read through a value whose type does not name it.
+    if (state.features.has("frame-graph:resources"))
+        for (const fn of state.program.functions)
+            walkFunction(fn, (value) => {
+                if (
+                    value.kind === "property" &&
+                    Object.hasOwn(RENDER_TARGET_READS, value.name) &&
+                    presentEngineHandleKind(value.object.type) === undefined
+                )
+                    reachFeature(
+                        state,
+                        RENDER_TARGET_STATE_FEATURE,
+                        value.node,
+                    );
+            });
     // A trial `engineReach` runs again leaves the program as it found it.
-    if (state.mixed.length === 0) eraseGenerated(state);
+    if (state.mixed.length === 0) {
+        settleComposedOptions(state);
+        eraseGenerated(state);
+    }
+    const environments = sceneEnvironments(state);
+    settleLateChanges(state, environments);
+    recordEnvironmentlessScenes(state, environments);
+    recordToneMappingCurves(state);
     state.sceneManifest.settle();
     // The KTX2 images the program's packaged bytes hold, where a load
     // selects one by content (`demandContentImages`), packaged once the
@@ -832,6 +872,11 @@ function reachOnce(
                 );
         });
     for (const builder of state.volumetricFogs) {
+        if (builder.sunUnknown) {
+            const recorded = state.sceneManifest.shadowFiltersForLight();
+            if (recorded.length > 0)
+                builder.sunShadowChoices = ["none", ...recorded];
+        }
         if (builder.sunShadowType === "none" && builder.sunIdentity) {
             const recorded = state.sceneManifest.shadowFiltersForLight(
                 builder.sunIdentity,
@@ -857,18 +902,16 @@ function reachOnce(
             rayDistanceSampling: boolean,
             temporalReprojection: boolean,
             sunShadowType: "none" | "esm" | "pcf" | "csm",
-            densityShader: string | null,
-            densityUniformFloatCount: number,
+            density: FogDensityChoice,
             volumes: VolumetricFogReachBuilder["volumes"],
         ): number => {
             const key = JSON.stringify({
                 depthMapping: builder.depthMapping,
                 rayDistanceSampling,
                 temporalReprojection,
-                densityShader,
-                densityUniformFloatCount,
-                densitySampleExpression: builder.densitySampleExpression,
-                densityMaskCount: volumes ? volumes.maskCount : 0,
+                densityShader: density.shader,
+                densityUniformFloatCount: density.uniformFloatCount,
+                densitySampleExpression: density.sampleExpression,
                 sunShadowType,
                 selfShadow: builder.selfShadow,
                 farField: builder.farField,
@@ -881,26 +924,14 @@ function reachOnce(
                 clusteredLights: builder.clusteredLights,
                 samples: builder.samples,
             });
-            const hasMediumTerms = builder.mediumTerms.length > 0;
-            const phaseFree =
-                volumes !== null ||
-                builder.clusteredLights !== null ||
-                (builder.selectedLights !== null &&
-                    (builder.selectedLights.length !== 1 ||
-                        builder.selectedLights[0]!.kind !== "directional"))
-                    ? false
-                    : builder.shadowControls || hasMediumTerms
-                      ? true
-                      : temporalReprojection;
             return state.sceneManifest.recordVolumetricFogProgram({
                 key,
                 depthMapping: builder.depthMapping,
                 rayDistanceSampling,
                 temporalReprojection,
-                densityShader,
-                densityUniformFloatCount,
-                densitySampleExpression: builder.densitySampleExpression,
-                densityMaskCount: volumes ? volumes.maskCount : 0,
+                densityShader: density.shader,
+                densityUniformFloatCount: density.uniformFloatCount,
+                densitySampleExpression: density.sampleExpression,
                 sunShadowType,
                 selfShadow: builder.selfShadow,
                 farField: builder.farField,
@@ -911,7 +942,6 @@ function reachOnce(
                 volumes,
                 selectedLights: builder.selectedLights,
                 clusteredLights: builder.clusteredLights,
-                phaseFree,
                 samples: builder.samples,
             });
         };
@@ -925,12 +955,7 @@ function reachOnce(
         const shadowChoices = builder.sunShadowChoices ?? [
             builder.sunShadowType,
         ];
-        const densityChoices = builder.densityChoices ?? [
-            {
-                shader: builder.densityShader,
-                uniformFloatCount: builder.densityUniformFloatCount,
-            },
-        ];
+        const densityChoices = builder.densityChoices ?? [builder.density];
         const isMatrix =
             rayChoices.length > 1 ||
             temporalChoices.length > 1 ||
@@ -941,8 +966,7 @@ function reachOnce(
                 builder.rayDistanceSampling,
                 builder.temporalReprojection,
                 builder.sunShadowType,
-                builder.densityShader,
-                builder.densityUniformFloatCount,
+                builder.density,
                 builder.volumes,
             );
         } else {
@@ -962,8 +986,7 @@ function reachOnce(
                                 ray,
                                 temporal,
                                 shadow,
-                                d.shader,
-                                d.uniformFloatCount,
+                                d,
                                 null,
                             );
                             variants.push({
@@ -979,8 +1002,7 @@ function reachOnce(
                                     ray,
                                     temporal,
                                     shadow,
-                                    null,
-                                    0,
+                                    d,
                                     builder.volumes,
                                 );
                                 variants.push({
@@ -1006,6 +1028,8 @@ function reachOnce(
         !state.features.has("ui:rml")
             ? []
             : [...hostPageMarkup.lines];
+    if (state.features.has("browser:file-system"))
+        hostUiLines.push("bbl::ir::install_directory_picker();");
     if (
         state.facts.realm &&
         state.options.mirrorPublicDir &&
@@ -1074,6 +1098,7 @@ function reachOnce(
         pickInputs: state.pickInputs,
         keyedStores: state.keyedStores,
         shaderViewDerivations: state.shaderViewDerivations,
+        heldViewDefinitions: state.heldViewDefinitions,
         jsRandomReached: state.jsRandomReached,
         adaptations: (ordered) =>
             compileAdaptations(
@@ -1099,7 +1124,6 @@ function reachOnce(
                     canvasReadbackFunctions: new Set(
                         state.bakedReadbacks.producers,
                     ),
-                    options: {},
                     assets: state.assets,
                     sceneManifest: state.sceneManifest,
                     ui: { styles: state.uiStyles },

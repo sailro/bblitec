@@ -1,8 +1,10 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import { LoweringContext } from "./context.js";
 
 import {
     PinnedNumericLowerer,
+    recordLiteralCpp,
     type PinnedBinding,
     type PinnedNumericScope,
 } from "./pinned-numeric-lowerer.js";
@@ -37,7 +39,7 @@ function numericScope(
             ...bindings,
         ]),
         calls: new Map(),
-        vec3Literal: (x, y, z) => `Vec3d{${x}, ${y}, ${z}}`,
+        recordLiteral: recordLiteralCpp,
     };
 }
 
@@ -220,11 +222,8 @@ class GeometryNumericLowerer extends PinnedNumericLowerer {
         statement: ts.Statement,
         indent: string,
     ): string[] {
-        if (
-            ts.isVariableStatement(statement) &&
-            statement.declarationList.declarations.length === 1
-        ) {
-            const declared = statement.declarationList.declarations[0]!;
+        const declared = soleDeclaration(statement);
+        if (declared) {
             const value = declared.initializer
                 ? this.context.unwrapExpression(declared.initializer)
                 : undefined;
@@ -321,13 +320,9 @@ class GeometryNumericLowerer extends PinnedNumericLowerer {
                 );
             }
         }
-        if (
-            ts.isForOfStatement(statement) &&
-            ts.isVariableDeclarationList(statement.initializer) &&
-            statement.initializer.declarations.length === 1
-        ) {
-            const declared = statement.initializer.declarations[0]!;
-            if (ts.isArrayBindingPattern(declared.name)) {
+        if (ts.isForOfStatement(statement)) {
+            const declared = soleDeclaration(statement.initializer);
+            if (declared && ts.isArrayBindingPattern(declared.name)) {
                 const elements = declared.name.elements;
                 if (
                     elements.length !== 2 ||
@@ -601,11 +596,8 @@ function lowerFrustumEdge(context: LoweringContext): string {
     };
     const body: string[] = [];
     for (const statement of declaration.body!.statements) {
-        if (
-            ts.isVariableStatement(statement) &&
-            statement.declarationList.declarations.length === 1
-        ) {
-            const mesh = statement.declarationList.declarations[0]!;
+        const mesh = soleDeclaration(statement);
+        if (mesh) {
             if (ts.isIdentifier(mesh.name) && mesh.name.text === "mesh") {
                 const call = mesh.initializer
                     ? context.unwrapExpression(mesh.initializer)
@@ -799,17 +791,9 @@ export function pinnedGizmoGeometry(
     context: LoweringContext,
     reached: ReachedDisplayGizmos,
 ): string {
-    const carriers = [
+    return [
         ...(reached.light
-            ? [
-                  `struct GizmoHemisphereGeometry {
-    std::string name;
-    bbl::js::F32Array positions;
-    bbl::js::F32Array normals;
-    bbl::js::U32Array indices;
-    bbl::js::F32Array uvs;
-};`,
-              ]
+            ? [lowerHemisphere(context), lowerLineDefinitions(context)]
             : []),
         ...(reached.camera
             ? [
@@ -819,22 +803,11 @@ ${CYLINDER_MEMBERS.map((member) => `    double ${member};`).join("\n")}
     Vec3d scaling{1.0, 1.0, 1.0};
     std::array<double, 4> rotation{0.0, 0.0, 0.0, 1.0};
 };`,
+                  lowerFrustumEdge(context),
+                  lowerFrustum(context),
               ]
             : []),
-    ];
-    if (carriers.length === 0) return "";
-    const bodies = [
-        ...(reached.light
-            ? [lowerHemisphere(context), lowerLineDefinitions(context)]
-            : []),
-        ...(reached.camera
-            ? [lowerFrustumEdge(context), lowerFrustum(context)]
-            : []),
-    ];
-    return `${carriers.join("\n")}
-
-${bodies.join("\n\n")}
-`;
+    ].join("\n\n");
 }
 
 function block(context: LoweringContext, node: ts.Node): ts.Block {

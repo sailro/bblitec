@@ -27,6 +27,16 @@ extern "C" bool SDLCALL SDL_ShowCursor() {
 
 namespace bbl {
 void set_canvas_dataset(Engine&, std::string, std::string) { assert(false); }
+#if BBLITE_HAS_UI
+bool ui_ignores_activation_key(Engine&, const PlatformMouseEvent&, UiActivationKey) {
+    return false;
+}
+UiActivation::UiActivation(Engine& engine, const PlatformMouseEvent&) : engine_(engine) {}
+void UiActivation::finish(bool) {
+    static_cast<void>(engine_);
+    assert(kind_ == UiActivationKind::Inert && !was_checked_ && !trusted_);
+}
+#endif
 } // namespace bbl
 namespace bbl::pal {
 FrameOptions read_frame_options() {
@@ -46,9 +56,7 @@ bool handle_ui_rml_event(int&, SDL_Event&) {
     calls.push_back("ui");
     return !consume_ui;
 }
-void dispatch_surface_camera_pointer(Engine&, const SDL_Event&, int*, int&, int&) {
-    calls.push_back("camera");
-}
+void dispatch_camera_controls(Engine&, const SDL_Event&) { calls.push_back("camera"); }
 struct InputState {
     SDL_Window* window;
     std::uint64_t material_upload_frame = 0;
@@ -95,9 +103,6 @@ struct InputDriver {
     } presentation;
     Scene scene;
     std::vector<std::shared_ptr<Scene>> active_registered_scenes;
-    int camera_value = 0;
-    int* camera = &camera_value;
-    int pointer_state = 0, surface_pointer_state = 0;
     explicit InputDriver(SDL_Window* target) : window(target), state{target} {
         sync_engine_canvas_size(window, engine);
     }
@@ -115,7 +120,6 @@ struct SceneInputDriver {
     };
     std::optional<Frame> frame_;
     explicit SceneInputDriver(SDL_Window* target) : data_(target) {}
-    int* active_camera() { return data_.camera; }
     InputDriver& fixture() { return data_; }
 };
 #include "drivers.hpp"
@@ -209,7 +213,9 @@ template <typename Driver> void exercise(int index) {
     prevent_key = true;
     queue_key(SDL_SCANCODE_F3, true);
     assert(driver.prepare() == FramePreparation::ready);
-    assert(calls == std::vector<std::string>{"key"});
+    // The retained UI alone loses a canceled key.
+    assert(calls ==
+           (scene ? std::vector<std::string>{"key", "camera"} : std::vector<std::string>{"key"}));
     assert(keys.back() == "F3:F3");
     prevent_key = false;
     calls.clear();

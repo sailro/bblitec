@@ -1,14 +1,19 @@
 #pragma once
 
 #include <bblite/features/has_ui.hpp>
+#include <bblite/features/workers.hpp>
 
 #include <bblite/runtime.hpp>
 #include <bblite/js_data.hpp>
 #include <bblite/js_error.hpp>
 #include <bblite/js_json.hpp>
+#if BBLITE_WORKERS
+#include <bblite/pal_event_loop.hpp>
+#endif
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <map>
 #include <mutex>
@@ -28,8 +33,34 @@ namespace bbl {
            ui_element_live(engine, {target.element, target.generation});
 }
 
+/** Runs one listener of a dispatch: under a realm its loop reports what it throws, and runs the
+ * microtasks after it when native code dispatched the event. */
+template <typename Callback, typename Event>
+void run_dom_listener(Callback& callback, const Event& event) {
+#if BBLITE_WORKERS
+    if (auto* loop = pal::EventLoop::current_if_any()) {
+        loop->dispatch_listener([&] { callback(event); });
+        return;
+    }
+#endif
+    callback(event);
+}
+
+/** Dispatches to the element's `type` listeners; the list outlives a listener that grows the
+ * element arena or removes it. */
+inline void dispatch_ui_listeners(const UiElementRecord& record, const std::string& type,
+                                  const PlatformMouseEvent& event) {
+    const auto found = record.event_callbacks.find(type);
+    if (found == record.event_callbacks.end())
+        return;
+    const auto listeners = found->second;
+    listeners->dispatch_with(
+        [](auto& callback, const PlatformMouseEvent& value) { run_dom_listener(callback, value); },
+        event);
+}
+
 /** Target/type/capture identity and phase traversal share the ordinary registry's
- * mutation and once rules. The owning realm supplies callback cleanup/reporting. */
+ * mutation and once rules. */
 template <typename Event> class DomEventListeners {
     struct RestorePassive {
         DomEventState& state;
@@ -63,8 +94,7 @@ public:
             found->second.remove(identity);
     }
 
-    template <typename Invoke>
-    void dispatch(const Event& event, Invoke&& invoke, Engine* owner = nullptr) {
+    void dispatch(const Event& event, Engine* owner = nullptr) {
         if (!event.dom)
             throw std::logic_error("DOM dispatch requires an owned event path.");
         auto& state = *event.dom;
@@ -95,18 +125,16 @@ public:
             const auto found = listeners_.find(key(target, state.type, capture));
             if (found == listeners_.end())
                 return;
-            found->second.dispatch_while([&] { return !state.immediate_propagation_stopped; },
-                                         invoke, event);
+            found->second.dispatch_while(
+                [&] { return !state.immediate_propagation_stopped; },
+                [](Callback& callback, const Event& value) { run_dom_listener(callback, value); },
+                event);
         };
         for (auto item = path.rbegin(); item != path.rend(); ++item)
             deliver(*item, true, *item == state.target ? 2 : 1);
         for (const auto& item : path)
             if (item == state.target || state.bubbles)
                 deliver(item, false, item == state.target ? 2 : 3);
-    }
-
-    void dispatch(const Event& event) {
-        dispatch(event, [](Callback& callback, const Event& value) { callback(value); });
     }
 
     /** The listeners of what always lives; an element's lease traces the element's. */
@@ -297,6 +325,9 @@ struct DomInput final : UiElementListeners {
     std::uint64_t revision = 0;
     std::function<void(const PlatformMouseEvent&)> pointer_sink;
     std::function<void(std::shared_ptr<DomEventBatch>)> batch_sink;
+    /** Where the display is not the script's document: writes an inline style the user's drag of
+     * an element's corner gives to the script's. */
+    std::function<void(UiElementHandle, const char*, const std::string&)> style_sink;
     std::function<DomPointerHit(double, double)> hit_test;
     [[nodiscard]] std::vector<DomEventTarget> hit_path(double x, double y) const {
         return hit_test(x, y).path;
@@ -325,6 +356,13 @@ struct DomInput final : UiElementListeners {
     /** Presses so far: the next contact's `order`. */
     std::uint64_t touch_presses = 0;
     bool native_pointer_default = false;
+    /** When the user last pressed a key or a pointer, where script runs. */
+    std::optional<std::chrono::steady_clock::time_point> activated_at;
+    /** HTML's transient activation, which Chromium keeps for five seconds. */
+    [[nodiscard]] bool user_active() const {
+        return activated_at &&
+               std::chrono::steady_clock::now() - *activated_at < std::chrono::seconds(5);
+    }
     bool canvas_background = true;
     bool pending_resize = false;
     /** The path under an active file drag and the files its drop carries. */
@@ -481,10 +519,6 @@ template <typename... Arguments> bool on_dom_touch(Arguments&&... arguments) {
 template <typename... Arguments> void off_dom_touch(Arguments&&... arguments) {
     DomTouchListeners::off(std::forward<Arguments>(arguments)...);
 }
-inline void set_dom_touch_handler(Engine& engine, DomEventTarget target, std::string type,
-                                  DomTouchListeners::Callback callback) {
-    DomTouchListeners::set_handler(engine, target, std::move(type), std::move(callback));
-}
 
 inline bool on_dom_keyboard(Engine& engine, DomEventTarget target, std::string type,
                             std::size_t identity,
@@ -494,16 +528,6 @@ inline bool on_dom_keyboard(Engine& engine, DomEventTarget target, std::string t
     return listen_dom_keyboard(engine, type)
         .keyboard.add(target, std::move(type), identity, std::move(callback), capture, once,
                       passive, std::move(lease));
-}
-
-/** `target.on<type> = callback`; an empty callback removes the handler. */
-inline void set_dom_keyboard_handler(Engine& engine, DomEventTarget target, std::string type,
-                                     DomEventListeners<PlatformKeyboardEvent>::Callback callback) {
-    if (callback)
-        listen_dom_keyboard(engine, type);
-    else if (!engine.dom_input)
-        return;
-    engine.dom_input->keyboard.set_handler(target, std::move(type), std::move(callback));
 }
 
 inline void off_dom_keyboard(Engine& engine, DomEventTarget target, std::string type,
@@ -545,8 +569,7 @@ inline void off_dom_storage(Engine& engine, DomEventTarget target, std::string t
 
 inline void dispatch_dom_storage(Engine& engine, const PlatformStorageEvent& event) {
     if (engine.dom_input)
-        engine.dom_input->storage.dispatch(
-            event, [](auto& callback, const auto& payload) { callback(payload); }, &engine);
+        engine.dom_input->storage.dispatch(event, &engine);
 }
 
 template <typename Event>
@@ -572,7 +595,6 @@ template <typename Event>
 [[nodiscard]] inline PlatformMouseEvent window_pagehide_event() {
     auto event = dom_event(PlatformMouseEvent{}, "pagehide", {DomEventTarget::window()});
     event.dom->target_override = DomEventTarget::document();
-    event.dom->persisted = false;
     event.dom->composed = false;
     return event;
 }
@@ -585,19 +607,12 @@ template <typename Event>
     return event;
 }
 
-/** HTML unloads a document with beforeunload, then pagehide; `invoke` runs each listener. */
-template <typename Invoke> void dispatch_page_lifecycle(Engine& engine, Invoke&& invoke) {
+/** HTML unloads a document with beforeunload, then pagehide. */
+inline void dispatch_page_lifecycle(Engine& engine) {
     if (!engine.dom_input)
         return;
     for (const auto& event : {window_beforeunload_event(), window_pagehide_event()})
-        engine.dom_input->pointer.dispatch(event, invoke, &engine);
-}
-
-template <typename Event> [[nodiscard]] js::Nullable<bool> dom_event_persisted(const Event& event) {
-    const auto persisted = dom_event_state(event).persisted;
-    if (!persisted.has_value())
-        return std::nullopt;
-    return *persisted;
+        engine.dom_input->pointer.dispatch(event, &engine);
 }
 
 inline void dispatch_dom_pointer(Engine& engine, const PlatformMouseEvent& event) {
@@ -606,8 +621,61 @@ inline void dispatch_dom_pointer(Engine& engine, const PlatformMouseEvent& event
     if (engine.dom_input->pointer_sink)
         engine.dom_input->pointer_sink(event);
     else
-        engine.dom_input->pointer.dispatch(
-            event, [](auto& callback, const auto& payload) { callback(payload); }, &engine);
+        engine.dom_input->pointer.dispatch(event, &engine);
+}
+
+/** The key that clicks the focused element. */
+enum class UiActivationKey { None, Enter, Space };
+
+#if BBLITE_HAS_UI
+/** What a click does by default at the element that acts on it. */
+enum class UiActivationKind { Inert, Checkbox, Radio, Color, Link, File, Label, Summary };
+
+struct UiActivationTarget {
+    UiActivationKind kind = UiActivationKind::Inert;
+    UiElementHandle element{};
+};
+
+/** The element clicked, or where the click bubbles the nearest one around it, that acts on it; an
+ * inert one stops the search, as a button in a label does. */
+UiActivationTarget ui_activation_target(Engine& engine, const PlatformMouseEvent& click);
+
+/** Whether what a click would activate ignores the key that makes it: Enter leaves a checkbox and
+ * a radio alone, and Space a link and a checked radio. */
+bool ui_ignores_activation_key(Engine& engine, const PlatformMouseEvent& click,
+                               UiActivationKey key);
+
+/** HTML's activation behavior around the dispatch of a click: chosen before its listeners run, a
+ * checkbox and a radio already show them their new state, and `finish` acts, or takes that state
+ * back when a listener canceled the click. */
+class UiActivation {
+public:
+    UiActivation(Engine& engine, const PlatformMouseEvent& click);
+    void finish(bool canceled);
+
+private:
+    Engine& engine_;
+    UiActivationKind kind_ = UiActivationKind::Inert;
+    /** The element that acts, and the radio its group had checked. */
+    UiElementRef target_, previous_;
+    /** The element clicked. */
+    UiElementHandle origin_{};
+    bool was_checked_ = false;
+    /** Whether the user made the click, and so the one a label passes on. */
+    bool trusted_ = false;
+};
+#endif
+
+/** Dispatches a click where script runs: its listeners, then what it activates. */
+inline void dispatch_dom_click(Engine& engine, const PlatformMouseEvent& event) {
+#if BBLITE_HAS_UI
+    UiActivation activation(engine, event);
+#endif
+    if (engine.dom_input)
+        engine.dom_input->pointer.dispatch(event, &engine);
+#if BBLITE_HAS_UI
+    activation.finish(event.is_default_prevented());
+#endif
 }
 
 /** Trusted pointer input records its pointer before listeners run: the mouse's
@@ -686,6 +754,8 @@ public:
         /** The Touch.identifier whose tap this event belongs to: skipped once a listener
          * canceled that touch's touchstart or touchend. */
         std::optional<double> tap{};
+        /** The key whose press makes this click: what it activates may ignore that key. */
+        UiActivationKey key = UiActivationKey::None;
     };
     std::vector<Entry> events;
     bool default_prevented = false;
@@ -706,70 +776,81 @@ public:
         released_pointers.insert(released_pointers.end(), other.released_pointers.begin(),
                                  other.released_pointers.end());
     }
-    template <typename Invoke> void dispatch(Engine& engine, Invoke&& invoke) {
+    void dispatch(Engine& engine) {
         struct Complete {
             DomEventBatch& batch;
-            ~Complete() { batch.completed.store(true, std::memory_order_release); }
+            ~Complete() { batch.complete(); }
         } complete{*this};
+        auto& input = dom_input(engine);
         for (auto& entry : events) {
-            if (entry.tap && engine.dom_input &&
-                engine.dom_input->canceled_taps.contains(*entry.tap)) {
+            if (entry.tap && input.canceled_taps.contains(*entry.tap)) {
                 tap_withheld = true;
                 continue;
             }
+#if BBLITE_HAS_UI
+            if (entry.key != UiActivationKey::None &&
+                ui_ignores_activation_key(engine, std::get<PlatformMouseEvent>(entry.payload),
+                                          entry.key))
+                continue;
+#endif
             std::visit(
                 [&](auto& event) {
-                    if (engine.dom_input) {
-                        const ProgramEventState program_state(event.dom);
-                        using PayloadType = std::decay_t<decltype(event)>;
-                        if constexpr (std::is_same_v<PayloadType, PlatformMouseEvent>) {
-                            const auto& type = event.dom->type;
-                            auto& suppressed = engine.dom_input->suppress_compatibility_mouse;
-                            if (primary_touch && suppressed.contains(event.pointer_id))
-                                default_prevented = true;
-                            if (suppressed.contains(event.pointer_id) &&
-                                (type == "mousedown" || type == "mouseup" || type == "mousemove"))
-                                return;
-                            Dispatched dispatched{engine.dom_input->pointer_captures, event};
-                            dom_pointer_dispatching(*dispatched.captures, event);
-                            engine.dom_input->pointer.dispatch(event, invoke, &engine);
-                            if (type == "pointerdown" && event.default_prevented)
-                                suppressed.insert(event.pointer_id);
-                        } else if constexpr (std::is_same_v<PayloadType, PlatformTransitionEvent>)
-                            engine.dom_input->transition.dispatch(event, invoke, &engine);
-                        else if constexpr (std::is_same_v<PayloadType, PlatformDragEvent>) {
-                            engine.dom_input->drag.dispatch(event, invoke, &engine);
-                            if (event.acceptance)
-                                event.acceptance->store(event.default_prevented,
-                                                        std::memory_order_release);
-                        } else if constexpr (std::is_same_v<PayloadType, PlatformGamepadEvent>)
-                            engine.dom_input->gamepad.dispatch(event, invoke, &engine);
-                        else if constexpr (std::is_same_v<PayloadType, PlatformTouchEvent>) {
-                            engine.dom_input->touch.dispatch(event, invoke, &engine);
-                            event.lists = {};
-                            const auto& type = event.dom->type;
-                            if (event.default_prevented &&
-                                (type == "touchstart" || type == "touchend"))
-                                for (const auto& point : event.changed_touches)
-                                    engine.dom_input->canceled_taps.insert(point.identifier);
-                        } else
-                            engine.dom_input->keyboard.dispatch(event, invoke, &engine);
-                    }
+                    dispatch_entry(engine, input, event);
                     if (entry.controls_default && event.default_prevented)
                         default_prevented = true;
                 },
                 entry.payload);
         }
-        if (engine.dom_input)
-            for (const auto id : released_pointers) {
-                engine.dom_input->suppress_compatibility_mouse.erase(id);
-                engine.dom_input->canceled_taps.erase(dom_touch_identifier(id));
-            }
+        for (const auto id : released_pointers) {
+            input.suppress_compatibility_mouse.erase(id);
+            input.canceled_taps.erase(dom_touch_identifier(id));
+        }
     }
-    void dispatch(Engine& engine) {
-        dispatch(engine, [](auto& callback, const auto& event) { callback(event); });
-    }
+    void complete() { completed.store(true, std::memory_order_release); }
     [[nodiscard]] bool ready() const { return completed.load(std::memory_order_acquire); }
+
+private:
+    template <typename Event> void dispatch_entry(Engine& engine, DomInput& input, Event& event) {
+        const ProgramEventState program_state(event.dom);
+        const auto& type = event.dom->type;
+        if constexpr (std::is_same_v<Event, PlatformMouseEvent>) {
+            auto& suppressed = input.suppress_compatibility_mouse;
+            if (primary_touch && suppressed.contains(event.pointer_id))
+                default_prevented = true;
+            if (suppressed.contains(event.pointer_id) &&
+                (type == "mousedown" || type == "mouseup" || type == "mousemove"))
+                return;
+            if (type == "mousedown" || type == "click" ||
+                (type == "pointerup" && event.pointer_type != "mouse"))
+                input.activated_at = std::chrono::steady_clock::now();
+            Dispatched dispatched{input.pointer_captures, event};
+            dom_pointer_dispatching(*dispatched.captures, event);
+            if (type == "click")
+                dispatch_dom_click(engine, event);
+            else
+                input.pointer.dispatch(event, &engine);
+            if (type == "pointerdown" && event.default_prevented)
+                suppressed.insert(event.pointer_id);
+        } else if constexpr (std::is_same_v<Event, PlatformTransitionEvent>)
+            input.transition.dispatch(event, &engine);
+        else if constexpr (std::is_same_v<Event, PlatformDragEvent>) {
+            input.drag.dispatch(event, &engine);
+            if (event.acceptance)
+                event.acceptance->store(event.default_prevented, std::memory_order_release);
+        } else if constexpr (std::is_same_v<Event, PlatformGamepadEvent>)
+            input.gamepad.dispatch(event, &engine);
+        else if constexpr (std::is_same_v<Event, PlatformTouchEvent>) {
+            input.touch.dispatch(event, &engine);
+            event.lists = {};
+            if (event.default_prevented && (type == "touchstart" || type == "touchend"))
+                for (const auto& point : event.changed_touches)
+                    input.canceled_taps.insert(point.identifier);
+        } else {
+            if (type == "keydown" && event.key != "Escape")
+                input.activated_at = std::chrono::steady_clock::now();
+            input.keyboard.dispatch(event, &engine);
+        }
+    }
 };
 
 inline void dispatch_dom_batch(Engine& engine, const std::shared_ptr<DomEventBatch>& batch) {
@@ -815,45 +896,6 @@ template <> struct JsonNativeBox<DomEventTargetValue> final : JsonNativeObject {
     return JsonValue::from_native(value);
 }
 } // namespace js
-
-inline Engine& dom_window_owner(DomEventTargetValue value) {
-    auto& engine = dom_target_owner(value);
-    if (value.target.kind != DomEventTargetKind::Window)
-        throw std::runtime_error("This property requires a Window target.");
-    return engine;
-}
-
-template <typename Storage> Storage& dom_window_property(DomEventTargetValue value) {
-    static const int key = 0;
-    auto& storage = dom_window_owner(value).dom_targets.properties[&key];
-    if (!storage)
-        storage = std::make_shared<Storage>();
-    return *static_cast<Storage*>(storage.get());
-}
-
-inline js::Nullable<DomEventTargetValue> dom_owner_document(DomEventTargetValue value) {
-    auto& engine = dom_target_owner(value);
-    if (value.target.kind == DomEventTargetKind::Window)
-        throw std::runtime_error("ownerDocument requires a Node target.");
-    if (value.target.kind == DomEventTargetKind::Document)
-        return {};
-    return dom_target_value(engine, DomEventTarget::document());
-}
-
-inline Engine& dom_document_owner(DomEventTargetValue value) {
-    auto& engine = dom_target_owner(value);
-    if (value.target.kind != DomEventTargetKind::Document)
-        throw std::runtime_error("This property requires a Document target.");
-    return engine;
-}
-
-inline DomEventTargetValue dom_document_window(DomEventTargetValue value) {
-    return dom_target_value(dom_document_owner(value), DomEventTarget::window());
-}
-
-inline DomEventTargetValue dom_window_document(DomEventTargetValue value) {
-    return dom_target_value(dom_window_owner(value), DomEventTarget::document());
-}
 
 /** Event.composedPath(): the dispatch path while listeners run, else empty. */
 template <typename Event>
@@ -936,20 +978,6 @@ inline bool dom_target_is_content_editable(DomEventTargetValue value) {
     return ui_is_content_editable(dom_target_owner(value), dom_target_element(value));
 }
 
-/**
- * `Node.isConnected`: the Document is; an element is when its tree reaches the document; the
- * page's own canvas, retained by no element, is. The Window is no Node.
- */
-inline bool dom_target_is_connected(DomEventTargetValue value) {
-    if (value.target.kind == DomEventTargetKind::Window)
-        return false;
-    if (value.target.kind == DomEventTargetKind::Document)
-        return true;
-    const auto element = dom_target_retained_element(value);
-    return element.value == invalid_handle ? value.target.kind == DomEventTargetKind::Canvas
-                                           : ui_is_connected(dom_target_owner(value), element);
-}
-
 /** `instanceof Node`: the Document, the canvas and retained elements and text, not the Window. */
 inline bool dom_target_is_node(DomEventTargetValue value) {
     if (value.target.kind != DomEventTargetKind::Element)
@@ -961,13 +989,6 @@ inline bool dom_target_is_node(const js::Nullable<DomEventTargetValue>& value) {
     return value.has_value() && dom_target_is_node(*value);
 }
 
-/** `ancestor.contains(target)`: Document, Window and other documents' nodes are never contained. */
-inline bool dom_target_within(Engine& engine, UiElementHandle ancestor,
-                              const js::Nullable<DomEventTargetValue>& value) {
-    if (!value.has_value() || value->engine != &engine)
-        return false;
-    return ui_contains(engine, ancestor, dom_target_retained_element(*value));
-}
 #endif
 
 inline std::vector<DomEventTarget> dom_ui_path(const Engine& engine, UiElementHandle target) {

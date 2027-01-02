@@ -161,6 +161,8 @@ export type ObserveAction =
     | { up: true }
     | { drag: [number, number, number, number]; steps?: number }
     | { wheel: number }
+    /** A key by its `KeyboardEvent.key` name. */
+    | { press: string }
     | { resize: [number, number] }
     | { fill: { selector: string; text: string } }
     | { style: string }
@@ -639,6 +641,7 @@ const ACTION_KEYS = [
     "drag",
     "steps",
     "wheel",
+    "press",
     "resize",
     "fill",
     "style",
@@ -679,6 +682,8 @@ function readAction(value: unknown, location: string): ObserveAction {
         if (wheel === undefined) fail(location, "'wheel' must be a number");
         return { wheel };
     }
+    if ("press" in value)
+        return { press: requiredString(value, "press", location) };
     if ("resize" in value)
         return { resize: pair(value.resize, location, "resize") };
     if ("fill" in value) {

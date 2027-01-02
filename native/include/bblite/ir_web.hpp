@@ -124,21 +124,24 @@ inline const Class data_view_class{
      {"byteOffset", &detail::data_view_byte_offset, nullptr},
      {"buffer", &detail::data_view_buffer, nullptr}},
     &detail::construct_data_view,
-    {}};
+    {},
+    {"getBigInt64", "getBigUint64", "getFloat16", "setBigInt64", "setBigUint64", "setFloat16"}};
 
 inline const Class text_decoder_class{"TextDecoder",
                                       nullptr,
                                       {{"decode", &detail::text_decoder_decode_method}},
                                       {},
                                       &detail::construct_text_decoder,
-                                      {}};
+                                      {},
+                                      {"encoding", "fatal", "ignoreBOM"}};
 
 inline const Class text_encoder_class{"TextEncoder",
                                       nullptr,
                                       {{"encode", &detail::text_encoder_encode_method}},
                                       {},
                                       &detail::construct_text_encoder,
-                                      {}};
+                                      {},
+                                      {"encoding", "encodeInto"}};
 
 /** DOMRectReadOnly.prototype: the origin, the size and the edges read, and `toJSON`. */
 inline const Class dom_rect_read_only_class{
@@ -201,7 +204,8 @@ inline const Class form_data_class{"FormData",
                                     {"delete", &detail::form_data_delete_method}},
                                    {},
                                    &detail::construct_form_data,
-                                   {}};
+                                   {},
+                                   {"entries", "forEach", "keys", "values"}};
 
 /** AbortSignal.prototype: its state read, and `throwIfAborted`. */
 inline const Class abort_signal_class{
@@ -211,7 +215,8 @@ inline const Class abort_signal_class{
     {{"aborted", &detail::abort_signal_aborted, nullptr},
      {"reason", &detail::abort_signal_reason, nullptr}},
     nullptr,
-    {}};
+    {},
+    {"addEventListener", "removeEventListener", "dispatchEvent", "onabort"}};
 
 /** AbortController.prototype: its signal, and `abort`. */
 inline const Class abort_controller_class{"AbortController",
@@ -265,6 +270,11 @@ inline const Class abort_controller_class{"AbortController",
     return detail::make_builtin(dom_rect_class, HostObject(DomRectState{x, y, width, height}));
 }
 
+/** The DOMRect of an element's laid-out border box (`UiClientRect`). */
+template <typename Box> [[nodiscard]] Value dom_rect_of_box(const Box& box) {
+    return make_dom_rect(box.left, box.top, box.bounding_width, box.bounding_height);
+}
+
 /** `new DOMRect(x, y, width, height)`: each ToNumber, an omitted one 0. */
 [[nodiscard]] inline Value dom_rect_of(const Value& x, const Value& y, const Value& width,
                                        const Value& height) {
@@ -285,12 +295,14 @@ inline const Class abort_controller_class{"AbortController",
     if (start)
         bytes.require_attached();
     if (!start || *start > bytes.byte_length())
-        throw js::NamedError("RangeError", "Start offset is outside the bounds of the buffer");
+        js::throw_view_start(js::to_integer_or_infinity(offset));
     std::size_t size = bytes.byte_length() - *start;
     if (length) {
         const auto view = js::to_index(*length);
         if (!view || *view > size)
-            throw js::NamedError("RangeError", "Invalid DataView length");
+            throw js::NamedError("RangeError",
+                                 "Invalid DataView length " +
+                                     js::number_to_string(js::to_integer_or_infinity(*length)));
         size = *view;
     }
     return js::DataView(bytes, *start, size);
@@ -645,6 +657,27 @@ namespace detail {
 }
 } // namespace detail
 
+namespace detail {
+/** An `abort` listener of the program: called with the event its signal fires. */
+struct AbortListener {
+    Value function;
+    Value signal;
+
+    void operator()() const {
+        const EventDispatchScope scope;
+        static const Shape& shape = event_shape({"type", "target"});
+        const auto& held = host_of<js::AbortSignal>(signal, "AbortSignal");
+        static_cast<void>(call(
+            function, Value(),
+            Args{event_object(shape, held.abort_event(), Value(std::string("abort")), signal)}));
+    }
+    void gc_trace(const js::TraceVisitor& visitor) const {
+        visitor(function);
+        visitor(signal);
+    }
+};
+} // namespace detail
+
 /**
  * `signal.addEventListener(type, listener, options)`: an "abort" listener,
  * called once the signal aborts; a listener of another type, an event no
@@ -657,7 +690,9 @@ inline Value abort_signal_add_listener(const Value& signal, const Value& type,
     if (to_string(type) != "abort")
         return Value();
     const auto [once, capture] = detail::listener_once_capture(options);
-    held.add_abort_listener(listener_identity(listener), void_callback(listener), once, capture);
+    held.add_abort_listener(listener_identity(listener),
+                            js::Callback<void()>(detail::AbortListener{listener, signal}), once,
+                            capture);
     return Value();
 }
 
@@ -714,8 +749,8 @@ inline Value subtle_digest(const Value& algorithm, const Value& data) {
             c = static_cast<char>(c - 'a' + 'A');
     }
     if (upper != "SHA-256") {
-        throw js::NamedError("NotSupportedError",
-                             "subtle.digest only supports SHA-256 natively, got " + name);
+        throw js::make_dom_exception("subtle.digest only supports SHA-256 natively, got " + name,
+                                     "NotSupportedError");
     }
     const std::uint8_t* ptr = nullptr;
     std::size_t len = 0;

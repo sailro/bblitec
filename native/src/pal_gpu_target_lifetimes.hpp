@@ -7,6 +7,9 @@
 #include <bblite/features/task_disposal.hpp>
 #include <bblite/features/render_task_transmission.hpp>
 #include <bblite/runtime.hpp>
+
+#include "pal_frame_task_targets.hpp"
+
 #include <cstddef>
 #include <stdexcept>
 #include <string>
@@ -122,7 +125,7 @@ inline const RenderTargetRecord& resolve_render_target(const Engine& engine,
 #if BBLITE_RENDER_TARGET_DISPOSAL
     if (handle.value < engine.render_targets.size()) {
         const RenderTargetRecord& slot = engine.render_targets[handle.value];
-        if (slot.retired || slot.generation != handle.generation)
+        if (!render_target_allocated(slot) || slot.generation != handle.generation)
             refuse_disposed_render_target(user);
     }
 #endif
@@ -174,172 +177,73 @@ Texture task_grab_depth_source(const Engine& engine, const FrameTaskRecord& reco
 }
 #endif
 
-/**
- * The textures a task's own record reads (`sampled`), and the depth a
- * render task attaches (`attached`), each as the reference it names.
- */
-template <class Sampled, class Attached>
-void visit_task_textures(const FrameTaskRecord& task, Sampled&& sampled, Attached&& attached) {
-    const auto passes = [&](const PostProcessTaskOptions& options) {
-        for (const PostProcessPassOptions& pass : options.passes) {
-            sampled(pass.source);
-            for (const RenderTextureRef& extra : pass.extra_textures)
-                sampled(extra);
-        }
-    };
-    switch (task.kind) {
-    case FrameTaskKind::render:
-        attached(task.render.depth);
-#if BBLITE_RENDER_TASK_TRANSMISSION
-        if (task.transmission && task.transmission->grab_depth.value_or(false) &&
-            transmission_uses_geometry_depth(task))
-            sampled(task.render.depth);
-#endif
-        return;
-    case FrameTaskKind::copy:
-        sampled(task.copy.source);
-        return;
-    case FrameTaskKind::post_process:
-    case FrameTaskKind::screen_space:
-        passes(task.post_process);
-        return;
-    case FrameTaskKind::ssao:
-        sampled(task.ssao.depth);
-        if (task.ssao.normal)
-            sampled(*task.ssao.normal);
-        if (task.ssao.velocity)
-            sampled(*task.ssao.velocity);
-        return;
-    case FrameTaskKind::depth_pyramid:
-        sampled(task.depth_pyramid.source);
-        return;
-    case FrameTaskKind::ssr:
-        sampled(task.ssr.source_texture);
-        sampled(task.ssr.normal_texture);
-        sampled(task.ssr.reflectivity_texture);
-        return;
-    case FrameTaskKind::ssr_composite:
-        sampled(task.ssr_composite.color_texture);
-        sampled(task.ssr_composite.specular_texture);
-        return;
-    case FrameTaskKind::geometry:
-    case FrameTaskKind::effect:
-    case FrameTaskKind::depth_resolve:
-    case FrameTaskKind::generate_mipmaps:
-    case FrameTaskKind::msaa_resolve:
-    case FrameTaskKind::volumetric_fog_dust:
-    case FrameTaskKind::linear_after_opaque:
-    case FrameTaskKind::linear_transparent:
-    case FrameTaskKind::linear_image_processing:
-    case FrameTaskKind::compute:
-        return;
-    }
-}
-
-#if BBLITE_RENDER_TARGET_DISPOSAL
-namespace detail {
-/** Each render target an executed task's own record names, before the frame encodes it. */
-template <class Visit> void visit_task_targets(const FrameTaskRecord& task, Visit&& visit) {
-    const auto texture = [&visit](const RenderTextureRef& reference) {
-        if (reference.source == RenderTextureSource::render_target)
-            visit(reference.target);
-    };
-    visit_task_textures(task, texture, texture);
-    const auto passes = [&](const PostProcessTaskOptions& options) {
-        for (const PostProcessPassOptions& pass : options.passes) {
-            visit(pass.target);
-            visit(pass.output_target);
-        }
-        visit(options.output_target);
-    };
-    switch (task.kind) {
-    case FrameTaskKind::render:
-        visit(task.render.target);
-        visit(task.render.resolve_target);
-        return;
-    case FrameTaskKind::geometry:
-        visit(task.geometry.target);
-        return;
-    case FrameTaskKind::copy:
-        visit(task.copy.target);
-        visit(task.copy.resolve_target);
-        return;
-    case FrameTaskKind::post_process:
-        passes(task.post_process);
-        return;
-    case FrameTaskKind::screen_space:
-        for (const RenderTargetHandle target :
-             {task.screen_space.source, task.screen_space.depth, task.screen_space.target})
-            visit(target);
-        for (const RenderTargetHandle target : task.screen_space.intermediates)
-            visit(target);
-        for (const RenderTargetHandle target :
-             {task.screen_space.stable, task.screen_space.history, task.screen_space.output_target})
-            visit(target);
-        passes(task.post_process);
-        return;
-    case FrameTaskKind::effect:
-        visit(task.effect.target);
-        return;
-    case FrameTaskKind::depth_resolve:
-        visit(task.depth_resolve.source);
-        visit(task.depth_resolve.target);
-        return;
-    case FrameTaskKind::ssr:
-        visit(task.ssr.output_target);
-        return;
-    case FrameTaskKind::ssr_composite:
-        visit(task.ssr_composite.output_target);
-        return;
-    case FrameTaskKind::generate_mipmaps:
-        visit(task.generate_mipmaps.target);
-        return;
-    case FrameTaskKind::depth_pyramid:
-    case FrameTaskKind::ssao:
-    case FrameTaskKind::msaa_resolve:
-    case FrameTaskKind::volumetric_fog_dust:
-    case FrameTaskKind::linear_after_opaque:
-    case FrameTaskKind::linear_transparent:
-    case FrameTaskKind::linear_image_processing:
-    case FrameTaskKind::compute:
-        return;
-    }
-}
-} // namespace detail
-#endif
-
 #if BBLITE_RENDER_TARGET_DISPOSAL || BBLITE_LIVE_TASK_ADD
-/**
- * Every registered scene's and frame-graph context's executed tasks, before
- * a frame encodes any: each is recorded and not disposed (the generated
- * `require_executable_task`) and names only live targets.
- */
-inline void require_executable_frame_tasks(const Engine& engine) {
-    const auto require = [&engine](TaskHandle handle) {
+/** Every registered scene's and frame-graph context's executed tasks. */
+template <class Visit> void visit_executed_frame_tasks(const Engine& engine, Visit&& visit) {
+    const auto each = [&](TaskHandle handle) {
         const FrameTaskRecord* task = handle_find(engine.frame_tasks, handle);
-        if (!task || !frame_task_executes(*task))
-            return;
-#if BBLITE_TASK_DISPOSAL || BBLITE_LIVE_TASK_ADD
-        require_executable_task(*task);
-#endif
-#if BBLITE_RENDER_TARGET_DISPOSAL
-        // The encoding resolves each through the same lookup; this refuses
-        // before the frame encodes anything.
-        detail::visit_task_targets(
-            *task, [&engine, user = task_target_user(*task)](RenderTargetHandle target) {
-                if (target.value != invalid_handle && target.value < engine.render_targets.size())
-                    resolve_render_target(engine, target, user);
-            });
-#endif
+        if (task && frame_task_executes(*task))
+            visit(*task);
     };
     for (const auto& scene : engine.scenes())
         if (scene)
             for (const TaskHandle task : scene->frame_passes())
-                require(task);
+                each(task);
     for (const FrameGraphContext* graph : engine.frame_graph_contexts())
         if (graph)
             for (const TaskHandle task : graph->tasks)
-                require(task);
+                each(task);
+}
+
+/**
+ * The executed tasks before a frame encodes any: each is recorded and not
+ * disposed (the generated `require_executable_task`) and names only live
+ * targets, a released one it writes being live again. Whether a target came
+ * back, which the frame then allocates.
+ */
+[[nodiscard]] inline bool prepare_executed_frame_tasks(const Engine& engine) {
+    bool revived = false;
+#if BBLITE_RENDER_TARGET_DISPOSAL
+    visit_executed_frame_tasks(engine, [&](const FrameTaskRecord& task) {
+#if BBLITE_TASK_DISPOSAL
+        if (task.disposed)
+            return;
+#endif
+        visit_task_targets(
+            task, [](RenderTargetHandle) {},
+            [&](RenderTargetHandle target) {
+                const RenderTargetRecord* record = handle_find(engine.render_targets, target);
+                if (!record || record->retired || !record->released)
+                    return;
+                record->released = false;
+                revived = true;
+            });
+    });
+#endif
+    visit_executed_frame_tasks(engine, [&](const FrameTaskRecord& task) {
+#if BBLITE_TASK_DISPOSAL || BBLITE_LIVE_TASK_ADD
+        require_executable_task(task);
+#endif
+#if BBLITE_RENDER_TARGET_DISPOSAL
+        // The encoding resolves each through the same lookup; this refuses
+        // before the frame encodes anything.
+        const auto live = [&engine, user = task_target_user(task)](RenderTargetHandle target) {
+            if (target.value != invalid_handle && target.value < engine.render_targets.size())
+                resolve_render_target(engine, target, user);
+        };
+        // The SSR tasks refuse a released input themselves, as the pin's do.
+        const bool checks_inputs =
+            task.kind == FrameTaskKind::ssr || task.kind == FrameTaskKind::ssr_composite;
+        visit_task_targets(
+            task,
+            [&](RenderTargetHandle target) {
+                if (!checks_inputs)
+                    live(target);
+            },
+            live);
+#endif
+    });
+    return revived;
 }
 #endif
 

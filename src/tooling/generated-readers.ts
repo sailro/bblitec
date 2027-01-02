@@ -10,6 +10,7 @@ import { isRecord, isString } from "../json-fields.js";
  */
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import type { Feature } from "../compiler/types.js";
 import {
     binaryCarriesStamp,
     comparePayload,
@@ -67,6 +68,31 @@ export function readCompiledSceneManifest(
         adaptations,
         ...(value.canvasReadyGate ? { canvasReadyGate: true } : {}),
     };
+}
+
+/** The features a generated tree reaches; a tree not generated yet reaches none. */
+function compiledSceneFeatures(outputDirectory: string): readonly string[] {
+    return existsSync(resolve(outputDirectory, "manifest.json"))
+        ? readCompiledSceneManifest(outputDirectory).features
+        : [];
+}
+
+/** Whether a generated tree reaches `feature`. */
+export function compiledSceneReaches(
+    outputDirectory: string,
+    feature: Feature,
+): boolean {
+    return compiledSceneFeatures(outputDirectory).includes(feature);
+}
+
+/** The prebuilt native libraries a generated tree links, for the preflight. */
+export function compiledSceneLibraries(outputDirectory: string): {
+    labSound: boolean;
+    rmlUi: boolean;
+} {
+    const features = compiledSceneFeatures(outputDirectory);
+    const reaches = (feature: Feature): boolean => features.includes(feature);
+    return { labSound: reaches("audio:engine"), rmlUi: reaches("ui:rml") };
 }
 
 /** Where each asset of the generated tree came from (a URL or a corpus path), as packages credit them. */

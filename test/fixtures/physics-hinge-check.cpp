@@ -1,14 +1,9 @@
 #include <bblite/runtime.hpp>
 #include "pal_physics_bullet.cpp"
 #include "physics.cpp"
+#include "physics-no-geometry.hpp"
 #include <cassert>
 #include <iostream>
-
-namespace bbl::upstream {
-std::array<float, 16> mesh_local_matrix(const MeshRecord&) { std::abort(); }
-std::array<float, 16> mesh_world_matrix(const Engine&, const MeshRecord&) { std::abort(); }
-std::array<float, 16> transform_node_world(const Engine&, TransformNodeHandle) { std::abort(); }
-} // namespace bbl::upstream
 
 int main() {
     using namespace bbl;
@@ -36,6 +31,17 @@ int main() {
     source_a.handle = a;
     u::PhysicsBody source_b;
     source_b.handle = b;
+    // The anchors the pin hands Havok: the pivot, and the hinge's axis and reference.
+    const auto check_anchor = [](const btTransform& frame, const p::PhysicsConstraintAnchor& pin) {
+        const auto near_pin = [](const btVector3& actual, const std::array<double, 3>& expected) {
+            for (int index = 0; index < 3; ++index)
+                assert(std::abs(actual[index] - expected[static_cast<std::size_t>(index)]) < 1e-6);
+        };
+        near_pin(frame.getOrigin(), pin.pivot);
+        near_pin(frame.getBasis().getColumn(2), pin.axis);
+        near_pin(frame.getBasis().getColumn(0), pin.perpendicular);
+    };
+#include "constraint-anchor-cases.inc"
     const auto temporary =
         u::create_physics_constraint(source_handle, source_a, source_b, hinge_type);
     const auto retained_alias = temporary;
@@ -97,13 +103,15 @@ int main() {
     p::physics_world_add_body(other_world, a, false);
     p::physics_world_add_body(other_world, b, false);
     const p::PhysicsConstraintAnchor anchor{{0, 0, 0}, {0, 0, 1}, {0, 1, 0}};
-    const auto filtered = p::physics_world_create_hinge(other_world, a, b, anchor, anchor, false);
+    const auto hinge = u::physics_constraint_axes(hinge_type, {}, {});
+    const auto filtered =
+        p::physics_world_create_constraint(other_world, a, b, anchor, anchor, hinge, false);
     p::physics_world_step(other_world, 1.0 / 60);
     assert(!a.ownership->body->checkCollideWith(b.ownership->body.get()));
     assert(!other_world.ownership->hinges.front().joint->isEnabled());
     p::physics_constraint_release(filtered);
     assert(a.ownership->body->checkCollideWith(b.ownership->body.get()));
-    p::physics_world_create_hinge(other_world, a, b, anchor, anchor, true);
+    p::physics_world_create_constraint(other_world, a, b, anchor, anchor, hinge, true);
     p::physics_world_step(other_world, 1.0 / 60);
     assert(a.ownership->body->checkCollideWith(b.ownership->body.get()));
     assert(other_world.ownership->world->getNumConstraints() == 1);
@@ -117,7 +125,7 @@ int main() {
     assert(!other_world.ownership->hinges.front().joint->isEnabled());
     bool same_body_refused = false;
     try {
-        p::physics_world_create_hinge(other_world, a, a, anchor, anchor, false);
+        p::physics_world_create_constraint(other_world, a, a, anchor, anchor, hinge, false);
     } catch (const std::runtime_error&) {
         same_body_refused = true;
     }
@@ -125,7 +133,7 @@ int main() {
     const auto different_world = p::physics_world_create();
     bool foreign_body_refused = false;
     try {
-        p::physics_world_create_hinge(different_world, a, b, anchor, anchor, false);
+        p::physics_world_create_constraint(different_world, a, b, anchor, anchor, hinge, false);
     } catch (const std::runtime_error&) {
         foreign_body_refused = true;
     }

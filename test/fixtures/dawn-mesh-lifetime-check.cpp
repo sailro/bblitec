@@ -1,7 +1,5 @@
 #define BBLITE_GPU_INSTANCE_COLORS 0
 #define BBLITE_SHADOW_RECEIVERS 0
-#define BBLITE_SOLID_SKYBOX 0
-#define BBLITE_IMAGE_SKYBOX 0
 #define BBLITE_LOCAL_CUBEMAP 0
 #define BBLITE_GPU_DEFORMATION 0
 #define BBLITE_GPU_MORPH_STORAGE 0
@@ -16,13 +14,6 @@
 // state below carries the background arms and none of the optional
 // deformation, instancing, shadow-receiver or local-cubemap members.
 #define BBLITE_PINNED_BACKGROUNDS 1
-#define BBLITE_GPU_MORPH_STORAGE 0
-#define BBLITE_VAT 0
-#define BBLITE_GPU_DEFORMATION 0
-#define BBLITE_GPU_INSTANCING 0
-#define BBLITE_GPU_INSTANCE_COLORS 0
-#define BBLITE_SHADOW_RECEIVERS 0
-#define BBLITE_LOCAL_CUBEMAP 0
 #define BBLITE_RECT_AREA_LIGHTS 0
 #define BBLITE_RECT_AREA_EMISSION 0
 #include "pal_dawn_resources.hpp"
@@ -120,6 +111,10 @@ struct DawnSharedShaderGeometry {
     DawnBuffer vertex_buffer, index_buffer;
     std::size_t users = 0;
 };
+struct DawnGeometryTask {
+    DawnBuffer pinned_geometry_params, pinned_scene_uniforms;
+    DawnBindGroup pinned_frame_group;
+};
 #include "records.hpp"
 #include "release-helpers.hpp"
 void release_dawn_mip_generator(int) {}
@@ -141,41 +136,35 @@ struct DawnState {
     struct Pipeline {
         WGPURenderPipeline pipeline = nullptr;
     };
-    std::map<std::tuple<bool, std::uint32_t, WGPUTextureFormat>, WGPURenderPipeline>
-        depth_only_pipelines;
     std::map<int, WGPURenderPipeline> blit_pipelines;
     std::map<int, Pipeline> pipelines;
     WGPURenderPipeline depth_copy_pipeline = nullptr, image_processing_pipeline = nullptr,
                        image_processing_single_pipeline = nullptr,
                        transmission_grab_pipeline = nullptr;
-    WGPUShaderModule depth_copy_module = nullptr, depth_only_module = nullptr,
-                     blit_fragment_module = nullptr, blit_vertex_module = nullptr,
+    WGPUShaderModule blit_fragment_module = nullptr, blit_vertex_module = nullptr,
                      image_processing_module = nullptr, image_processing_single_module = nullptr,
-                     transmission_grab_module = nullptr, pbr_module = nullptr,
-                     vertex_module = nullptr;
-    WGPUBindGroup image_processing_group = nullptr, pinned_geometry_frame_group = nullptr,
-                  pinned_frame_group = nullptr;
-    WGPUBuffer image_processing_params = nullptr, pinned_geometry_scene_uniforms = nullptr,
-               pinned_lights_uniforms = nullptr, pinned_scene_uniforms = nullptr,
-               view_projection = nullptr;
-    WGPUTextureView transmission_color_view = nullptr, brdf_view = nullptr,
-                    environment_cube_view = nullptr, normal_flat_view = nullptr,
+                     pbr_module = nullptr, vertex_module = nullptr;
+    WGPUBindGroup image_processing_group = nullptr, pinned_frame_group = nullptr;
+    WGPUBuffer image_processing_params = nullptr, pinned_lights_uniforms = nullptr,
+               pinned_scene_uniforms = nullptr, view_projection = nullptr;
+    WGPUTextureView transmission_color_view = nullptr, normal_flat_view = nullptr,
                     black_cube_view = nullptr, black_view = nullptr, white_view = nullptr,
                     depth_view = nullptr, depth_only_view = nullptr, msaa_color_view = nullptr;
-    WGPUTexture transmission_color = nullptr, brdf_texture = nullptr, environment_cube = nullptr,
-                normal_flat_texture = nullptr, black_cube = nullptr, black_texture = nullptr,
-                white_texture = nullptr, depth = nullptr, msaa_color = nullptr;
+    WGPUTexture transmission_color = nullptr, normal_flat_texture = nullptr, black_cube = nullptr,
+                black_texture = nullptr, white_texture = nullptr, depth = nullptr,
+                msaa_color = nullptr;
     WGPUSampler transmission_sampler = nullptr, transmission_grab_sampler = nullptr,
                 nearest_sampler = nullptr, ground_sampler = nullptr, clamp_sampler = nullptr,
                 default_sampler = nullptr;
     std::vector<std::pair<TextureSamplerState, WGPUSampler>> render_texture_samplers;
-    // The background arms own their resources; teardown clears them first.
-    std::vector<int> background_arms;
+    // The scenes' environments own their resources; teardown clears them first.
+    std::vector<int> environments;
     struct OverlayFrame {
         WGPUBindGroup frame_group = nullptr;
         WGPUBuffer lights_uniforms = nullptr, scene_uniforms = nullptr;
     };
     std::vector<OverlayFrame> overlay_frames;
+    std::vector<DawnGeometryTask> geometry_tasks;
     std::map<std::uint32_t, std::map<DawnVariantPipelineKey, WGPURenderPipeline>>
         pinned_variant_pipelines, standard_variant_pipelines, node_variant_pipelines;
     std::vector<WGPUShaderModule> pinned_fragment_modules, pinned_vertex_modules,
@@ -203,13 +192,25 @@ int main() {
             const auto pipeline_layout = state.layouts.pipeline(
                 state.device, {DawnLayoutFamily::diagnostic}, [&] { return std::vector{layout}; });
             state.pipelines[0].pipeline = make<WGPURenderPipeline>({pipeline_layout});
+            for (int i = 0; i < 2; ++i) {
+                DawnGeometryTask& task = state.geometry_tasks.emplace_back();
+                task.pinned_geometry_params = make<WGPUBuffer>();
+                task.pinned_scene_uniforms = make<WGPUBuffer>();
+                task.pinned_frame_group = make<WGPUBindGroup>(
+                    {task.pinned_scene_uniforms.get(), task.pinned_geometry_params.get(), layout});
+            }
+            auto& textures = *state.shared_composed_material_textures.emplace_back(
+                std::make_unique<DawnSharedComposedMaterialTextures>());
             const auto texture = make<WGPUTexture>();
             const auto view = make<WGPUTextureView>({texture});
+            textures.textures[0] = texture;
+            textures.views[0] = view;
+            textures.samplers[0] = make<WGPUSampler>();
             try {
                 DawnMesh mesh(state);
-                mesh.owned_textures[0] = texture;
-                mesh.owned_views[0] = view;
-                mesh.samplers[0] = make<WGPUSampler>();
+                mesh.shared_composed_textures = &textures;
+                ++textures.users;
+                mesh.samplers[0] = textures.samplers[0].get();
                 mesh.samplers[1] = state.default_sampler;
                 mesh.vertices = make<WGPUBuffer>();
                 mesh.indices = make<WGPUBuffer>();
@@ -232,6 +233,7 @@ int main() {
                 assert(fail_construction);
             }
             if (fail_construction) {
+                state.prune_shared_composed_material_textures();
                 assert(!texture->alive && !view->alive);
             }
             assert(state.default_sampler->alive);

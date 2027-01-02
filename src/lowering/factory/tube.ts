@@ -25,6 +25,7 @@ import {
     lowerPinnedFunction,
     type PinnedFunctionParameter,
 } from "../pinned-function-lowerer.js";
+import { pinnedVec3Calls, pinnedVec3Include } from "../pinned-vec3.js";
 import {
     absentBinding,
     type PinnedBinding,
@@ -88,10 +89,6 @@ export class TubeLowerer {
     >([
         ...(
             [
-                ["lengthVec3", "tube_length"],
-                ["subtractVec3", "tube_sub"],
-                ["crossVec3", "tube_cross"],
-                ["normalizeVec3", "tube_normalize"],
                 ["rodrigues", "tube_rodrigues"],
                 ["withinEpsilon", "tube_within_epsilon"],
                 ["getFirstNonNullVector", "tube_first_non_null"],
@@ -102,6 +99,12 @@ export class TubeLowerer {
                 pinned,
                 (args) => `${cpp}(${args.join(", ")})`,
             ],
+        ),
+        ...pinnedVec3Calls(
+            "lengthVec3",
+            "subtractVec3",
+            "crossVec3",
+            "normalizeVec3",
         ),
         ["vec3", (args) => recordLiteralCpp("vec3", args)],
     ]);
@@ -161,83 +164,24 @@ export class TubeLowerer {
         };
     }
 
-    /**
-     * The five pinned vector helpers the sweep and the Frenet chain call,
-     * each translated whole from its own declaration: the three `Vec3`
-     * arithmetic modules, the object normalization (whose degenerate arm
-     * answers zero below `1e-10`), and the tube's own Rodrigues rotation.
-     */
-    private lowerVectorHelpers(): string {
-        const lengthModule = "src/math/length-vec3.ts";
-        const subModule = "src/math/subtract-vec3.ts";
-        const crossModule = "src/math/cross-vec3.ts";
-        const normalizeModule = "src/math/normalize-vec3.ts";
-        return [
-            lowerPinnedFunction(
-                this.context,
-                lengthModule,
-                "lengthVec3",
-                [vec3Parameter("v")],
-                {
-                    cppName: "tube_length",
-                    returns: "double",
-                    calls: this.vectorCalls,
-                    memberBindings: vec3Members("v"),
-                },
-            ),
-            lowerPinnedFunction(
-                this.context,
-                subModule,
-                "subtractVec3",
-                [vec3Parameter("a"), vec3Parameter("b")],
-                {
-                    cppName: "tube_sub",
-                    returns: this.returnsVec3(subModule, "subtractVec3"),
-                    calls: this.vectorCalls,
-                    memberBindings: vec3Members("a", "b"),
-                },
-            ),
-            lowerPinnedFunction(
-                this.context,
-                crossModule,
-                "crossVec3",
-                [vec3Parameter("a"), vec3Parameter("b")],
-                {
-                    cppName: "tube_cross",
-                    returns: this.returnsVec3(crossModule, "crossVec3"),
-                    calls: this.vectorCalls,
-                    memberBindings: vec3Members("a", "b"),
-                },
-            ),
-            lowerPinnedFunction(
-                this.context,
-                normalizeModule,
-                "normalizeVec3",
-                [vec3Parameter("v")],
-                {
-                    cppName: "tube_normalize",
-                    returns: this.returnsVec3(normalizeModule, "normalizeVec3"),
-                    calls: this.vectorCalls,
-                    memberBindings: vec3Members("v"),
-                },
-            ),
-            lowerPinnedFunction(
-                this.context,
-                TUBE_MODULE,
-                "rodrigues",
-                [
-                    vec3Parameter("v"),
-                    vec3Parameter("k"),
-                    { pinned: "angle", kind: "number", cpp: "angle" },
-                ],
-                {
-                    cppName: "tube_rodrigues",
-                    returns: this.returnsVec3(TUBE_MODULE, "rodrigues"),
-                    calls: this.vectorCalls,
-                    memberBindings: vec3Members("v", "k"),
-                },
-            ),
-        ].join("\n\n");
+    /** The Rodrigues rotation `modulePath` declares for its own sweep. */
+    private lowerRodrigues(modulePath: string, cppName: string): string {
+        return lowerPinnedFunction(
+            this.context,
+            modulePath,
+            "rodrigues",
+            [
+                vec3Parameter("v"),
+                vec3Parameter("k"),
+                { pinned: "angle", kind: "number", cpp: "angle" },
+            ],
+            {
+                cppName,
+                returns: this.returnsVec3(modulePath, "rodrigues"),
+                calls: this.vectorCalls,
+                memberBindings: vec3Members("v", "k"),
+            },
+        );
     }
 
     /**
@@ -259,16 +203,7 @@ export class TubeLowerer {
             ],
             {
                 cppName: "tube_within_epsilon",
-                returns: {
-                    type: "bool",
-                    value: (lowerer, expression) =>
-                        expression
-                            ? lowerer.expression(expression)
-                            : this.context.contractError(
-                                  this.context.sourceFile(PATH_MODULE),
-                                  "Expected withinEpsilon to return a test.",
-                              ),
-                },
+                returns: "bool",
                 calls: this.vectorCalls,
             },
         );
@@ -346,7 +281,6 @@ export class TubeLowerer {
             ]),
             callShapes: this.vectorShapes,
             recordLiteral: this.vec3Literal,
-            vec3Literal: (x, y, z) => recordLiteralCpp("vec3", [x, y, z]),
 
             returnValue: (expression, lowerer) => {
                 const returned = expression
@@ -420,13 +354,6 @@ ${nonNull("getLastNonNullVector", "tube_last_non_null")}
 
 ${normalVector}
 
-struct TubePath3D {
-    std::vector<Vec3d> tangents;
-    std::vector<Vec3d> normals;
-    std::vector<Vec3d> binormals;
-    std::vector<double> distances;
-};
-
 // ${this.context.provenance(PATH_MODULE, "computePath3D")}
 TubePath3D tube_compute_path(const std::vector<Vec3d>& curve) {
 ${body}
@@ -498,7 +425,6 @@ ${body}
                 ]),
                 callShapes: this.vectorShapes,
                 recordLiteral: this.vec3Literal,
-                vec3Literal: (x, y, z) => recordLiteralCpp("vec3", [x, y, z]),
 
                 returnValue: (expression, lowerer) => {
                     const call = expression
@@ -738,26 +664,6 @@ ${body}
         );
     }
 
-    /** create-extrude.ts declares its own `rodrigues`, which its sweep calls. */
-    private lowerExtrudeRodrigues(): string {
-        return lowerPinnedFunction(
-            this.context,
-            EXTRUDE_MODULE,
-            "rodrigues",
-            [
-                vec3Parameter("v"),
-                vec3Parameter("k"),
-                { pinned: "angle", kind: "number", cpp: "angle" },
-            ],
-            {
-                cppName: "extrude_rodrigues",
-                returns: this.returnsVec3(EXTRUDE_MODULE, "rodrigues"),
-                calls: this.vectorCalls,
-                memberBindings: vec3Members("v", "k"),
-            },
-        );
-    }
-
     private lowerExtrudeData(): string {
         return this.lowerSweep(
             EXTRUDE_MODULE,
@@ -795,7 +701,8 @@ ${body}
             )}
 #include <bblite/js_data.hpp>
 #include <bblite/runtime.hpp>
-
+#include <bblite/units/mesh_tube.hpp>
+${pinnedVec3Include}
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -805,12 +712,12 @@ ${body}
 namespace bbl {
 namespace {
 
-${this.lowerVectorHelpers()}
+${this.lowerRodrigues(TUBE_MODULE, "tube_rodrigues")}
 
 ${this.lowerPathFrames()}
 
 ${this.lowerTubeData()}
-${extrudeShapes ? `\n${this.lowerExtrudeRodrigues()}\n\n${this.lowerExtrudeData()}\n` : ""}
+${extrudeShapes ? `\n${this.lowerRodrigues(EXTRUDE_MODULE, "extrude_rodrigues")}\n\n${this.lowerExtrudeData()}\n` : ""}
 } // namespace
 
 MeshHandle create_tube(

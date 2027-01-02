@@ -11,6 +11,7 @@ import {
     propertyPath,
     sameSource,
     sameSyntax,
+    syntaxDigest,
     soleBindingName,
     variableKind,
 } from "../compiler/syntax.js";
@@ -31,13 +32,20 @@ import {
     doubleLiteral as cppDoubleLiteral,
     floatLiteral as cppFloatLiteral,
 } from "../cpp-literals.js";
-import { sourceLocation } from "../source-location.js";
+import { contractError } from "../source-location.js";
 import { pinnedProvenanceLead } from "../pinned-provenance.js";
 import { foldNumericBinary, foldNumericUnary } from "./pinned-operators.js";
 
 export interface LoweredSource {
     header: string;
     source: string;
+    modulePath: string;
+    symbolName: string;
+    /** Every pinned symbol the source cites, when it holds more than one. */
+    cited?: readonly PinnedSymbol[];
+}
+
+export interface PinnedSymbol {
     modulePath: string;
     symbolName: string;
 }
@@ -71,12 +79,6 @@ export function statementKind(statement: ts.Statement): string {
 // Each is a pure function of the pinned tree, so a lowerer that holds only a
 // `ts.SourceFile` (the glTF leaves, the numeric translator) reads through the
 // same code the context's methods do rather than through a copy of it.
-
-/** The refusal every contract states: the pinned location, then the message. */
-export function contractError(node: ts.Node, message: string): never {
-    const { file, line, character } = sourceLocation(node);
-    throw new Error(`${file.fileName}:${line}:${character}: ${message}`);
-}
 
 export function hasNode(
     root: ts.Node,
@@ -118,6 +120,15 @@ export function unwrapExpression(expression: ts.Expression): ts.Expression {
     return unwrapSyntaxWrappers(expression);
 }
 
+/** A `const`, or with `frozen` a `let` too: the bindings a pinned module constant reads. */
+function admitsModuleConstant(
+    variable: ts.Node,
+    frozen: boolean | undefined,
+): boolean {
+    const kind = variableKind(variable);
+    return kind === "const" || (frozen === true && kind === "let");
+}
+
 /**
  * The initializer of a module-scope `const` a pinned module declares.
  *
@@ -133,15 +144,6 @@ export function unwrapExpression(expression: ts.Expression): ts.Expression {
  * initial value: a binding the pin mutates at run time (`MAX_LIGHTS`, which
  * `setMaxLights` grows) that this port freezes and refuses the mutation of.
  */
-/** A `const`, or with `frozen` a `let` too: the bindings a pinned module constant reads. */
-function admitsModuleConstant(
-    variable: ts.Node,
-    frozen: boolean | undefined,
-): boolean {
-    const kind = variableKind(variable);
-    return kind === "const" || (frozen === true && kind === "let");
-}
-
 function moduleScopeConstant(
     file: ts.SourceFile,
     name: string,
@@ -454,11 +456,32 @@ export class LoweringContext {
         };
     }
 
+    private readonly citations = new Set<Map<string, PinnedSymbol>>();
+
+    /** `lower`'s result, with the pinned symbols its provenance comments cite. */
+    public citing<Result>(lower: () => Result): {
+        result: Result;
+        cited: PinnedSymbol[];
+    } {
+        const cited = new Map<string, PinnedSymbol>();
+        this.citations.add(cited);
+        try {
+            return { result: lower(), cited: [...cited.values()] };
+        } finally {
+            this.citations.delete(cited);
+        }
+    }
+
     public provenance(
         modulePath: string,
         symbolName: string,
         extra?: string,
     ): string {
+        for (const cited of this.citations)
+            cited.set(`${modulePath}#${symbolName}`, {
+                modulePath,
+                symbolName,
+            });
         const base =
             `${pinnedProvenanceLead}${this.store.pin.package}@${this.store.pin.version} ` +
             `(${this.store.pin.sourceVersion}) ${modulePath}#${symbolName}`;
@@ -685,6 +708,46 @@ export class LoweringContext {
             symbolName,
         );
         this.assertStatementShapes(file, [declaration], source, label);
+    }
+
+    /**
+     * A native seam's contract over pinned syntax it transcribes without
+     * restating it: `nodes` keep the digest recorded when the seam was read
+     * (`pinned-contract-digests.ts`), or generation refuses at `owner`,
+     * naming the digest to record once the seam is re-read.
+     */
+    public assertPinnedDigest(
+        owner: ts.Node,
+        nodes: readonly ts.Node[],
+        expected: string,
+        label: string,
+    ): void {
+        const actual = syntaxDigest(nodes);
+        if (actual !== expected)
+            this.contractError(
+                owner,
+                `${label} statements changed; the native seam must be re-read against the pin (its digest is now ${actual}).`,
+            );
+    }
+
+    /** {@link assertPinnedDigest} over whole functions, by `module#symbol`. */
+    public assertPinnedFunctionDigests(
+        digests: Readonly<Record<string, string>>,
+        label: string,
+    ): void {
+        for (const [key, expected] of Object.entries(digests)) {
+            const [modulePath, symbolName] = key.split("#");
+            const { declaration } = this.functionDeclaration(
+                modulePath!,
+                symbolName!,
+            );
+            this.assertPinnedDigest(
+                declaration,
+                [declaration],
+                expected,
+                `${key} ${label}`,
+            );
+        }
     }
 
     /** The top-level class a pinned module declares under a name. */
@@ -1721,6 +1784,38 @@ export class LoweringContext {
         return this.stringValue(initializer, file);
     }
 
+    /** The number an object literal states for a property, as a double literal. */
+    public doubleProperty(
+        object: ts.ObjectLiteralExpression,
+        name: string,
+    ): string {
+        return this.doubleLiteral(
+            this.numericValue(
+                this.propertyInitializer(object, name),
+                object.getSourceFile(),
+            ),
+        );
+    }
+
+    /** The only assignment `root` makes to a member `<object>.<member>`. */
+    public soleMemberAssignment(
+        root: ts.Node,
+        member: string,
+        message: string,
+    ): ts.BinaryExpression {
+        const assignments = this.findNodes(
+            root,
+            (node): node is ts.BinaryExpression =>
+                ts.isBinaryExpression(node) &&
+                node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                ts.isPropertyAccessExpression(node.left) &&
+                node.left.name.text === member,
+        );
+        return assignments.length === 1
+            ? assignments[0]!
+            : this.contractError(root, message);
+    }
+
     public moduleScopeConstant(
         file: ts.SourceFile,
         name: string,
@@ -1729,8 +1824,8 @@ export class LoweringContext {
     }
 
     /**
-     * The initializer of a named property, wherever in a module it is
-     * written.
+     * The initializer of a named property, wherever in a module, or a
+     * function of one, it is written.
      *
      * `moduleScopeConstant` reaches a top-level `const`; this reaches a
      * property of an object literal nested anywhere inside one — the shape
@@ -1740,7 +1835,7 @@ export class LoweringContext {
      * a silent choice here.
      */
     public namedPropertyInitializer(
-        file: ts.SourceFile,
+        scope: ts.Node,
         name: string,
     ): ts.Expression | undefined {
         let found: ts.Expression | undefined;
@@ -1756,7 +1851,7 @@ export class LoweringContext {
             }
             ts.forEachChild(node, visit);
         };
-        visit(file);
+        visit(scope);
         return found;
     }
 
@@ -1898,6 +1993,10 @@ export class LoweringContext {
 
     public cppColor3(values: [number, number, number]): string {
         return `Color3{${values.map((value) => this.floatLiteral(value)).join(", ")}}`;
+    }
+
+    public cppColor3d(values: [number, number, number]): string {
+        return `Color3d{${values.map((value) => this.doubleLiteral(value)).join(", ")}}`;
     }
 
     public unwrapExpression(expression: ts.Expression): ts.Expression {

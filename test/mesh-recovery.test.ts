@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import test from "node:test";
 import { LoweringContext } from "../src/lowering/context.js";
 import { lowerRetainedMeshRecovery } from "../src/lowering/mesh-recovery.js";
+import { pinnedMorphWeightsHeader } from "../src/lowering/pinned-morph-weights.js";
 import { FactoryLowerer } from "../src/lowering/factory-lowerer.js";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
 import {
@@ -168,9 +169,17 @@ test("retained mesh recovery matches pinned uploads, clone ownership and unchang
     const factories = new FactoryLowerer(context).lowerMeshFactories([
         "mesh:from-data",
         "mesh:update-attributes",
+        "mesh:update-geometry",
+        "mesh:resize-geometry",
+        "mesh:render-bundle-invalidation",
     ]).source;
     const directory = resolve("artifacts/mesh-recovery-check");
-    mkdirSync(directory, { recursive: true });
+    const upstream = resolve(directory, "bblite/upstream");
+    mkdirSync(upstream, { recursive: true });
+    writeFileSync(
+        resolve(upstream, "pinned_morph_weights.hpp"),
+        pinnedMorphWeightsHeader(context),
+    );
     writeFileSync(
         resolve(directory, "expected.json"),
         JSON.stringify(expected),
@@ -188,6 +197,8 @@ test("retained mesh recovery matches pinned uploads, clone ownership and unchang
 ${factories}
 namespace bbl {
 ${lowerRetainedMeshRecovery(context)}
+// scene_core.cpp marks the world; no world is read here.
+void mark_mesh_dirty(Engine&, MeshHandle) {}
 }
 int main() {
     using namespace bbl;
@@ -255,6 +266,13 @@ int main() {
     const auto uncaptured = create_retained_mesh_from_data(engine, "uncaptured", positions, normals, indices, uvs, uvs2, tangents, colors);
     // createMeshFromData retains its optional streams itself, captured or not.
     assert(handle_at(engine.meshes, uncaptured).cpu_streams->uvs2 && handle_at(engine.meshes, uncaptured).cpu_streams->colors);
+    // _cpuGpuIndices comes from the capture, or from replaced geometry.
+    const auto resized = create_retained_mesh_from_data(engine, "resized", positions, normals, indices, uvs, uvs2, tangents, colors);
+    const auto retains = [&](MeshHandle handle) { return handle_at(engine.meshes, handle).retains_u32_gpu_indices; };
+    assert(retains(mesh) && !retains(uncaptured) && !retains(resized));
+    update_mesh_geometry(engine, uncaptured, positions, normals, indices, uvs, uvs2, tangents, colors);
+    resize_mesh_geometry(engine, resized, {0,0,0,1,0,0,0,1,0}, {0,1,0,0,1,0,0,1,0}, {0,2,1}, {0,0,1,0,0,1}, {0,0,1,0,0,1}, {1,0,0,1,1,0,0,1,1,0,0,1}, {1,1,1,1,1,1,1,1,1,1,1,1});
+    assert(retains(uncaptured) && retains(resized));
     update_mesh_positions(engine, mesh, {8,8,8}, 0, 1, 0);
     recover_retained_meshes(engine);
     verifyMetadata(engine.geometries.at(handle_at(engine.meshes, mesh).geometry), oldVersion + 3);
@@ -268,6 +286,7 @@ int main() {
     );
     runNativeFixtureCompiler(native, [
         "/O2",
+        `/I${directory}`,
         `/Fo:${directory}/`,
         `/Fe:${executable}`,
         file,

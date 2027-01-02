@@ -56,18 +56,9 @@ function options(pure: boolean): UpstreamEmitOptions {
         animationPointer: false,
         animationPointerMaterials: false,
         transmission: false,
-        selectedMaterialVariant: "",
         standardLightLists: false,
-        imageBasedLighting: false,
         gpuInstancing: false,
-        gpuInstanceColors: false,
         punctualLights: false,
-        clearcoat: false,
-        sheen: false,
-        iridescence: false,
-        specularGlossiness: false,
-        dispersion: false,
-        occlusionUv2: false,
     };
 }
 

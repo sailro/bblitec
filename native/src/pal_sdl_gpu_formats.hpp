@@ -87,6 +87,22 @@ inline SDL_GPUBlendFactor gpu_blend_factor(BlendFactor factor) {
     return SDL_GPU_BLENDFACTOR_ONE;
 }
 
+inline SDL_GPUBlendOp gpu_blend_operation(BlendOperation operation) {
+    switch (operation) {
+    case BlendOperation::add:
+        return SDL_GPU_BLENDOP_ADD;
+    case BlendOperation::subtract:
+        return SDL_GPU_BLENDOP_SUBTRACT;
+    case BlendOperation::reverse_subtract:
+        return SDL_GPU_BLENDOP_REVERSE_SUBTRACT;
+    case BlendOperation::min:
+        return SDL_GPU_BLENDOP_MIN;
+    case BlendOperation::max:
+        return SDL_GPU_BLENDOP_MAX;
+    }
+    return SDL_GPU_BLENDOP_ADD;
+}
+
 #if BBLITE_HAS_SPRITES
 inline SDL_GPUBlendFactor sprite_blend_factor(SpriteBlendFactor factor) {
     switch (factor) {

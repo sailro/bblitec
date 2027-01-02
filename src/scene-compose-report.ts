@@ -86,8 +86,8 @@ function sceneHasGltfMaterials(outputDirectory: string): boolean {
 const normalize = (text: string): string => text.replace(/\s+/g, " ").trim();
 
 /**
- * The scene-shaped half of the composer's input, as candidates rather than a
- * derivation.
+ * Every arm a scene could have composed its materials under: the scene-shaped
+ * half of the composer's input, as candidates rather than a derivation.
  *
  * The light mode and the tone mapping are properties of the *scene*, not of
  * its asset, and guessing them from the asset is wrong in both directions:
@@ -102,9 +102,6 @@ const normalize = (text: string): string => text.replace(/\s+/g, " ").trim();
  * generation composes its variant table from. Sweeping a different set than the
  * one emitted would make a byte-identical match here prove nothing about the
  * shaders in the generated tree.
- */
-/**
- * Every arm a scene could have composed its materials under.
  *
  * Three of the four axes are the request's own lists; the environment is a
  * boolean the *scene* settles, and this tool reads only the asset -- so it

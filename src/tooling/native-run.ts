@@ -20,10 +20,12 @@ import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { compiledBuildDirectory } from "../build-options.js";
 import {
+    binaryCarriesStamp,
     comparePayload,
     computeBuildStamp,
     deployedPayloads,
 } from "../build-stamp.js";
+import { compiledBackend, type NativeBackend } from "./backends.js";
 
 /**
  * Runs `body` with one environment variable set (or, for `undefined`,
@@ -79,6 +81,46 @@ export function defaultExecutable(buildDirectory: string): string {
     );
 }
 
+/** The trees of one scene a measurement chooses its build among. */
+export interface NativeScene {
+    /** The generated tree. */
+    output: string;
+    /** The build of both backends; one backend's own build is a sibling. */
+    buildDirectory: string;
+}
+
+/**
+ * The build a command measuring `backends` runs. One backend has two
+ * candidates, its own build and the build of both: the one built from the
+ * generated tree as it stands, its own first. Measuring both compares the
+ * two renderers of one executable. A command that names no backend takes
+ * the build `BBLITE_BACKEND` selects.
+ */
+export function measuredBuildDirectory(
+    scene: NativeScene,
+    backends?: readonly NativeBackend[],
+): string {
+    if (backends === undefined)
+        return compiledBuildDirectory(scene.buildDirectory);
+    const both = compiledBuildDirectory(scene.buildDirectory, "BOTH");
+    const [backend, second] = backends;
+    if (backend === undefined || second !== undefined) return both;
+    const own = compiledBuildDirectory(
+        scene.buildDirectory,
+        compiledBackend(backend),
+    );
+    const built = [own, both].filter((directory) =>
+        existsSync(defaultExecutable(directory)),
+    );
+    if (built.length < 2) return built[0] ?? own;
+    const { stamp } = computeBuildStamp(scene.output);
+    return (
+        built.find((directory) =>
+            binaryCarriesStamp(defaultExecutable(directory), stamp),
+        ) ?? own
+    );
+}
+
 /**
  * The native executable a measured run spawns: an explicit `--exe` wins,
  * the ambient `BBLITE_NATIVE_EXE` override is the fallback, then the
@@ -87,12 +129,13 @@ export function defaultExecutable(buildDirectory: string): string {
  */
 export function resolveNativeExecutable(
     explicit: string | undefined,
-    buildDirectory: string,
+    scene: NativeScene,
+    backends?: readonly NativeBackend[],
 ): string {
     return resolve(
         explicit ??
             process.env.BBLITE_NATIVE_EXE ??
-            defaultExecutable(compiledBuildDirectory(buildDirectory)),
+            defaultExecutable(measuredBuildDirectory(scene, backends)),
     );
 }
 
@@ -175,8 +218,24 @@ interface NativeSpawnOptions {
 }
 
 /**
+ * What the D3D12 debug layer reported in a log: each distinct message, its
+ * addresses masked, with how many times it came.
+ */
+function gpuDebugMessages(log: string): Map<string, number> {
+    const messages = new Map<string, number>();
+    const pattern =
+        /D3D12 (?:ERROR|WARNING): [^]*?\[\w+ (?:CORRUPTION|ERROR|WARNING) #\d+\]/g;
+    for (const [message] of log.matchAll(pattern)) {
+        const masked = message.replace(/0x[0-9a-f]+/gi, "0x…");
+        messages.set(masked, (messages.get(masked) ?? 0) + 1);
+    }
+    return messages;
+}
+
+/**
  * The one measured-run spawn: npm_* environment hygiene, the synchronous
- * child, and the exit contract.
+ * child, and the exit contract. A run under `--gpu-debug` also fails on
+ * what the debug layer reports.
  */
 export function spawnNativeMeasured(
     executable: string,
@@ -196,16 +255,26 @@ export function spawnNativeMeasured(
         if (dropVariables.includes(name)) continue;
         inherited[name] = value;
     }
+    const environment = { ...inherited, ...overrides };
+    const gpuDebug = environment.BBLITE_GPU_DEBUG === "1";
     const result = spawnSync(resolve(executable), [...arguments_], {
-        // A report that parses the renderer's frame lines takes stderr
-        // back; every other measured run streams it to the terminal.
-        stdio: captureStderr ? ["ignore", "ignore", "pipe"] : "inherit",
+        // A report that parses the renderer's frame lines and a debug-layer
+        // run take stderr back; every other measured run streams it to the
+        // terminal.
+        stdio: captureStderr
+            ? ["ignore", "ignore", "pipe"]
+            : gpuDebug
+              ? ["inherit", "inherit", "pipe"]
+              : "inherit",
         windowsHide: true,
         encoding: "utf8",
         maxBuffer: 64 * 1024 * 1024,
         timeout: timeoutMs,
-        env: { ...inherited, ...overrides },
+        env: environment,
     });
+    if (gpuDebug && !captureStderr && result.stderr) {
+        process.stderr.write(result.stderr);
+    }
     const tail =
         captureStderr && result.stderr ? `\n${result.stderr.slice(-2000)}` : "";
     if (result.error) {
@@ -222,6 +291,17 @@ export function spawnNativeMeasured(
         throw new Error(
             `Native renderer exited with status ${result.status}.${tail}`,
         );
+    }
+    if (gpuDebug) {
+        const messages = gpuDebugMessages(result.stderr);
+        if (messages.size > 0) {
+            throw new Error(
+                `The D3D12 debug layer reported ${messages.size} distinct message(s):\n` +
+                    [...messages]
+                        .map(([message, count]) => `${count} x ${message}`)
+                        .join("\n"),
+            );
+        }
     }
     return captureStderr ? result.stderr : "";
 }

@@ -167,19 +167,10 @@ test("transcribes MorphTargetsBlock storage bindings structurally", async () => 
         animationPointer: false,
         animationPointerMaterials: false,
         transmission: false,
-        selectedMaterialVariant: "",
         standardLightLists: false,
-        imageBasedLighting: false,
         gpuInstancing: false,
-        gpuInstanceColors: false,
         punctualLights: false,
-        clearcoat: false,
-        sheen: false,
         nodeVariants: [variant],
-        iridescence: false,
-        specularGlossiness: false,
-        dispersion: false,
-        occlusionUv2: false,
     };
     try {
         emitUpstreamGenerated(
@@ -294,26 +285,30 @@ test("both node backends apply alpha-combine blending without depth writes", () 
     // pin compiles that view at alpha mode 0 whatever the graph declares, so
     // it is one more reason a node draw is opaque, not a second predicate.
     const sdl = sceneBackendSource("sdl");
+    const transparent = /traits\.transparent && !composed\.opaque_view;/;
     assert.match(
-        sdl,
-        /traits\.transparent && !shadow_pass && !caster && !geometry_view;/,
+        readFileSync("native/src/pal_gpu_materials.hpp", "utf8"),
+        /composed\.opaque_view = shadow_pass \|\| caster_kind != NodeCasterKind::none \|\| geometry_view;/,
     );
+    assert.match(sdl, /set_node_variant_outputs\(/);
+    assert.match(sdl, transparent);
     assert.match(
         sdl,
         /color_target\.blend_state = blend_state_from\(transparent_blend\);/,
     );
     assert.match(
         sdl,
-        /info\.depth_stencil_state\.enable_depth_write = !transparent;/,
+        /enable_depth_write =\s*\(composed\.no_color_output \|\| !transparent\) &&/,
     );
 
     const dawn = sceneBackendSource("dawn");
+    assert.match(dawn, /set_node_variant_outputs\(/);
+    assert.match(dawn, transparent);
+    assert.match(dawn, /blend = blend_state_from\(transparent_blend\);/);
     assert.match(
         dawn,
-        /traits\.transparent && !shadow_pass && !caster && !geometry_view;/,
+        /!composed\.no_color_output && transparent \? WGPUOptionalBool_False/,
     );
-    assert.match(dawn, /blend = blend_state_from\(transparent_blend\);/);
-    assert.match(dawn, /depth_stencil\.depthWriteEnabled = transparent/);
 });
 
 test("emits the variant table and the pin's own mesh block", async () => {

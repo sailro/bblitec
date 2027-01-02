@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { soleDeclaration } from "../compiler/syntax.js";
 import { LoweringContext } from "./context.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import type { PinnedBinding } from "./pinned-numeric-lowerer.js";
@@ -29,33 +30,29 @@ export function lowerBabylonMaterialProperties(
             ).length > 0,
     );
     const loop = loops[0];
+    const declared = loop && soleDeclaration(loop.initializer);
     if (
+        !declared ||
         loops.length !== 1 ||
         !loop ||
         !ts.isBlock(loop.statement) ||
-        !ts.isVariableDeclarationList(loop.initializer) ||
-        loop.initializer.declarations.length !== 1 ||
-        !ts.isIdentifier(loop.initializer.declarations[0]!.name)
+        !ts.isIdentifier(declared.name)
     ) {
         context.contractError(
             declaration,
             "Expected one Babylon material construction loop.",
         );
     }
-    const row = loop.initializer.declarations[0]!.name.text;
+    const row = declared.name.text;
     const statements = loop.statement.statements;
     const first = statements[0];
-    if (
-        !first ||
-        !ts.isVariableStatement(first) ||
-        first.declarationList.declarations.length !== 1
-    ) {
+    const created = soleDeclaration(first);
+    if (!created) {
         context.contractError(
             loop,
             "Expected the material factory before its property assignments.",
         );
     }
-    const created = first.declarationList.declarations[0]!;
     if (
         !ts.isIdentifier(created.name) ||
         !created.initializer ||
@@ -64,7 +61,10 @@ export function lowerBabylonMaterialProperties(
             "createStandardMaterial()",
         )
     ) {
-        context.contractError(first, "Expected the Standard material factory.");
+        context.contractError(
+            created,
+            "Expected the Standard material factory.",
+        );
     }
     const material = created.name.text;
     const textures = statements.findIndex((statement) =>
@@ -97,7 +97,7 @@ export function lowerBabylonMaterialProperties(
             factory.file,
         );
         return name === "diffuseColor"
-            ? `    material.${field} = std::make_shared<std::vector<double>>(std::initializer_list<double>{${lanes.map((value) => context.doubleLiteral(value)).join(", ")}});`
+            ? `    material.${field} = std::make_shared<bbl::js::NumberStorage>(std::initializer_list<double>{${lanes.map((value) => context.doubleLiteral(value)).join(", ")}});`
             : `    material.${field} = ${context.cppColor3(lanes)};`;
     });
     initializers.unshift(
@@ -249,7 +249,7 @@ export function lowerBabylonMaterialProperties(
                 );
                 return [
                     name === "diffuseColor"
-                        ? `${indent}material.${color} = std::make_shared<std::vector<double>>(std::initializer_list<double>{${lanes.join(", ")}});`
+                        ? `${indent}material.${color} = std::make_shared<bbl::js::NumberStorage>(std::initializer_list<double>{${lanes.join(", ")}});`
                         : `${indent}material.${color} = Color3{${lanes.map((lane) => `static_cast<float>(${lane})`).join(", ")}};`,
                 ];
             }

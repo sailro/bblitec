@@ -1,7 +1,7 @@
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import ts from "typescript";
 import { aliasTarget, declaredSymbol } from "./compiler/symbols.js";
-import { isMainModule, parseFlags } from "./tooling/flags.js";
+import { runCli } from "./tooling/flags.js";
 import { bindingElementKey, specifierSourceName } from "./compiler/syntax.js";
 import { callSignatures } from "./compiler/type-facts.js";
 
@@ -334,16 +334,20 @@ export function scanUnusedExports(configPath: string): UnusedExport[] {
     );
 }
 
-if (isMainModule(import.meta.url)) {
-    const flags = parseFlags(
-        process.argv.slice(2),
-        { value: ["--project"], alias: { "--config": "--project" } },
-        "lint:exports",
-    );
-    for (const item of scanUnusedExports(
-        flags.values.get("--project") ?? "tsconfig.exports.json",
-    ))
-        console.log(
-            `${relative(process.cwd(), item.file).replaceAll("\\", "/")}:${item.line} - ${item.name}${item.usedInModule ? " (used in module)" : ""}`,
-        );
-}
+runCli(
+    import.meta.url,
+    {
+        name: "lint:exports",
+        flags: { value: ["--project"], alias: { "--config": "--project" } },
+        summary:
+            "list the exports no module of the project imports (advisory; --project defaults to tsconfig.exports.json)",
+    },
+    (flags) => {
+        for (const item of scanUnusedExports(
+            flags.values.get("--project") ?? "tsconfig.exports.json",
+        ))
+            console.log(
+                `${relative(process.cwd(), item.file).replaceAll("\\", "/")}:${item.line} - ${item.name}${item.usedInModule ? " (used in module)" : ""}`,
+            );
+    },
+);

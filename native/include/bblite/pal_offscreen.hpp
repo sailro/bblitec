@@ -53,6 +53,8 @@ struct OffscreenDevice : GpuDevice {
         if (!allocation)
             throw std::runtime_error("GPU buffer creation returned no allocation.");
         allocation->size = static_cast<double>(options.byte_length);
+        allocation->usage = options.roles;
+        allocation->label = options.label;
         const std::lock_guard lock(source_buffers_mutex_);
         std::erase_if(source_buffers_, [](const auto& resource) { return resource.expired(); });
         source_buffers_.push_back(allocation);

@@ -19,7 +19,7 @@ import {
     pinnedRecordLiteral,
     type PinnedRecordSchema,
 } from "./pinned-record-literal.js";
-import { sameSource } from "../compiler/syntax.js";
+import { sameSource, soleDeclaration } from "../compiler/syntax.js";
 
 const path = "src/compute/compute-shader.ts";
 export function computeShaderDefaultEntryPoint(): string {
@@ -284,7 +284,7 @@ function scope(
                 ) {
                     const cpp = limits[arg.name.text];
                     if (!cpp) return undefined;
-                    return `js::or_number(engine->offscreen_run->device().compute_shader_limits().${cpp}.value_or(std::numeric_limits<double>::quiet_NaN()), ${lowerer.expression(node.right)})`;
+                    return `js::number_or(engine->offscreen_run->device().compute_shader_limits().${cpp}.value_or(std::numeric_limits<double>::quiet_NaN()), ${lowerer.expression(node.right)})`;
                 }
             }
             if (
@@ -309,11 +309,8 @@ function scope(
             return undefined;
         },
         statement(node, lowerer, indent) {
-            if (
-                ts.isVariableStatement(node) &&
-                node.declarationList.declarations.length === 1
-            ) {
-                const declaration = node.declarationList.declarations[0]!;
+            const declaration = soleDeclaration(node);
+            if (declaration) {
                 if (
                     !ts.isIdentifier(declaration.name) ||
                     !declaration.initializer
@@ -377,7 +374,7 @@ function scope(
                             ts.isBinaryExpression(expression) &&
                             expression.operatorToken.kind ===
                                 ts.SyntaxKind.BarBarToken
-                                ? `js::or_number(${l.expression(expression.left)}, ${l.expression(expression.right)})`
+                                ? `js::number_or(${l.expression(expression.left)}, ${l.expression(expression.right)})`
                                 : undefined,
                     }).expression(compare.body);
                     return [

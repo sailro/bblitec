@@ -98,20 +98,7 @@ export function pinnedInstanceAttributes(
 export function pinnedInstanceAttributesCpp(context: LoweringContext): string {
     const rows = pinnedInstanceAttributes(context);
     const groups = [...new Set(rows.map((row) => row.bufferGroup))];
-    return `// ${context.provenance(module, factory)}
-//
-// The pin declares each instance-stepped attribute's buffer group, stride
-// and offset; the composed WGSL carries only its location and name, so this
-// is where the layout half comes from. Which slot a group binds at is the
-// backend's own answer -- the pin assigns none.
-struct PinnedInstanceAttribute {
-    std::string_view name;
-    std::string_view buffer_group;
-    std::uint32_t array_stride;
-    std::uint32_t offset;
-};
-
-inline constexpr std::array<PinnedInstanceAttribute, ${rows.length}>
+    return `inline constexpr std::array<PinnedInstanceAttribute, ${rows.length}>
     pinned_instance_attributes{{
 ${rows
     .map(

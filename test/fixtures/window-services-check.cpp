@@ -8,8 +8,8 @@
 
 // The real Window host runs the generated program in a hidden window. The
 // platform's message boxes and fullscreen requests are recorded: each message
-// box answers by its text and drives the display (an Escape press, a replayed
-// click, a refused fullscreen request). The host shows them itself, before the
+// box answers by its text and drives the display (a key press, a replayed
+// click, a refused fullscreen request, the system leaving fullscreen). The host shows them itself, before the
 // program and as its button asks.
 namespace {
 struct ShownBox {
@@ -48,13 +48,16 @@ void push_replayed_click(float x, float y) {
     assert(SDL_PushEvent(&event));
 }
 
-void push_escape() {
+void push_key(SDL_Keycode key, SDL_Scancode code) {
     SDL_Event event{};
     event.type = SDL_EVENT_KEY_DOWN;
     event.key.which = ~0u;
-    event.key.key = SDLK_ESCAPE;
-    event.key.scancode = SDL_SCANCODE_ESCAPE;
+    event.key.key = key;
+    event.key.scancode = code;
     event.key.down = true;
+    assert(SDL_PushEvent(&event));
+    event.type = SDL_EVENT_KEY_UP;
+    event.key.down = false;
     assert(SDL_PushEvent(&event));
 }
 } // namespace
@@ -75,8 +78,18 @@ static bool fixture_show_message_box(const SDL_MessageBoxData* data, int* button
     if (message == "switch: environment")
         environment_phase = true;
     else if (message == "escape")
-        push_escape();
-    else if (message == "click")
+        for (int press = 0; press < 3; ++press)
+            push_key(SDLK_ESCAPE, SDL_SCANCODE_ESCAPE);
+    else if (message == "f11" || message == "f11 prevented")
+        push_key(SDLK_F11, SDL_SCANCODE_F11);
+    else if (message == "system-leave") {
+        // SDL reports no change of a hidden window.
+        assert(SDL_SetWindowFullscreen(data->window, false));
+        SDL_Event event{};
+        event.type = SDL_EVENT_WINDOW_LEAVE_FULLSCREEN;
+        event.window.windowID = SDL_GetWindowID(data->window);
+        assert(SDL_PushEvent(&event));
+    } else if (message == "click")
         push_replayed_click(60, 35);
     else if (message == "fail-next")
         fail_next_fullscreen = true;
@@ -97,6 +110,17 @@ static bool fixture_set_window_fullscreen(SDL_Window* window, bool fullscreen) {
 static SDL_Window* hidden_window(const char* title, int width, int height, SDL_WindowFlags flags) {
     return SDL_CreateWindow(title, width, height, flags | SDL_WINDOW_HIDDEN);
 }
+// A display of its own size, which no default names.
+static bool fixture_display_bounds(SDL_DisplayID, SDL_Rect* bounds) {
+    *bounds = {0, 0, 1600, 900};
+    return true;
+}
+static bool fixture_display_usable_bounds(SDL_DisplayID, SDL_Rect* bounds) {
+    *bounds = {20, 0, 1580, 860};
+    return true;
+}
+#define SDL_GetDisplayBounds fixture_display_bounds
+#define SDL_GetDisplayUsableBounds fixture_display_usable_bounds
 #define SDL_CreateWindow hidden_window
 #define SDL_ShowMessageBox fixture_show_message_box
 #define SDL_SetWindowFullscreen fixture_set_window_fullscreen
@@ -106,6 +130,8 @@ static SDL_Window* hidden_window(const char* title, int width, int height, SDL_W
 #undef SDL_SetWindowFullscreen
 #undef SDL_ShowMessageBox
 #undef SDL_CreateWindow
+#undef SDL_GetDisplayUsableBounds
+#undef SDL_GetDisplayBounds
 #include "pal_media_query.cpp"
 #include "window-frame-unit-fixture.hpp"
 
@@ -209,6 +235,10 @@ int main() try {
         {"click", 2},
         {"Delete rule 1 (move)?", 2},
         {"escape", 2},
+        {"f11", 2},
+        {"f11", 2},
+        {"f11 prevented", 2},
+        {"system-leave", 2},
         {"fail-next", 2},
         {"done", 2},
     };
@@ -222,9 +252,11 @@ int main() try {
         assert(box.flags & SDL_MESSAGEBOX_BUTTONS_LEFT_TO_RIGHT);
         assert(box.return_default_ok && box.escape_default_cancel);
     }
-    // Enter; a repeated request keeps the window; Escape leaves; enter and exit;
-    // enter and exit unobserved; a refused enter.
-    assert((fullscreen_requests == std::vector<bool>{true, false, true, false, true, false, true}));
+    // Enter; a repeated request and Escape keep the window; exit; F11 enters and
+    // leaves, a canceled one does neither; enter, which the system leaves; enter and
+    // exit unobserved; a refused enter.
+    assert((fullscreen_requests ==
+            std::vector<bool>{true, false, true, false, true, true, false, true}));
     return 0;
 } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what());

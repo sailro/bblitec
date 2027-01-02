@@ -2,6 +2,8 @@
  * Shared state (`ReachState`), reached value types, and core helpers for
  * engine reach (`src/ir/engine-reach*.ts`).
  */
+import { registerSceneTopology } from "../compiler/admissions.js";
+import { writable } from "../compiler/writable.js";
 import ts from "typescript";
 import { AssetRegistry } from "../compiler/asset-registry.js";
 import {
@@ -14,7 +16,7 @@ import {
     pbrTextureSlotProp,
 } from "../compiler/assignments.js";
 import type { EngineObjectKind } from "../compiler/data-types/handles.js";
-import type { HandleKind } from "../compiler/data-types/model.js";
+import type { HandleKind } from "../compiler/data-types/handle-kinds.js";
 import {
     pinnedHandleKind,
     pinnedResourceValueKind,
@@ -45,10 +47,11 @@ import type {
     PostProcessCompositeManifest,
     ScreenSpaceTaskManifest,
     SsaoTaskManifest,
-    Value,
+    ObjectFacts,
     VolumetricFogDepthMapping,
     VolumetricFogMediumTermManifest,
 } from "../compiler/types.js";
+import { unionMembers } from "../compiler/type-facts.js";
 import { UiStyleLowering } from "../compiler/ui-style-lowering.js";
 import { stringLiteral } from "../cpp-literals.js";
 import {
@@ -81,9 +84,11 @@ import type {
 import type { AreaLightImageRequest } from "../pinned-rect-area-lights.js";
 import type { BakedTextureCalls } from "./browser-textures.js";
 import type { BakedReadbacks } from "./canvas-readbacks.js";
-import { definesAccessors } from "./effects.js";
+import type { AccessorReads } from "./effects.js";
+import { unwrittenCalls } from "./unwritten-calls.js";
 import {
     ENGINE_MEMBER_DISPATCH,
+    isSceneNodeHandle,
     STORE_SPELLING_KIND,
     type StoreSpelling,
 } from "./engine-dispatch.js";
@@ -103,6 +108,7 @@ import {
     loopIterable,
     numberLanes,
     objectFields,
+    ownContainers,
     programRoots,
     reachedFunctions,
     rewriteBlocks,
@@ -123,24 +129,21 @@ import type {
     IrProgram,
     IrStatement,
 } from "./model.js";
+import type { SceneAddition } from "./scene-environments.js";
 import { refuse } from "./refusal.js";
+import { type BuiltMaterials, newBuiltMaterials } from "./built-materials.js";
 import { engineHandleKind } from "./storage.js";
 import { stringAlternatives } from "./string-alternatives.js";
 import { nestedBlocks, returnedValues, walker, walkFunction } from "./walk.js";
 
 /** A render target descriptor's signature, which the passes that render into it read. */
-export type RenderTargetSignature = NonNullable<Value["renderTargetSignature"]>;
+export interface RenderTargetSignature {
+    readonly hasColor: boolean;
+    readonly depthFormat?: string;
+    /** Undefined for a count the run decides. */
+    readonly samples: 1 | 4 | undefined;
+}
 
-/**
- * What an IR engine program reaches: its features (with their first sites)
- * and its scene composition, recorded through their owners
- * (`reachFeatureIn`, `SceneManifestRecorder`, `AssetRegistry`,
- * `compileAdaptations`) as the program runs its engine operations, in
- * order. The operations' facts
- * (features, scene mesh kinds, material families, light kinds) and scene
- * rules (`recordSceneLight`, `recordMeshMaterial`) are the shared engine
- * operations' (`src/engine-operations.ts`).
- */
 /** One runtime uniform written onto a derived `ShaderMaterial` view (e.g. from a runtime parameter). */
 export interface ShaderViewRuntimeUniform {
     readonly name: string;
@@ -153,8 +156,11 @@ export interface ShaderViewRuntimeUniform {
 /** One `(sourceVariant, discreteParams) -> derivedVariant` arm of a `ShaderMaterial` view derivation. */
 export interface ShaderViewDerivationEntry {
     readonly sourceVariantId: number;
-    readonly derivedVariantId: number;
-    readonly transmissive: boolean;
+    /** The view's own program; absent where it defines nothing its source's program does not hold. */
+    readonly derived?: {
+        readonly variantId: number;
+        readonly transmissive: boolean;
+    };
     readonly discreteGuards: readonly {
         readonly paramIndex: number;
         readonly local: IrLocal;
@@ -169,6 +175,16 @@ export interface ShaderViewDerivation {
     readonly entries: readonly ShaderViewDerivationEntry[];
 }
 
+/**
+ * What an IR engine program reaches: its features (with their first sites)
+ * and its scene composition, recorded through their owners
+ * (`reachFeatureIn`, `SceneManifestRecorder`, `AssetRegistry`,
+ * `compileAdaptations`) as the program runs its engine operations, in
+ * order. The operations' facts
+ * (features, scene mesh kinds, material families, light kinds) and scene
+ * rules (`recordSceneLight`, `recordMeshMaterial`) are the shared engine
+ * operations' (`src/engine-operations.ts`).
+ */
 export interface EngineReach {
     readonly features: Set<Feature>;
     readonly featureSites: Map<Feature, string>;
@@ -256,6 +272,8 @@ export interface EngineReach {
         IrFunction,
         ShaderViewDerivation
     >;
+    /** The definitions on those views their derived programs hold: emission evaluates only their arguments. */
+    readonly heldViewDefinitions: ReadonlySet<IrExpression>;
     /** Whether a live pure-2D binding draws from the seeded JS generator (`seed_random`, `js_data.hpp`). */
     readonly jsRandomReached: boolean;
     /** The program's adaptations for its ordered features. */
@@ -379,27 +397,17 @@ function samePreparedKey(left: PreparedKey, right: PreparedKey): boolean {
 export type PreparedTextureStorage = "file" | "pixels" | "render" | "stored";
 
 /**
- * A prepared argument spelling with its comparable form and optional
- * reached features, so `PathSpellings` compares paths directly without
- * spelling C++ over a placeholder engine.
+ * A prepared argument spelling with its comparable form, so
+ * `PathSpellings` compares paths directly without spelling C++ over a
+ * placeholder engine.
  */
-export interface DescribedPreparedSpelling {
+interface DescribedPreparedSpelling {
     readonly key: PreparedKey;
-    readonly features?: readonly Feature[];
     readonly spell: (engine: string) => string;
 }
 
 /** A prepared argument spelling: a plain C++ string or a described speller. */
 export type PreparedSpellingEntry = string | DescribedPreparedSpelling;
-
-/** Constructs a described prepared argument spelling. */
-export function preparedSpelling(
-    key: PreparedKey,
-    spell: (engine: string) => string,
-    descriptor?: Omit<DescribedPreparedSpelling, "key" | "spell">,
-): DescribedPreparedSpelling {
-    return { key, ...descriptor, spell };
-}
 
 /**
  * A prepared call with its comparable form, optional reached features, and
@@ -470,6 +478,25 @@ export interface CountedLoop {
     readonly iterations: number;
 }
 
+/** What tells the texture of one fog volume's density mask from another's: the value the reach tracks, or where it comes from. */
+export type FogMaskKey = Reached | IrLocal | IrExpression;
+
+/** What the reach knows a scene by. */
+export type SceneTopology = NonNullable<ObjectFacts["sceneTopologyState"]>;
+
+/** A call or a store that changes what a scene composes with. */
+interface SceneChange {
+    /** The scenes it changes, undefined for one the reach does not know. */
+    readonly scenes: Set<SceneTopology | undefined>;
+    /** Those that had no environment then. */
+    readonly unlit: Set<SceneTopology | undefined>;
+    /** Whether run order walked it each time, before any registration it walked of these scenes. */
+    ordered: boolean;
+}
+
+/** The changes of one kind, by their call or store. */
+type SceneChanges = Map<IrExpression, SceneChange>;
+
 /** What the reach knows of a value an engine operation made. */
 export type Reached =
     | { readonly kind: "engine"; readonly samples?: 1 | 4 }
@@ -487,14 +514,14 @@ export type Reached =
       }
     | {
           readonly kind: "scene";
-          readonly value: Value;
+          readonly value: ObjectFacts;
           camera?: Reached;
           /** Whether it presents into an additional surface (`createSceneContext(surface)`). */
           readonly surface?: true;
       }
     /** A camera, by the factory that made it. */
     | { readonly kind: "camera"; readonly factory: string }
-    | { readonly kind: "light"; readonly value: Value }
+    | { readonly kind: "light"; readonly value: ObjectFacts }
     /** A shadow generator, by its record (`SceneManifest.recordShadowGenerator`). */
     | { readonly kind: "shadow-generator"; readonly index: number }
     /** A post-process pass or composite, by its factory's name; a composite by its record too. */
@@ -543,7 +570,7 @@ export type Reached =
     /** A `createFogVolume` handle with its static mask/source metadata. */
     | {
           readonly kind: "fog-volume";
-          readonly maskKey?: Reached | string;
+          readonly maskKey?: FogMaskKey;
           readonly densitySource?: {
               readonly shader: string;
               readonly functionName: string;
@@ -559,8 +586,7 @@ export type Reached =
     | { readonly kind: "mesh"; readonly sceneMeshIndex: number }
     /**
      * A scene's meshes, a run-time list, and one of them: a mesh no scene
-     * record names, whose material is a loaded asset's
-     * (`carriedMaterialFacts`). A proven walk's list holds its container's
+     * record names, whose material is a loaded asset's. A proven walk's list holds its container's
      * meshes (`walk`); an element a loop over the walk's call itself
      * binds is every one of them in turn (`whole`, `assetWholeMeshList`).
      */
@@ -577,7 +603,7 @@ export type Reached =
           /** The scene meshes it may be, where the run chooses among them. */
           readonly meshes?: readonly number[];
       }
-    | { readonly kind: "material"; readonly value: Value }
+    | { readonly kind: "material"; readonly value: ObjectFacts }
     /**
      * A `loadEnvironment` result: its `.env` source, which a local cubemap
      * packs, and its call and options, whose load holds it where a local
@@ -606,6 +632,8 @@ export type Reached =
           readonly asset?: CompileAsset;
           /** The container among its document's (`recordGltfContainerLoad`). */
           readonly container?: number;
+          /** Whether the program made it, as an object of its own (`isOwnContainer`). */
+          readonly made?: true;
       }
     | {
           readonly kind: "texture";
@@ -656,8 +684,8 @@ export type Reached =
     | { readonly kind: "render-task"; readonly singleSample: boolean }
     /** An effect render task's or a copy task's, which `buildFrameGraphTask` records again. */
     | { readonly kind: "effect-task" | "copy-task" }
-    /** A scene's `imageProcessing`. */
-    | { readonly kind: "image-processing" }
+    /** A scene's `imageProcessing`, `scene` where the reach knows it. */
+    | { readonly kind: "image-processing"; readonly scene?: Reached }
     /** A node-particle graph, a set generation builds, its systems, one of them. */
     | {
           readonly kind: "particle-graph";
@@ -703,13 +731,12 @@ export type Reached =
           readonly kind: "text-font";
           readonly font: Exclude<ReturnType<typeof loadTextFont>, string>;
       }
-    /** A pure-2D binding (`recordParticleSprite2D`), its request; a live one's bridges the scene names. */
+    /** A pure-2D binding (`recordParticleSprite2D`), its request. */
     | {
           readonly kind: "particle-2d-binding";
           readonly request: number;
-          readonly live: boolean;
       }
-    /** A live binding's `bridges`, and one of them by index. */
+    /** A binding's `bridges`, and one of them by index. */
     | { readonly kind: "particle-2d-bridges"; readonly request: number }
     | {
           readonly kind: "particle-2d-bridge";
@@ -939,23 +966,31 @@ export function ssrSettingField(
     return undefined;
 }
 
+/** One density source an `enableVolumetricFog` call may pass; `shader` null for none. */
+export interface FogDensityChoice {
+    readonly shader: string | null;
+    readonly uniformFloatCount: number;
+    readonly sampleExpression: string | null;
+    /** The run calls the source: it has a `writeUniforms`, `validate` or `isEmpty`. */
+    readonly called: boolean;
+}
+
 export interface VolumetricFogReachBuilder {
     programId: number;
     depthMapping: VolumetricFogDepthMapping;
     rayDistanceSampling: boolean;
     temporalReprojection: boolean;
-    densityShader: string | null;
-    densityUniformFloatCount: number;
-    densitySampleExpression: string | null;
-    densityMaskCount: number;
+    density: FogDensityChoice;
     sunShadowType: "none" | "esm" | "pcf" | "csm";
-    sunIdentity?: Value["lightIdentity"];
+    sunIdentity?: ObjectFacts["lightIdentity"];
+    /** Set where the run chooses the sun: any light the scene has. */
+    sunUnknown?: true;
     selfShadow: boolean;
     farField: boolean;
     shadowControls: boolean;
     lightCookies?: boolean;
     dust?: boolean;
-    sceneValue?: Value;
+    sceneValue?: ObjectFacts;
     mediumTerms: VolumetricFogMediumTermManifest[];
     volumes: {
         count: number;
@@ -983,10 +1018,7 @@ export interface VolumetricFogReachBuilder {
     rayDistanceChoices?: readonly boolean[];
     temporalChoices?: readonly boolean[];
     sunShadowChoices?: readonly ("none" | "esm" | "pcf" | "csm")[];
-    densityChoices?: readonly {
-        readonly shader: string | null;
-        readonly uniformFloatCount: number;
-    }[];
+    densityChoices?: readonly FogDensityChoice[];
     /** Populated during finalization when multiple fog programs are generated for this builder. */
     variantPrograms?: {
         readonly ray: boolean;
@@ -1616,6 +1648,8 @@ export class ReachState {
     readonly taskTargets: Map<IrExpression, TaskTarget>;
     readonly pickInputs = new Map<IrExpression, Set<string>>();
     readonly keyedStores: Map<IrExpression, readonly KeyedStore[]>;
+    /** The plugin stores whose fold took a value for a read (`folded-read`), each at its fold's index. */
+    readonly checkedFolds = new Map<IrExpression, number>();
     /** Whether a live pure-2D binding draws from the seeded JS generator. */
     jsRandomReached: boolean;
     /** The writes of a local only generation holds (`heldByGeneration`), which erasure drops but for the operation the run still performs. */
@@ -1667,6 +1701,14 @@ export class ReachState {
      */
     readonly generated: Set<IrExpression>;
     readonly generationLocals: Set<IrLocal>;
+    /**
+     * The calls returning what only generation holds (`heldByGeneration`),
+     * a program function's or an engine operation's: the run takes nothing
+     * from them, and what else a program function does stays its own.
+     */
+    readonly generationResults: Set<IrExpression>;
+    /** The program calls returning an object or a list with one (`holdsGeneration`). */
+    readonly generationHolders: Set<IrExpression>;
     /** Whether run order passed a `Math.random` override nothing restored yet. */
     randomOverridden: boolean;
     /** The locals saving `Math.random` where nothing overrides it: the built-in generator. */
@@ -1702,7 +1744,34 @@ export class ReachState {
     /** Whether the program creates a property animation group. */
     propertyGroups: boolean;
     /** Each registered scene's light topology, in registration order (`registerSceneTopology`). */
-    readonly registeredTopologies: Array<Value["sceneTopologyState"]>;
+    readonly registeredTopologies: Array<ObjectFacts["sceneTopologyState"]>;
+    /** Each registration's scenes, one per walk of its call: its topology, or none where the reach knows no scene. */
+    readonly sceneRegistrationTopologies: Map<
+        IrExpression,
+        ObjectFacts["sceneTopologyState"][]
+    >;
+    /** The assignments of a local the reach followed in run order. */
+    readonly followedAssigns: Set<IrExpression>;
+    /** The calls that load a scene's environment. */
+    readonly environmentLoads: Set<IrExpression>;
+    /** The scenes a registration walked out of run order takes, undefined for one the reach does not know. */
+    readonly unorderedRegistrations: Set<SceneTopology | undefined>;
+    /** The scenes that have an environment, whichever way the run took. */
+    readonly litScenes: Set<SceneTopology>;
+    /** The calls that give a scene an environment, or an asset that may hold one; `settleLateChanges` leaves those that may come once it is registered. */
+    readonly lateEnvironments: SceneChanges;
+    /** The calls that give one its fog, as `lateEnvironments`. */
+    readonly lateFogs: SceneChanges;
+    /** The stores that change the tone mapping of one, as `lateEnvironments`. */
+    readonly lateToneMappings: SceneChanges;
+    /** The stores that turn a scene's tone mapping on. */
+    readonly toneMappingEnables: Set<IrExpression>;
+    /** The stores that select a scene's tone-mapping curve. */
+    readonly toneMappingCurves: Set<IrExpression>;
+    /** What each `addToScene` call adds. */
+    readonly sceneAdditions: Map<IrExpression, SceneAddition>;
+    /** Each `Object.assign` giving a mesh its material, and whether every walk of it knew both (`recordAssignedMaterial`). */
+    readonly assignedMaterials: Map<IrExpression, boolean>;
     /**
      * How deep the reach walks code out of run order (`reachUnordered`):
      * there a record may be one of several the run makes (a mesh's
@@ -1736,14 +1805,14 @@ export class ReachState {
     /** The retained UI's style lowering (`UiStyleLowering`). */
     readonly uiStyles: UiStyleLowering;
     readonly values: Map<IrLocal, Reached>;
-    /** Whether a property read may run a getter's code (`definesAccessors`). */
-    readonly accessorReads: boolean;
+    /** The program's code the language runs where nothing calls it (`unwrittenCalls`). */
+    readonly accessorReads: AccessorReads;
     /** The scenes the program creates, in run order. */
     readonly scenes: (Reached & { kind: "scene" })[];
     /** Volumetric fog builders collected during reach, finalized into manifest programs. */
     readonly volumetricFogs: VolumetricFogReachBuilder[];
     /** Scene values that reached `enableLightCookie`. */
-    readonly lightCookieScenes: Set<Value>;
+    readonly lightCookieScenes: Set<ObjectFacts>;
     /** True when `enableLightCookie` reached an untracked scene value. */
     hasUnknownLightCookieScene: boolean;
     /** Caller argument expressions for a volumetric-fog helper walked per call site. */
@@ -1795,6 +1864,10 @@ export class ReachState {
     promised: Set<IrExpression> | undefined;
     /** Whether the program calls an engine operation making a mesh of its own. */
     ownMeshes: boolean | undefined;
+    /** Whether a container the program makes may hold a light (`ownContainersHoldLights`). */
+    containerLights: boolean | undefined;
+    /** Whether the program loads containers (`loadsContainers`). */
+    loadedContainers: boolean | undefined;
     /**
      * Whether a sprite layer the program creates may have depth: its
      * options name a `depth` other than a known "none".
@@ -1866,6 +1939,8 @@ export class ReachState {
     readonly unstoredAreaLightImages: Set<IrExpression>;
     /** The material run order last stored on each scene mesh. */
     readonly meshMaterials: Map<number, Reached>;
+    /** What scenes composed, and what may change it (`settleComposedOptions`). */
+    readonly built: BuiltMaterials;
     /** The scene meshes a store out of run order gives a material, which run order then does not know. */
     readonly unorderedMeshMaterials: Set<number>;
     /** The scene meshes whose material run order read. */
@@ -1896,11 +1971,12 @@ export class ReachState {
         ts.Symbol,
         Map<string, readonly IrExpression[] | undefined>
     >;
-    /** What each set site stored, under the key generation knew, on every walk that reached it. */
     /** Shader program variant names reached at each material expression (for view side tables). */
     readonly materialExprVariants: Map<IrExpression, Set<string>>;
     /** Derived `ShaderMaterial` view dispatch tables populated by `lowerShaderMaterialViews`. */
     readonly shaderViewDerivations: Map<IrFunction, ShaderViewDerivation>;
+    readonly heldViewDefinitions: Set<IrExpression>;
+    /** What each set site stored, under the key generation knew, on every walk that reached it. */
     readonly mapSetValues: Map<
         IrExpression,
         {
@@ -1916,11 +1992,7 @@ export class ReachState {
     walkedIterations: number;
     /** How many enclosing walks repeat what is walked now: a counted loop's iterations, a function followed per call. */
     severalPaths: number;
-    /**
-     * Whether nothing changes the length of the array a local holds: each
-     * read of it an element read or a `length` read no store targets, or a
-     * `for...of`'s iterable.
-     */
+    /** The targets of the program's stores (`lengthKept`). */
     storeTargets: Set<object> | undefined;
     materialArrays: boolean | undefined;
     stored: Set<IrLocal> | undefined;
@@ -1950,6 +2022,10 @@ export class ReachState {
     handledTries: number;
     /** The `if` statements a test only the reach settles decides (`madeTruthiness`), by the branch taken. */
     readonly reachSettledTests: Map<IrStatement, boolean>;
+    /** The branches the paths the reach walks take at each `if` they settle; both where it is walked out of run order. */
+    readonly testOutcomes: Map<IrStatement, Set<boolean>>;
+    /** The `return`s of the function run order is in that only the run knows it reaches, and what they return. */
+    openReturns: { at: IrStatement; returned: Reached | undefined }[];
     /** Each set's registration calls the reach recorded (`recordParticleRegistration`). */
     readonly particleRegistrations: Map<number, IrExpression[]>;
     readonly followed: Set<IrFunction>;
@@ -2136,6 +2212,8 @@ export class ReachState {
         this.engineCreation = {};
         this.generated = new Set<IrExpression>();
         this.generationLocals = new Set<IrLocal>();
+        this.generationResults = new Set<IrExpression>();
+        this.generationHolders = new Set<IrExpression>();
         this.randomOverridden = false;
         this.builtinRandomLocals = new Set<IrLocal>();
         this.consumedOptions = new Set<IrExpression>();
@@ -2148,6 +2226,18 @@ export class ReachState {
         this.started = false;
         this.propertyGroups = false;
         this.registeredTopologies = [];
+        this.sceneRegistrationTopologies = new Map();
+        this.followedAssigns = new Set();
+        this.environmentLoads = new Set();
+        this.unorderedRegistrations = new Set();
+        this.litScenes = new Set();
+        this.lateEnvironments = new Map();
+        this.lateFogs = new Map();
+        this.lateToneMappings = new Map();
+        this.toneMappingEnables = new Set();
+        this.toneMappingCurves = new Set();
+        this.sceneAdditions = new Map();
+        this.assignedMaterials = new Map();
         this.unorderedDepth = 0;
         this.walkedFunctions = [];
         this.sceneManifest = new SceneManifestRecorder({
@@ -2224,7 +2314,7 @@ export class ReachState {
             sourceFile: this.sourceFile,
         });
         this.values = new Map<IrLocal, Reached>();
-        this.accessorReads = definesAccessors(this.program);
+        this.accessorReads = unwrittenCalls(this.program);
         this.scenes = [];
         this.volumetricFogs = [];
         this.lightCookieScenes = new Set();
@@ -2255,6 +2345,8 @@ export class ReachState {
         this.awaited = undefined;
         this.promised = undefined;
         this.ownMeshes = undefined;
+        this.containerLights = undefined;
+        this.loadedContainers = undefined;
         this.depth = undefined;
         this.pools = undefined;
         this.runTimeClones = new Map<IrExpression, number>();
@@ -2282,6 +2374,7 @@ export class ReachState {
         this.includeStores = [];
         this.unstoredAreaLightImages = new Set<IrExpression>();
         this.meshMaterials = new Map<number, Reached>();
+        this.built = newBuiltMaterials();
         this.unorderedMeshMaterials = new Set<number>();
         this.readMeshMaterials = new Set<number>();
         this.reparentedRoots = new Map<
@@ -2310,6 +2403,7 @@ export class ReachState {
             IrFunction,
             ShaderViewDerivation
         >();
+        this.heldViewDefinitions = new Set<IrExpression>();
         this.mapSetValues = new Map<
             IrExpression,
             {
@@ -2344,6 +2438,8 @@ export class ReachState {
         >();
         this.handledTries = 0;
         this.reachSettledTests = new Map<IrStatement, boolean>();
+        this.testOutcomes = new Map<IrStatement, Set<boolean>>();
+        this.openReturns = [];
         this.particleRegistrations = new Map<number, IrExpression[]>();
         this.followed = new Set<IrFunction>();
         this.following = new Set<IrFunction>();
@@ -2395,9 +2491,9 @@ export class ReachState {
 
 /**
  * Whether a value is one only generation holds (a parsed graph, a set a
- * bake built, a CSG2 solid, a live binding and its bridges): a local
- * holding it, declared with it or written with it, is generation's
- * alone (`generationLocals`).
+ * bake built, a CSG2 solid, a pure-2D binding and its bridges): a local
+ * holding it, declared with it, written with it or a parameter passed it,
+ * is generation's alone (`generationLocals`).
  */
 export function heldByGeneration(reached: Reached | undefined): boolean {
     return (
@@ -2410,9 +2506,43 @@ export function heldByGeneration(reached: Reached | undefined): boolean {
         reached?.kind === "node-block-loader" ||
         reached?.kind === "csg-solid" ||
         reached?.kind === "csg2-solid" ||
-        (reached?.kind === "particle-2d-binding" && reached.live) ||
+        reached?.kind === "particle-2d-binding" ||
         reached?.kind === "particle-2d-bridge"
     );
+}
+
+/** Whether a reached value is one only generation holds, or a record or a list with one. */
+export function holdsGeneration(reached: Reached | undefined): boolean {
+    return reached?.kind === "record"
+        ? [...reached.fields.values()].some(holdsGeneration)
+        : reached?.kind === "tuple"
+          ? reached.values.some(holdsGeneration)
+          : heldByGeneration(reached);
+}
+
+/**
+ * Binds a parameter to what its argument reached, one only generation holds
+ * then its local's alone too.
+ */
+export function bindParameter(
+    state: ReachState,
+    local: IrLocal,
+    reached: Reached | undefined,
+): void {
+    if (reached) state.values.set(local, reached);
+    else state.values.delete(local);
+    if (heldByGeneration(reached)) state.generationLocals.add(local);
+}
+
+/** What a call returned; one only generation holds is no result of the run's (`generationResults`). */
+export function returnedBy(
+    state: ReachState,
+    call: IrExpression,
+    reached: Reached | undefined,
+): Reached | undefined {
+    if (heldByGeneration(reached)) state.generationResults.add(call);
+    else if (holdsGeneration(reached)) state.generationHolders.add(call);
+    return reached;
 }
 
 /**
@@ -2439,7 +2569,9 @@ export function holdsScene(
 }
 
 /** The scene value a reached operand is; undefined for another. */
-export function sceneValue(scene: Reached | undefined): Value | undefined {
+export function sceneValue(
+    scene: Reached | undefined,
+): ObjectFacts | undefined {
     return scene?.kind === "scene" ? scene.value : undefined;
 }
 
@@ -2462,7 +2594,7 @@ function inCallback(state: ReachState): boolean {
 export function reachFeature(
     state: ReachState,
     feature: Feature,
-    site: ts.Node,
+    site?: ts.Node,
 ): void {
     if (!state.realmFrame && featureRequiresApplicationRealm(feature))
         state.operationRealm = true;
@@ -2478,11 +2610,115 @@ export function reachFeature(
             realm: state.facts.realm,
             entry: state.sourceFile,
             entryName: state.fileName,
-            fail: (node, message) => refuse(node ?? site, message),
+            fail: (node, message) =>
+                refuse(node ?? site ?? state.sourceFile, message),
         },
         feature,
         site,
     );
+}
+
+/** Records that `call` registers `scene`. */
+export function registerReachedScene(
+    state: ReachState,
+    call: IrExpression,
+    scene: Reached | undefined,
+): void {
+    const value = sceneValue(scene);
+    registerSceneTopology(state.registeredTopologies, value);
+    const topologies = state.sceneRegistrationTopologies.get(call);
+    if (topologies) topologies.push(value?.sceneTopologyState);
+    else
+        state.sceneRegistrationTopologies.set(call, [
+            value?.sceneTopologyState,
+        ]);
+    if (state.unorderedDepth > 0)
+        state.unorderedRegistrations.add(value?.sceneTopologyState);
+}
+
+/** Records that `call` loads the environment of `scene`. */
+export function loadReachedEnvironment(
+    state: ReachState,
+    call: IrExpression,
+    scene: Reached | undefined,
+): void {
+    state.environmentLoads.add(call);
+    noteEnvironment(state, call, scene);
+    state.sceneManifest.recordSceneEnvironment(sceneValue(scene));
+}
+
+/** Notes that `call` may give `scene` an environment (`noteSceneChange`). */
+export function noteEnvironment(
+    state: ReachState,
+    call: IrExpression,
+    scene: Reached | undefined,
+): void {
+    noteSceneChange(state, state.lateEnvironments, call, scene);
+    const topology = sceneValue(scene)?.sceneTopologyState;
+    // An asset may hold none.
+    if (topology && state.environmentLoads.has(call) && onEveryPath(state))
+        state.litScenes.add(topology);
+}
+
+/** Whether the run always comes where the walk is, whatever it knows then. */
+export function onEveryPath(state: ReachState): boolean {
+    return state.unorderedDepth === 0 && state.severalPaths === 0;
+}
+
+/**
+ * Notes in `changes` that `site` changes what `scene` composes with. Run
+ * order tells whether it comes before the registrations it walks, once every
+ * other is known (`settleLateChanges`); whether it does so far.
+ */
+export function noteSceneChange(
+    state: ReachState,
+    changes: SceneChanges,
+    site: IrExpression,
+    scene: Reached | undefined,
+): boolean {
+    const topology = sceneValue(scene)?.sceneTopologyState;
+    const ordered =
+        state.unorderedDepth === 0 &&
+        !mayHoldScene(state.registeredTopologies, topology);
+    const change = changes.get(site) ?? {
+        scenes: new Set(),
+        unlit: new Set(),
+        ordered: true,
+    };
+    changes.set(site, change);
+    change.scenes.add(topology);
+    if (!topology || !state.litScenes.has(topology)) change.unlit.add(topology);
+    change.ordered &&= ordered;
+    return ordered;
+}
+
+/** Whether `scene` may be one of `scenes`, undefined standing for any. */
+export function mayHoldScene(
+    scenes: Iterable<SceneTopology | undefined>,
+    scene: SceneTopology | undefined,
+): boolean {
+    for (const each of scenes)
+        if (!each || !scene || each === scene) return true;
+    return false;
+}
+
+/**
+ * Records that `call` gives `scene` a fog. One that may first come once the
+ * scene is registered finds groups built without its WGSL.
+ */
+export function fogReachedScene(
+    state: ReachState,
+    call: IrExpression,
+    scene: Reached | undefined,
+): void {
+    const topology = sceneValue(scene)?.sceneTopologyState;
+    if (topology?.fogged) return;
+    if (
+        noteSceneChange(state, state.lateFogs, call, scene) &&
+        topology &&
+        onEveryPath(state)
+    )
+        writable(topology).fogged = true;
 }
 
 /** A scene the program creates (`createSceneContext`, `createOverlayScene`). */
@@ -2490,8 +2726,6 @@ export function newScene(state: ReachState, surface = false): Reached {
     const scene: Reached & { kind: "scene" } = {
         kind: "scene",
         value: {
-            kind: "scene",
-            cpp: `scene${state.scenes.length}`,
             sceneTopologyState: { lights: [] },
         },
         ...(surface ? { surface: true as const } : {}),
@@ -2644,16 +2878,68 @@ export function pinnedEnumArgument(
     return member ?? (read && pinnedEnumArgument(state, read, enumName));
 }
 
-export function makesOwnMeshes(state: ReachState): boolean {
-    return (state.ownMeshes ??= state.program.functions.some((fn) => {
-        let makes = false;
+/** Whether the program calls an engine operation `is` accepts. */
+function callsOperation(
+    state: ReachState,
+    is: (operation: EngineOperation) => boolean,
+): boolean {
+    return state.program.functions.some((fn) => {
+        let calls = false;
         walkFunction(fn, (each) => {
-            const made = engineOperation(engineCallName(each) ?? "");
-            if (made?.sceneMesh !== undefined || made?.result === "mesh")
-                makes = true;
+            const called = engineOperation(engineCallName(each) ?? "");
+            if (called && is(called)) calls = true;
         });
-        return makes;
-    }));
+        return calls;
+    });
+}
+
+export function makesOwnMeshes(state: ReachState): boolean {
+    return (state.ownMeshes ??= callsOperation(
+        state,
+        ({ sceneMesh, result }) => sceneMesh !== undefined || result === "mesh",
+    ));
+}
+
+/**
+ * Whether a container the program makes (`ownContainers`) may hold a light:
+ * the program makes lights of its own, and a container's entities are not
+ * all nodes its literal lists, or change.
+ */
+export function ownContainersHoldLights(state: ReachState): boolean {
+    return (state.containerLights ??=
+        callsOperation(state, ({ lightKind }) => lightKind !== undefined) &&
+        (!unchangedField(state.program, "entities") ||
+            ownContainers(state.program).some(
+                (container) => !listsNodes(container),
+            )));
+}
+
+/** Whether a container is a literal listing its entities, none of them a light. */
+function listsNodes(container: IrExpression): boolean {
+    const literal = unview(container);
+    if (literal.kind !== "object") return false;
+    const entities = literal.layout.fields.findIndex(
+        ({ name }) => name === "entities",
+    );
+    const list = literal.fields[entities] && unview(literal.fields[entities]);
+    return (
+        list?.kind === "array" &&
+        list.elements.every(
+            ({ value, spread }) =>
+                !spread &&
+                unionMembers(value.type).every((member) =>
+                    isSceneNodeHandle(engineHandleKind(member)),
+                ),
+        )
+    );
+}
+
+/** Whether the program loads containers. */
+export function loadsContainers(state: ReachState): boolean {
+    return (state.loadedContainers ??= callsOperation(
+        state,
+        ({ result }) => result === "asset",
+    ));
 }
 
 /**

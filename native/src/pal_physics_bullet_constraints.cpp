@@ -66,19 +66,36 @@ std::array<btVector3, 3> constraint_anchor_axes(const PhysicsConstraintAnchor& a
     perpendicular.normalize();
     return {axis, perpendicular, axis.cross(perpendicular)};
 }
-} // namespace
 
-PhysicsConstraintHandle
-physics_world_create_hinge(PhysicsWorldHandle world, PhysicsBodyHandle parent,
-                           PhysicsBodyHandle child, const PhysicsConstraintAnchor& parent_anchor,
-                           const PhysicsConstraintAnchor& child_anchor, bool collisions) {
-    auto& owner = world_at(world);
-    const auto& a = body_at(parent);
-    const auto& b = body_at(child);
-    if (parent.value == child.value || a.owner_world != &owner || b.owner_world != &owner) {
+void require_constraint_bodies(const PhysicsWorldState& owner, const PhysicsBodyState& parent,
+                               const PhysicsBodyState& child) {
+    if (&parent == &child || parent.owner_world != &owner || child.owner_world != &owner)
         throw std::runtime_error(
             "A physics constraint requires two different bodies in its world.");
-    }
+}
+
+PhysicsConstraintHandle insert_constraint(const PhysicsWorldHandle& world, PhysicsWorldState& owner,
+                                          PhysicsWorldState::Hinge joint) {
+    joint.identity = next_handle_identity<PhysicsConstraintHandle>();
+    owner.hinges.push_back(std::move(joint));
+    sync_constraint_membership(owner);
+    return {owner.hinges.back().identity, world.ownership};
+}
+
+/** Whether `axes` leave only the turn about the anchor's axis free: a hinge, which Bullet has. */
+bool hinge_axes(const PhysicsConstraintAxes& axes) {
+    using enum PhysicsConstraintAxisMode;
+    constexpr std::array modes{locked, locked, locked, free, locked, locked, free};
+    return std::ranges::equal(axes, modes, {}, &PhysicsConstraintAxisLimit::mode);
+}
+
+PhysicsConstraintHandle create_hinge(const PhysicsWorldHandle& world, PhysicsWorldState& owner,
+                                     const PhysicsBodyHandle& parent,
+                                     const PhysicsBodyHandle& child,
+                                     const PhysicsConstraintAnchor& parent_anchor,
+                                     const PhysicsConstraintAnchor& child_anchor, bool collisions) {
+    const auto& a = body_at(parent);
+    const auto& b = body_at(child);
     const auto frame = [](const PhysicsConstraintAnchor& anchor) {
         const auto [axis, perpendicular, second] = constraint_anchor_axes(anchor);
         // Bullet's hinge axis is frame Z; the two other columns set its reference angle.
@@ -91,12 +108,11 @@ physics_world_create_hinge(PhysicsWorldHandle world, PhysicsBodyHandle parent,
     auto hinge =
         std::make_unique<btHingeConstraint>(*a.body, *b.body, a.node_from_body.inverse() * anchor_a,
                                             b.node_from_body.inverse() * anchor_b);
-    owner.hinges.push_back({parent.ownership, child.ownership, std::move(hinge), anchor_a, anchor_b,
-                            a.node_from_body, b.node_from_body, collisions, false});
-    owner.hinges.back().identity = next_handle_identity<PhysicsConstraintHandle>();
-    sync_constraint_membership(owner);
-    return {owner.hinges.back().identity, world.ownership};
+    return insert_constraint(world, owner,
+                             {parent.ownership, child.ownership, std::move(hinge), anchor_a,
+                              anchor_b, a.node_from_body, b.node_from_body, collisions, false});
 }
+} // namespace
 
 PhysicsConstraintHandle physics_world_create_constraint(
     PhysicsWorldHandle world, PhysicsBodyHandle parent, PhysicsBodyHandle child,
@@ -105,15 +121,15 @@ PhysicsConstraintHandle physics_world_create_constraint(
     auto& owner = world_at(world);
     const auto& a = body_at(parent);
     const auto& b = body_at(child);
-    if (parent.value == child.value || a.owner_world != &owner || b.owner_world != &owner)
-        throw std::runtime_error(
-            "A physics constraint requires two different bodies in its world.");
+    require_constraint_bodies(owner, a, b);
     for (const auto& axis : axes) {
         if (axis.mode == PhysicsConstraintAxisMode::limited &&
             (!std::isfinite(axis.minimum) || !std::isfinite(axis.maximum) ||
              axis.minimum > axis.maximum))
             throw std::runtime_error("Constraint limits require finite, ordered bounds.");
     }
+    if (hinge_axes(axes))
+        return create_hinge(world, owner, parent, child, parent_anchor, child_anchor, collisions);
     const bool oriented = std::any_of(axes.begin(), axes.begin() + 6, [](const auto& axis) {
         return axis.mode != PhysicsConstraintAxisMode::free;
     });
@@ -151,14 +167,12 @@ PhysicsConstraintHandle physics_world_create_constraint(
             joint->setLimit(index, static_cast<btScalar>(axis.minimum),
                             static_cast<btScalar>(axis.maximum));
     }
-    owner.hinges.push_back({parent.ownership, child.ownership, std::move(joint), anchor_a, anchor_b,
-                            a.node_from_body, b.node_from_body, collisions, false,
-                            radial.mode == PhysicsConstraintAxisMode::free
-                                ? PhysicsWorldState::Hinge::Kind::six_dof
-                                : PhysicsWorldState::Hinge::Kind::radial});
-    owner.hinges.back().identity = next_handle_identity<PhysicsConstraintHandle>();
-    sync_constraint_membership(owner);
-    return {owner.hinges.back().identity, world.ownership};
+    return insert_constraint(world, owner,
+                             {parent.ownership, child.ownership, std::move(joint), anchor_a,
+                              anchor_b, a.node_from_body, b.node_from_body, collisions, false,
+                              radial.mode == PhysicsConstraintAxisMode::free
+                                  ? PhysicsWorldState::Hinge::Kind::six_dof
+                                  : PhysicsWorldState::Hinge::Kind::radial});
 }
 
 void physics_constraint_release(PhysicsConstraintHandle constraint) {

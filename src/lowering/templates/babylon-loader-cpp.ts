@@ -1,15 +1,7 @@
 import { CUBE_FACE_SUFFIXES } from "../../cube-face-suffixes.js";
 import { GLTF_MESH_WALKS } from "../../gltf-document.js";
-import { recordAt } from "../../compiler/record-access.js";
 
-/**
- * The generated `.babylon` loader.
- *
- * `lightMeshLists` mirrors what the asset declares: a light carries
- * `includedOnlyMeshesIds` or `excludedMeshesIds` naming the meshes it lights,
- * which the pinned engine keeps as a per-mesh light set. A file whose lights
- * name neither emits this loader without the resolution.
- */
+/** The generated `.babylon` loader's lowered passes. */
 interface BabylonLoaderLoweredSegments {
     /**
      * `bake_local_matrix`, lowered whole from
@@ -19,9 +11,13 @@ interface BabylonLoaderLoweredSegments {
     materialProperties: string;
     textureSlots: string;
     cubeTexture: string;
+    /** `defaultCubeFaceExtension`: the loader names no extension. */
+    cubeFaceExtension: string;
     fileTextureLoad: string;
     submeshDefaults: string;
     hierarchy: string;
+    /** The fold the pin makes of a mesh's `_cpuPositions` where it bounds them. */
+    computeAabb: string;
     meshConstruction: string;
     sceneData: string;
     materialMaps: string;
@@ -35,12 +31,13 @@ export function babylonLoaderCpp(
     // nor the camera selection is compiled then.
     cameraParser: string | undefined,
     lowered: BabylonLoaderLoweredSegments,
-    lightMeshLists = false,
 ): string {
     return `// ${provenance}
+#include <bblite/units/babylon_loader.hpp>
 #include <bblite/pal.hpp>
 #include <bblite/runtime.hpp>
 #include <bblite/js_data.hpp>
+#include <bblite/mesh_vertex_packing.hpp>
 #include <bblite/upstream/pinned_world_transform.hpp>
 
 #include <algorithm>
@@ -48,7 +45,6 @@ export function babylonLoaderCpp(
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <stdexcept>
@@ -59,70 +55,18 @@ export function babylonLoaderCpp(
 #include <vector>
 
 namespace bbl {
+using namespace babylon_detail;
 namespace {
 
-using Json = nlohmann::json;
+${cameraParser !== undefined ? `${cameraParser}\n\n` : ""}${lowered.computeAabb}
 
-// The camera derivation's reads: the pinned parseBabylonCamera consumes the
-// JSON values as JavaScript numbers, so these stay double up to the record's
-// own stores instead of round-tripping through a float lane.
-double double_at(
-    const Json& object,
-    const char* name,
-    std::size_t index,
-    double fallback) {
-    const auto values = object.find(name);
-    return values != object.end() &&
-            values->is_array() &&
-            index < values->size() &&
-            (*values)[index].is_number()
-        ? (*values)[index].get<double>()
-        : fallback;
-}
-
-// A .babylon export commonly writes an unused optional field as JSON null
-// rather than omitting it -- Sponza writes every unset id, texture slot and
-// parent that way -- so reading one has to treat null as absent instead of
-// asking nlohmann to convert it.
-std::string string_or(
-    const Json& object,
-    const char* name,
-    std::string fallback = std::string{}) {
-    const auto found = object.find(name);
-    return found != object.end() && found->is_string()
-        ? found->get<std::string>()
-        : fallback;
-}
-
-${cameraParser !== undefined ? `${cameraParser}\n\n` : ""}${lowered.bakeLocalMatrix}
+${lowered.bakeLocalMatrix}
 
 ${lowered.materialProperties}
 
 ${lowered.textureSlots}
 
 ${lowered.cubeTexture}
-
-// The pinned loader hands bakeLocalMatrix the node's localMatrix as the
-// JSON numbers it parsed -- doubles -- and only when the node carries one
-// (\`md.localMatrix && bakeLocalMatrix\`, load-babylon.ts). A matrix that is
-// not sixteen numbers reaches arithmetic the pin runs over \`undefined\`,
-// which is refused here instead.
-std::array<double, 16> babylon_local_matrix(const Json& value) {
-    std::array<double, 16> matrix{};
-    if (
-        !value.is_array() ||
-        value.size() != matrix.size() ||
-        !std::all_of(value.begin(), value.end(), [](const Json& cell) {
-            return cell.is_number();
-        })) {
-        throw std::runtime_error(
-            "A .babylon localMatrix must carry sixteen numbers.");
-    }
-    for (std::size_t index = 0; index < matrix.size(); ++index) {
-        matrix[index] = value[index].get<double>();
-    }
-    return matrix;
-}
 
 MaterialHandle load_material(
     Engine& engine,
@@ -158,7 +102,7 @@ MaterialHandle load_material(
                 return existing->second;
             } else {
                 constexpr std::array<const char*, ${CUBE_FACE_SUFFIXES.length}> suffixes{
-${CUBE_FACE_SUFFIXES.map((suffix) => `                    "${suffix}.jpg",`).join("\n")}
+${CUBE_FACE_SUFFIXES.map((suffix) => `                    "${suffix}${lowered.cubeFaceExtension}",`).join("\n")}
                 };
                 std::array<TextureData, 6> faces;
                 for (std::size_t index = 0;
@@ -194,173 +138,9 @@ ${lowered.submeshDefaults}
 
 ${lowered.hierarchy}
 
-// Project the linked source hierarchy into native records and traversal
-// order: a mesh keeps its own TRS and local vertices, and composes under its
-// parent nodes' world, which the pin's node hierarchy holds.
-void realize_babylon_hierarchy(Engine& engine, AssetRecord& asset,
-    const std::vector<BabylonHierarchyNode>& nodes, const std::vector<std::size_t>& roots) {
-    std::vector<std::array<float, 16>> worlds(nodes.size());
-    std::vector<std::uint8_t> state(nodes.size());
-    const auto world = [&](auto&& self, std::size_t index) -> const std::array<float, 16>& {
-        if (state.at(index) == 2) return worlds.at(index);
-        if (state.at(index) == 1) throw std::runtime_error("Cyclic .babylon node hierarchy.");
-        state[index] = 1;
-        const auto& node = nodes.at(index);
-        auto local = upstream::trs_matrix(node.transform);
-        if (node.parent != invalid_handle) {
-            std::array<double, 16> product{};
-            upstream::mat4_multiply_into_f64(product, 0, self(self, node.parent), 0, local, 0);
-            local = upstream::narrow_mat4(product);
-        }
-        worlds[index] = local;
-        state[index] = 2;
-        return worlds[index];
-    };
-    for (std::size_t index = 0; index < nodes.size(); ++index) {
-        const auto& node = nodes[index];
-        if (node.mesh.value == invalid_handle || node.parent == invalid_handle) continue;
-        ${recordAt("engine.meshes", "node.mesh")}.parent_world = world(world, node.parent);
-    }
-    std::vector<std::size_t> pending(roots.rbegin(), roots.rend());
-    std::vector<bool> seen(nodes.size());
-    while (!pending.empty()) {
-        const auto index = pending.back();
-        pending.pop_back();
-        if (seen.at(index)) continue;
-        seen[index] = true;
-        const auto& node = nodes.at(index);
-        if (node.mesh.value != invalid_handle) asset.meshes.push_back(node.mesh);
-        pending.insert(pending.end(), node.children.rbegin(), node.children.rend());
-    }
-}
-
-bool babylon_json_truthy(const Json& object, const char* key) {
-    const auto found = object.find(key);
-    if (found == object.end() || found->is_null()) return false;
-    if (found->is_boolean()) return found->get<bool>();
-    if (found->is_number()) return found->get<double>() != 0.0;
-    if (found->is_string()) return !found->get_ref<const std::string&>().empty();
-    return true;
-}
-
-const Json& babylon_json_field(const Json& object, const char* key) {
-    static const Json absent;
-    const auto found = object.find(key);
-    return found == object.end() ? absent : *found;
-}
-
-double babylon_json_length(const Json& object, const char* key) {
-    const auto& value = babylon_json_field(object, key);
-    return value.is_array() ? static_cast<double>(value.size()) : 0.0;
-}
-
-Vec3 babylon_vec3(const std::array<double, 3>& values) {
-    return Vec3{static_cast<float>(values[0]), static_cast<float>(values[1]), static_cast<float>(values[2])};
-}
-
-Color3 babylon_color3(const std::array<double, 3>& values) {
-    return Color3{static_cast<float>(values[0]), static_cast<float>(values[1]), static_cast<float>(values[2])};
-}
-
-std::vector<float> babylon_f32(const Json& values) {
-    return values.get<std::vector<float>>();
-}
-
-std::vector<std::uint32_t> babylon_u32(const Json& values) {
-    std::vector<std::uint32_t> result;
-    result.reserve(values.size());
-    for (const auto& value : values) result.push_back(js::to_uint32(value.get<double>()));
-    return result;
-}
-
-std::uint32_t upload_babylon_mesh(Engine& engine, const std::vector<float>& positions,
-    const std::vector<float>& normals, const std::vector<std::uint32_t>& indices,
-    const std::vector<float>& uvs, const std::vector<float>& uvs2) {
-    if (positions.size() % 3 != 0 || normals.size() != positions.size())
-        throw std::runtime_error("A .babylon mesh requires matching position and normal triples.");
-    const auto vertex_count = positions.size() / 3;
-    ModelGeometry geometry;
-    geometry.vertices.resize(vertex_count);
-    geometry.bounds_min = Vec3{std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max()};
-    geometry.bounds_max = Vec3{std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest()};
-    for (std::size_t index = 0; index < vertex_count; ++index) {
-        ModelVertex vertex;
-        vertex.position = Vec3{positions[index * 3], positions[index * 3 + 1], positions[index * 3 + 2]};
-        vertex.normal = Vec3{normals[index * 3], normals[index * 3 + 1], normals[index * 3 + 2]};
-        if (!uvs.empty()) vertex.uv = Vec2{uvs.at(index * 2), uvs.at(index * 2 + 1)};
-        if (!uvs2.empty()) vertex.uv2 = Vec2{uvs2.at(index * 2), uvs2.at(index * 2 + 1)};
-        geometry.vertices[index] = vertex;
-        geometry.bounds_min.x = std::min(geometry.bounds_min.x, vertex.position.x);
-        geometry.bounds_min.y = std::min(geometry.bounds_min.y, vertex.position.y);
-        geometry.bounds_min.z = std::min(geometry.bounds_min.z, vertex.position.z);
-        geometry.bounds_max.x = std::max(geometry.bounds_max.x, vertex.position.x);
-        geometry.bounds_max.y = std::max(geometry.bounds_max.y, vertex.position.y);
-        geometry.bounds_max.z = std::max(geometry.bounds_max.z, vertex.position.z);
-    }
-    geometry.indices = indices;
-    return store_geometry_record(engine, std::move(geometry));
-}
-
-std::size_t create_babylon_mesh(Engine& engine, std::vector<BabylonHierarchyNode>& nodes,
-    const std::string& name, const std::string& id, MaterialHandle material, bool receives_shadows,
-    std::uint32_t geometry, const upstream::TrsLanes& transform) {
-    MeshRecord mesh;
-    mesh.name = name;
-    mesh.geometry = geometry;
-    mesh.material = material;
-    mesh.receives_shadows = receives_shadows;
-    mesh.position = transform.position;
-    mesh.rotation = transform.rotation;
-    mesh.scaling = transform.scaling;
-    mesh.has_rotation_quaternion = transform.has_rotation_quaternion;
-    mesh.rotation_quaternion = transform.rotation_quaternion;
-    BabylonHierarchyNode node;
-    node.id = id;
-    node.transform = transform;
-    node.mesh = store_mesh_record(engine, std::move(mesh));
-    const auto index = nodes.size();
-    nodes.push_back(std::move(node));
-    return index;
-}
-
-std::size_t create_babylon_container(std::vector<BabylonHierarchyNode>& nodes, const upstream::TrsLanes& transform) {
-    const auto index = nodes.size();
-    BabylonHierarchyNode node;
-    node.transform = transform;
-    nodes.push_back(std::move(node));
-    return index;
-}
-
 ${lowered.meshConstruction}
 
-${
-    lightMeshLists
-        ? `std::vector<MeshHandle> resolve_babylon_light_meshes(const Json& ids,
-    const std::unordered_map<std::string, std::vector<std::size_t>>& meshes_by_id,
-    const std::vector<BabylonHierarchyNode>& nodes) {
-    std::unordered_set<std::string> seen;
-    std::vector<MeshHandle> result;
-    for (const auto& value : ids) {
-        if (!value.is_string()) continue;
-        const auto id = value.get<std::string>();
-        if (!seen.insert(id).second) continue;
-        const auto found = meshes_by_id.find(id);
-        if (found == meshes_by_id.end()) continue;
-        for (const auto index : found->second) result.push_back(nodes.at(index).mesh);
-    }
-    return result;
-}
-`
-        : ""
-}
 ${lowered.sceneData}
-
-std::vector<std::string> babylon_material_ids(const Json& values) {
-    std::vector<std::string> result;
-    result.reserve(values.size());
-    for (const auto& value : values) result.push_back(value.is_string() ? value.get<std::string>() : std::string{});
-    return result;
-}
 
 ${lowered.materialMaps}
 
@@ -390,7 +170,7 @@ AssetHandle load_babylon(Engine& engine, const std::string& path, bool load_came
         realize_babylon_hierarchy(engine, asset, nodes, roots);
     }
 
-    load_babylon_lights(engine, asset, document${lightMeshLists ? ", meshes_by_id, nodes" : ""});
+    load_babylon_lights(engine, asset, document);
     if (const auto color = babylon_clear_color(document)) {
         asset.clear_color = *color;
         asset.has_clear_color = true;

@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
-import { gltfLoadPromise } from "../src/lowering/gltf/load-promise.js";
 import {
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
@@ -14,10 +13,8 @@ test("settled glTF promises allocate no wrapper storage and retain values and re
     if (!tools) return t.skip("Native fixture compiler unavailable.");
     const directory = resolve("artifacts", "gltf-load-promise");
     mkdirSync(directory, { recursive: true });
-    writeFileSync(resolve(directory, "load-promise.hpp"), gltfLoadPromise);
     const executable = resolve(directory, "check.exe");
     runNativeFixtureCompiler(tools, [
-        `/I${directory}`,
         `/Fo${directory}\\`,
         `/Fe${executable}`,
         resolve("test", "fixtures", "gltf-load-promise-check.cpp"),
