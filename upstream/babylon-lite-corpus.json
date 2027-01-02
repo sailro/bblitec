@@ -2588,7 +2588,7 @@
       "entry": "corpus/babylon-lite/lab/lite/src/demos/tetris.ts",
       "reference": {
         "source": "reference/tetris/babylon-lite-golden.png",
-        "sha256": "477f62d6f06e2ce4ebb7ac7f9caef2476d8aee03b9f33cb9dcb64201b63773a8"
+        "sha256": "521969f24ad357c4b1a8c5707a327908e1dea06ae7325c24f66771bd24f8c388"
       },
       "files": [
         {
@@ -2876,7 +2876,7 @@
       "entry": "corpus/babylon-lite/lab/lite/src/demos/quake.ts",
       "reference": {
         "source": "reference/quake/babylon-lite-golden.png",
-        "sha256": "6db4e8a73cbdcdd7cef028ef84bf2893b2afa3abd018e3d4ed5fc85e9fdeb0cb"
+        "sha256": "b97255da028a3170453ba6b11abfd659725dc3243be4faf35de741b28eb2d4ba"
       },
       "files": [
         {
@@ -3455,7 +3455,7 @@
       "entry": "corpus/babylon-lite/lab/lite/src/demos/platformer.ts",
       "reference": {
         "source": "reference/platformer/babylon-lite-golden.png",
-        "sha256": "3fd9c3371129ce87f59dd97dd124bfbe0402b0743a6cec579049af9742e943f4"
+        "sha256": "4138bd7948c67629faf39a7bbc32b8bc29ebbeeade5c3061703d29f21a2dedd3"
       },
       "files": [
         {
@@ -3680,7 +3680,7 @@
       "entry": "corpus/babylon-lite/lab/lite/src/demos/racer.ts",
       "reference": {
         "source": "reference/racer/babylon-lite-golden.png",
-        "sha256": "90a219e65ae6d61bc678ffede169b94e47c0e88272ebd2ca38aaac1ce9491ea1"
+        "sha256": "15d8b0bee5196906331aa5483ecf7c578b6782c04669ae3d7813f1352f688c14"
       },
       "files": [
         {
@@ -3896,7 +3896,7 @@
       "entry": "corpus/babylon-lite/lab/lite/src/demos/antigravity-racer.ts",
       "reference": {
         "source": "reference/antigravity-racer/babylon-lite-golden.png",
-        "sha256": "a9680424b6b2749dfe6956df16f2d21ed739a8d0b54db6a8d51a6ab7eea3bffa"
+        "sha256": "7d5f42b2214bf1d4563bdfaf5c55d28d79187003eba163135bb372e311fbe417"
       },
       "files": [
         {
@@ -4066,7 +4066,7 @@
       "entry": "corpus/babylon-lite/lab/lite/src/demos/littlest-tokyo.ts",
       "reference": {
         "source": "reference/littlest-tokyo/babylon-lite-golden.png",
-        "sha256": "cb6bb7303c287397dfe5d21c668c7ca42a8f272b0803aad8e0ccd437b1c93f33",
+        "sha256": "3fef202fe9a9bbf801b42590295972bf67fc58c125a1f40b97600121d3296241",
         "provenance": {
           "source": "reference/littlest-tokyo/provenance.json",
           "sha256": "483527dbb18241480c724c7f8ea2ac25dd07b1a095ca22cba98111ee5e054215"
@@ -4115,7 +4115,7 @@
       "entry": "corpus/babylon-lite/lab/lite/src/demos/bath-day.ts",
       "reference": {
         "source": "reference/bath-day/babylon-lite-golden.png",
-        "sha256": "42ad2471948725c582a55d73a0b6409e853d98a6f026d5f0a83f7c709a2a53f8"
+        "sha256": "163f56a027cfff1fe14790eddc8af89059c5131314a961df50f903e47f78cc4f"
       },
       "files": [
         {
@@ -4165,7 +4165,7 @@
       "entry": "corpus/babylon-lite/lab/lite/src/demos/freeciv.ts",
       "reference": {
         "source": "reference/freeciv/babylon-lite-golden.png",
-        "sha256": "fe0e69c2e6fe4aedad8a9a28375209847c00a039b5b572cf433093c4bcea7dff"
+        "sha256": "4985da69f893baaaf31c3060036194c2d01e3fc9767c8550f0aec3fdc4753214"
       },
       "files": [
         {
@@ -4542,7 +4542,7 @@
       "entry": "corpus/babylon-lite/lab/lite/src/demos/sandblox.ts",
       "reference": {
         "source": "reference/sandblox/babylon-lite-golden.png",
-        "sha256": "573f5d44f1f2f9a46b25c970f1aa784c432eca431bf26942ed5cf016dc0c9744"
+        "sha256": "2924fa99055811478b9f8796f46b0404c419bb461ef73ad8a53f2ff38848392b"
       },
       "files": [
         {
@@ -4737,7 +4737,7 @@
       "entry": "corpus/babylon-lite/lab/lite/src/demos/minecraft.ts",
       "reference": {
         "source": "reference/minecraft/babylon-lite-golden.png",
-        "sha256": "55f1df964fa3592e30aec37c749f4059989fb637cbb470b355238dc04b2d0729"
+        "sha256": "1f9cf3fc68933c7e26c5a20e88dd01622886982c145bf8e2efd9a8e3d0bc7138"
       },
       "files": [
         {
@@ -5146,7 +5146,7 @@
       "entry": "corpus/babylon-lite/lab/lite/src/demos/screen-space-effects.ts",
       "reference": {
         "source": "reference/screen-space-effects/babylon-lite-golden.png",
-        "sha256": "73b76b0296d25fa5addba2f927a5058c13d6dd1e9faebbe93f9f432d325db46c"
+        "sha256": "082f988b29d75ab945b77dcebc649749ce10f3bdc7c028cf45be2e42eec1a0e1"
       },
       "files": [
         {
@@ -5231,7 +5231,7 @@
       "entry": "corpus/babylon-lite/lab/lite/src/demos/calculator.ts",
       "reference": {
         "source": "reference/calculator/babylon-lite-golden.png",
-        "sha256": "73a79fa4a191fa59f76c13a74c8bae6f7dc9f2c34c2afd115e7f319024edb3e4"
+        "sha256": "11759dcbc32ddc4bbaf2c68dde155a48fc393e6a02746cb2480bf336af355919"
       },
       "files": [
         {
@@ -5271,7 +5271,7 @@
       "entry": "corpus/babylon-lite/lab/lite/src/demos/offscreen.ts",
       "reference": {
         "source": "reference/offscreen/babylon-lite-golden.png",
-        "sha256": "833c0eea47c596912e4a2e4e81e4c2af1962fc1eff5ab55e0e7a704f40ec91c2",
+        "sha256": "69d8ff726b6c16e86b6b5375cc07ae574fdc5dd42d1a440ca948e3cef3774869",
         "capture": {
           "frame": 180,
           "independentEngines": 2,
@@ -5843,7 +5843,7 @@
       "entry": "corpus/babylon-lite/lab/lite/src/demos/trogir-streaming.ts",
       "reference": {
         "source": "reference/trogir-streaming/babylon-lite-golden.png",
-        "sha256": "cbe02fad441f87ff6383e6ec7e1c11e8da9c10d173be3fb1c8e0394483bf86d0",
+        "sha256": "7df8f67ad12357850d7a7d5ef21fee712d0e3fcf4bf131d9cfb074acb3be098f",
         "provenance": {
           "source": "reference/trogir-streaming/provenance.json",
           "sha256": "23974821bddd1b4821bcb3020a74fbe4adc7b61252eb3846cd507755d358599f"
@@ -5907,7 +5907,7 @@
       "entry": "corpus/babylon-lite/lab/lite/src/demos/mesh-lod.ts",
       "reference": {
         "source": "reference/mesh-lod/babylon-lite-golden.png",
-        "sha256": "b11c131eda7a7ccd3dd4f8540db4c673e317ce28a9b2646afb9c955aa9df6c5d"
+        "sha256": "4ee000b2323c317cb849cb344bd0bdf7ca818529f8520f5f039189df035f6249"
       },
       "files": [
         {
@@ -5982,7 +5982,7 @@
       "entry": "corpus/babylon-lite/lab/lite/src/demos/navcat.ts",
       "reference": {
         "source": "reference/navcat/babylon-lite-golden.png",
-        "sha256": "245e52c6fd36d8ef2b859db4dbd46d1c3a081c97d230fd5df521aa50d27e0752"
+        "sha256": "0a1c5dcd8c7db1dbf2515c8c0c6fe78073b37c3ebfa9a5053af00157fcd3ceef"
       },
       "files": [
         {
@@ -6012,7 +6012,7 @@
       "entry": "corpus/babylon-lite/lab/lite/src/demos/ambient-occlusion.ts",
       "reference": {
         "source": "reference/ambient-occlusion/babylon-lite-golden.png",
-        "sha256": "26cfe78265587cfeaf482fb19c21c42ac5ae80c44874de3cba5c8f7c9ff5ea8d"
+        "sha256": "1f3e52efa681c71d92aced747121cb28f826ee8513385e892004f29143ec18d1"
       },
       "files": [
         {
